@@ -8,7 +8,10 @@
 // proceeds regardless of how long the application takes" — true by construction rather than by
 // convention. Everything else here is construction, declarations, and empty or trivially
 // returning bodies; the scheduling itself arrives with T019/T029, discovery with T018/T020-T022,
-// the parameter/channel API with T027, and the on_notice() body with T042.
+// the parameter/channel API with T027, and the on_notice() body with T042. (T042/T043 have since
+// landed: on_notice() forwards every link::Notice and cascades it onto the modules behind that
+// backplane, and NodeRecord's liveness fields are derived from module-addressed outcomes — see
+// on_notice() and note_module_outcome() below.)
 //
 // trunk §6: run_superframe() is one superframe, called once per TRUNK_T_poll_us of simulated
 // time by the caller's own loop — this engine owns no clock of its own and reads no wall clock
@@ -225,7 +228,23 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // loop creates, and which tests/unit/test_core_params.cpp reaches through the seam.
     CoreStatus get_param(uint8_t node_id, uint8_t param_id, uint8_t scope, ParamRequestId& out_id);
 
-    // link::HealthListener (R-03).
+    // link::HealthListener (R-03). The ONE edge through which every trunk node-health and
+    // bus-level transition reaches the host core, and a literal 1:1 forward of it: a per-node
+    // notice for a backplane address becomes the matching LifecycleKind::Backplane*, and
+    // BUS_FAULT/BUS_RECOVERED become the bus-level kinds carrying node_id 0 (data-model.md §7).
+    // SUSPECT, OFFLINE and BUS_FAULT also cascade onto the modules behind that backplane
+    // (degrade_nodes_behind()) — spec FR-022 reports each health transition as its OWN event, so
+    // the backplane's report and its modules' reports both arrive and neither replaces the other.
+    //
+    // Calls NO link::HealthTracker method, not even state() or poll_due(): link/health.hpp:25-31
+    // puts re-entrancy outside the contract (docs/OPEN-QUESTIONS.md 2026-09-04, still pending), so
+    // this reads only this engine's own tables. It invokes no callback either — §8a's rings are
+    // the only delivery path and only drain_callbacks() reads them (spec FR-021) — and it is
+    // bounded by LIMIT_max_nodes with no transport I/O, which is what keeps it safe to run inside
+    // link::Master's own on_result()/tick() without stalling the trunk (CLAUDE.md rule 6).
+    //
+    // Time, where it needs any, comes from the injected Clock (CLAUDE.md rule 3): the notice
+    // carries none, and HealthListener's signature has no now_us to pass one.
     void on_notice(link::Notice notice, uint8_t addr) override;
 
   private:
@@ -357,6 +376,62 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // node's recovery can be noticed: while faulted it is drained not at all, so no drain of its
     // own could ever end its hold.
     void tick_event_fault_holds(uint64_t now_us);
+
+    // --- derived module liveness (spec FR-022, research.md R-03) ----------------------------
+
+    // R-03: one module-addressed transaction's outcome, applied to that module's OWN liveness.
+    // `failed` is the caller's classification (see answer_disowns_module()); a failure advances
+    // NodeRecord::consecutive_failures and enqueues LifecycleKind::NodeSuspect on the
+    // TRUNK_suspect_after_failures-th, and anything else resets the count and enqueues
+    // NodeRecovered if this module was unreachable. Called only for a transaction whose L3 node id
+    // names a module — a status poll, a slot map and an enrolment probe all carry a BACKPLANE
+    // address there (trunk §5/§8), and backplane health is link::HealthTracker's, forwarded, not
+    // derived (on_notice()).
+    //
+    // Recovery needs no separate "is its backplane up again?" test, which R-03's "recovers only
+    // when both its backplane and its own polling say so" might suggest: a module-addressed answer
+    // only exists because that module's backplane bridged it (trunk §8), so a non-failed outcome
+    // here IS evidence about both. Proved by construction from the addressing rule, not assumed.
+    void note_module_outcome(uint8_t node_id, NodeRecord& node, bool failed, uint64_t now_us);
+    // trunk §7's one time-only module transition (SUSPECT -> OFFLINE), the module-level twin of
+    // link::HealthTracker::tick(). Once per superframe from open_superframe(), reading
+    // kModuleOfflineAfterSuspectUs against NodeRecord::suspect_since_us. It has to be a tick
+    // rather than a step of the failure path: a module that has stopped answering is issued no
+    // further request once its discovery and demand work are done, so no outcome of its own could
+    // ever notice that its dwell in SUSPECT had run out.
+    void tick_node_liveness(uint64_t now_us);
+    // R-03's cascade: every in-use module behind `backplane_addr` is unreachable the moment that
+    // backplane is, independent of its own consecutive_failures — a node behind an unreachable
+    // backplane cannot be answering whatever its own counter says. `addr == kBusAddr` (0, the
+    // bus-level notices' own address, trunk §5) means EVERY in-use module, which is what a
+    // declared bus fault reports.
+    void degrade_nodes_behind(uint8_t backplane_addr, bool to_offline);
+    // One module's step of that cascade, and of nothing else. MONOTONE: a healthy module is
+    // reported NodeSuspect, a suspect one NodeOffline, and neither kind is reported twice — so the
+    // application never sees NodeOffline for a module it was never told was suspect, and a
+    // standing condition re-observed by a later notice enqueues nothing.
+    void degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us);
+    // Whether an ANSWERED module-addressed transaction's response is the backplane disowning the
+    // slot on the module's behalf: protocol-l3 §3.1's ERROR carrying ERR_UNKNOWN_TARGET, which
+    // trunk §8 defines as the answer "for a slot with no live module". That, and a transaction
+    // that got no answer at all, are the two failures R-03's "consecutive failed or absent
+    // answers" names.
+    //
+    // ERR_BUSY is deliberately NOT one of them, and neither is any other error code: trunk §8
+    // MANDATES ERR_BUSY while the module bus is still working and CLAUDE.md rule 6 makes it the
+    // correct answer rather than a stall, so counting it would report a healthy-but-loaded rig's
+    // modules unreachable; and every other code is the module itself refusing a request, which is
+    // evidence that it is alive. The consequence — a backplane answering ERR_BUSY for ever keeps a
+    // dead module's liveness fresh — is the unbounded-busy question docs/OPEN-QUESTIONS.md leaves
+    // open (2026-09-06 "#110 F1b", trunk §10.5) and is not decided here.
+    //
+    // TOTAL for any bytes (CLAUDE.md rule 7): nothing here indexes a payload by hand, so an
+    // arbitrary message decodes to "not a disowning answer" rather than over-reading.
+    bool answer_disowns_module(const uint8_t* resp, size_t len) const;
+    // One lifecycle event naming one node and nothing else — the shape every presence and liveness
+    // report in this engine takes. Collapses the five-line LifecycleEvent{} + kind + node_id +
+    // enqueue sequence the forwarding and cascade paths would otherwise repeat eleven times.
+    void report(LifecycleKind kind, uint8_t node_id);
 
     // --- parameter reporting (spec FR-023/FR-024, protocol-l3 §3.1) -------------------------
 
