@@ -7145,3 +7145,81 @@ re-opening, on a narrower path, the FR-023 silence round 3 closed. (a) is recomm
 and §7 (Spec Kit artefacts; agents do not edit them outside the Spec Kit workflow).
 **Related:** #701, `tasks.md` T030, spec FR-005/FR-010/FR-023/FR-028, User Story 1 AS3,
 `core/core_types.hpp` (`ParamOpItem`, `LifecycleEvent::slot`), `CoreEngine::drain_params()`.
+
+## 2026-12-19 — T042 (#713): `link::Notice::ALERT` has no `LifecycleKind`, so `core/` forwards it as nothing
+
+**Context:** raised while implementing `CoreEngine::on_notice()` (research.md R-03), the one edge
+through which every trunk node-health and bus-level transition reaches the host core.
+`link/link_types.hpp:99-107` has seven `Notice` values; `data-model.md` §7's `LifecycleKind` list
+allocates a kind for six of them — `Backplane{Suspect,Offline,Recovered}` for the per-node three
+and `BusFault`/`BusRecovered` for two of the bus-level three — and `ENROLLED` is deliberately not
+an event at all (it is `BackplaneRecord::enrolled`, §4, read through `backplane_enrolled()`).
+`ALERT` is the one left over.
+
+**The gap.** `link/health.cpp:685-686` raises `ALERT` in the same breath as `BUS_FAULT`, with the
+comment "FR-024: one system alert per episode" — F2's own FR-024, a system-level alert surfaced to
+the user, not spec 003's. There is no kind it can become. The only candidate, `BusFault`, has just
+been delivered for the same episode, and spec US5 AS6 ("told, distinct from any single node's own
+transition") together with SC-006's exactly-once rule both forbid delivering it twice.
+
+**What this change does.** `on_notice()` has an explicit `case link::Notice::ALERT:` that returns
+having reported nothing, with the reasoning at the call site, so the outcome is a decision and not
+a fall-through. Pinned by `R-03: every link::Notice reaches exactly one bounded core-side outcome`
+in `tests/unit/test_core_lifecycle.cpp`, which drives all seven values and asserts `BusFault` is
+delivered exactly once across a `BUS_FAULT` followed by an `ALERT`.
+
+**Recommendation:** leave it as is for v1, and record in `data-model.md` §7 that `ALERT` is
+intentionally not represented because it duplicates `BusFault`'s episode. Alternatives: (b) append
+a `BusAlert` kind and forward it — honest 1:1 forwarding, but it gives the application a second
+event per fault episode with no information the first lacked, and appending an enumerator to §7 is
+a human ruling on the data model; (c) surface it only when F5's CLI or a future UI story needs a
+user-facing alert channel distinct from the lifecycle stream, which is where the spec's own
+"system alert" actually belongs — the strongest option if `ALERT` is ever meant to reach a person
+rather than a program, and it can be taken later without changing anything landed here. (a) is
+recommended now; (c) is the one to revisit when a UI consumer exists.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/data-model.md` §7
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#713, `tasks.md` T042, spec US5 AS6 / FR-022 / SC-006, `link/link_types.hpp:99-107`,
+`link/health.cpp:685-686`, `link/health.hpp:21-23`.
+
+## 2026-12-19 — T043 (#714): which module-addressed answers count as a liveness failure
+
+**Context:** raised while implementing R-03's derived module liveness. R-03 says a module's
+liveness is derived from "consecutive failed or absent answers to a module-addressed request" and
+does not say which answers are failed. A module address never appears at L2 (trunk §5), so
+`link::HealthTracker` cannot answer this and the host must decide.
+
+**The gap, and why it is not free.** trunk §8 requires a backplane to answer within `T_turn`
+"with the module's reply if it is ready, otherwise `ERR_BUSY` ... or `ERR_UNKNOWN_TARGET` for a
+slot with no live module", and "MUST NOT stall the trunk" (CLAUDE.md rule 6). So a hung module
+behind a HEALTHY backplane normally produces an L3 `ERROR`, not an L2 timeout — which means
+counting only absent answers would leave the commonest shape of the AS4 scenario undetected,
+while counting every error code would report a loaded-but-healthy rig's modules unreachable on
+the `ERR_BUSY` trunk §8 mandates.
+
+**What this change does.** Exactly two outcomes count as a failure: a transaction that got no
+answer at all (`link::Master`'s own retry exhaustion, trunk §7), and an answered transaction whose
+response is `ERROR` carrying `ERR_UNKNOWN_TARGET` — the one code that is the backplane reporting
+on the MODULE's state rather than on its own or on the request's. Every other answer, `ERR_BUSY`
+included, resets the count and recovers a module that was unreachable. Pinned by `US5 AS4: a
+module-addressed ERR_BUSY is a valid answer, not a failed transaction (trunk §8)` and the two
+`NodeSuspect`/`NodeRecovered` cases in `tests/unit/test_core_lifecycle.cpp`.
+
+**The consequence this does NOT solve.** A backplane answering `ERR_BUSY` for ever keeps a dead
+module's liveness fresh, and nothing here bounds that: trunk §10.5 leaves persistent busy open at
+L2 and the host-side `ERR_BUSY` budget is #157 / the 2026-09-06 "#110 F1b" entry, neither of which
+this task may decide.
+
+**Recommendation:** amend `research.md` R-03 (or spec FR-022) to state the two-outcome rule above
+explicitly, so the next implementer does not re-derive it from trunk §8. Alternatives: (b) count
+every `ERROR` as a failure — simplest to state, but it reports modules unreachable for the answer
+trunk §8 mandates and for a module's own legitimate `ERR_NOT_PERMITTED`/`ERR_BAD_PAYLOAD`
+refusals, which are positive evidence of life; (c) count `ERR_BUSY` towards a SEPARATE budget with
+its own reported outcome, which is the right shape but is #157's story and needs a bound no
+document gives. (a) is recommended; (c) stays queued behind #157.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#714, `tasks.md` T043, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §7/§8/§10.5,
+CLAUDE.md golden rules 2 and 6, #157, the 2026-09-06 "#110 F1b" entry.
