@@ -45,6 +45,16 @@
 //     trunk-level timeout for a module-addressed request IS exercised too (by a silent backplane),
 //     but there it is inseparable from the backplane's own L2 failure, which is the cascade case,
 //     not AS4.
+//   * WHICH REQUEST the AS4 failures are counted from, and why it is not a parameter operation.
+//     `protocol/omgp-protocol.yaml` defines ERR_UNKNOWN_TARGET (0x03) as "unknown param/channel",
+//     so for a GET_PARAM or SET_PARAM that answer is AMBIGUOUS — it is equally a live module
+//     declining a parameter it never declared, which is evidence of life, and core/ validates
+//     neither param_id nor scope against the descriptor. The failure cases therefore drive
+//     GET_EVENT (Rig::module_drain_transaction()), which names no parameter and no channel and so
+//     has only trunk §8's reading available to it; the ambiguous shape has a case of its own
+//     (`US5 AS4: a module-addressed ERR_UNKNOWN_TARGET to a PARAMETER operation ...`). Recovery is
+//     still driven by a parameter operation (Rig::module_transaction()), where a GetParamResp is
+//     an answer only the module could have produced.
 //   * It is NOT a rig-level oracle. The scenario runner, VirtualTransport and the virtual rig are
 //     F4's and do not exist (sim/, cli/, transport/ are empty); MockL3Node is a message-level
 //     double, not a rig substitute (R-08). Rig-level evidence for User Story 5 is owed when F4
@@ -305,15 +315,33 @@ class Rig {
 
     // trunk §8: the backplane keeps answering its OWN polls and answers `code` on its slot's
     // behalf for everything else. With no step of their own kinds, every module-addressed class
-    // (parameters here) falls back to this wildcard once it has been consumed, for ever —
-    // contracts/mock-l3-node.md's "a wildcard is the NODE's disposition". That is how a module
-    // stops answering while its slot stays occupied and its backplane stays healthy at L2.
+    // (events and parameters here) falls back to this wildcard once it has been consumed, for
+    // ever — contracts/mock-l3-node.md's "a wildcard is the NODE's disposition". That is how a
+    // module stops answering while its slot stays occupied and its backplane stays healthy at L2.
+    //
+    // Its status block reports a standing event_pending, which is what keeps the engine addressing
+    // GET_EVENTs to the slot (FR-015) — the request the failure cases below count, because
+    // GET_EVENT names no parameter and no channel and so has only trunk §8's reading of
+    // ERR_UNKNOWN_TARGET available to it (see this file's header note).
     void arm_bridged_error(uint8_t addr, uint8_t code) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
         steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
-        steps.push_back(L3Step::of(StatusStep{ready_status()}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(1)}));
         steps.push_back(L3Step::of(ErrorStep{code}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // A live backplane whose slot's MODULE answers parameter operations with ERROR/`code` and
+    // everything else normally: a ParamStep is the Param class's OWN step (not a wildcard), so no
+    // other opcode class is touched by it. The shape of an application asking a healthy module for
+    // something it does not have, as opposed to a backplane disowning the slot.
+    void arm_param_error(uint8_t addr, uint8_t code) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status()}));
+        steps.push_back(L3Step::of(ParamStep{false, 0, code}));
         node_.set_script(addr, steps.data(), steps.size());
     }
 
@@ -427,6 +455,21 @@ class Rig {
         run_until([&] { return recorder_.result_ids.size() > before; }, 80u);
     }
 
+    // ONE module-addressed GET_EVENT, driven to its conclusion — the request the FAILURE cases
+    // count, for the reason arm_bridged_error() gives. There is no on_param_result equivalent for
+    // an event drain, so the conclusion is read off the transcript instead: link::Master carries
+    // ONE transaction at a time, so the next transcript line after this GET_EVENT's own could not
+    // have been issued until it concluded. Exactly one conclusion per call — the engine issues at
+    // most one GET_EVENT per node per superframe (FR-025) and a new one only on the next poll that
+    // reports a count, so the line that follows is the next superframe's own poll, never a second
+    // drain of this node.
+    void module_drain_transaction(uint8_t node_id) {
+        const size_t before = transcript_.count_for(omgp::OP_GET_EVENT, node_id);
+        run_until([&] { return transcript_.count_for(omgp::OP_GET_EVENT, node_id) > before; }, 80u);
+        const size_t at_issue = transcript_.lines.size();
+        run_until([&] { return transcript_.lines.size() > at_issue; }, 80u);
+    }
+
     std::vector<uint8_t> discovered_ids() const {
         std::vector<uint8_t> ids;
         for (unsigned id = omgp::ADDR_module_min; id <= omgp::ADDR_module_max; ++id) {
@@ -456,14 +499,18 @@ class Rig {
   private:
     static constexpr uint64_t kStallSteps = 1200;
 
-    static omgp::l3::StatusBlock ready_status() {
+    // `event_pending` is what makes the engine address GET_EVENTs to this backplane's slot at all
+    // (spec FR-015/FR-002: one EventDrainItem per poll that reports a NONZERO count), which is the
+    // module-addressed traffic the failure cases below are counted from. Zero everywhere else, so
+    // a case that does not want background module traffic gets none.
+    static omgp::l3::StatusBlock ready_status(uint8_t event_pending = 0) {
         omgp::l3::StatusBlock b{};
         b.state = omgp::STATE_READY;
         b.active_channel = 0;
         b.bypass = 0;
         b.fault_code = 0;
         b.uptime_s = 1;
-        b.event_pending = 0;
+        b.event_pending = event_pending;
         return b;
     }
 
@@ -597,18 +644,18 @@ TEST_CASE("US5 AS4: a module that stops answering while its slot stays occupied 
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
 
     for (unsigned i = 1; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_transaction(node);
+        rig.module_drain_transaction(node);
         INFO("after " << i << " failed module-addressed transactions");
         CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
         CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 0u);
     }
-    rig.module_transaction(node); // the TRUNK_suspect_after_failures-th
+    rig.module_drain_transaction(node); // the TRUNK_suspect_after_failures-th
     CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
     CHECK(rig.recorder().first(LifecycleKind::NodeSuspect).ev.node_id == node);
 
     // An edge, not a level: further failures do not re-report it.
-    rig.module_transaction(node);
-    rig.module_transaction(node);
+    rig.module_drain_transaction(node);
+    rig.module_drain_transaction(node);
     CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
     // And the backplane itself never transitioned — every poll of it was answered, so this is a
     // MODULE-level report with no backplane-level report beside it (FR-022's distinctness).
@@ -645,7 +692,7 @@ TEST_CASE("US5 AS4: a SUSPECT module is reported NodeOffline after exactly "
     rig.recorder().clear();
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
     for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_transaction(node);
+        rig.module_drain_transaction(node);
     }
     REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
     const uint64_t since = Bk::node(rig.engine(), node).suspect_since_us;
@@ -673,7 +720,7 @@ TEST_CASE("US5 AS4: the production superframe reaches NodeOffline on its own, wi
     rig.recorder().clear();
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
     for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_transaction(node);
+        rig.module_drain_transaction(node);
     }
     REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
     CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 0u);
@@ -693,7 +740,7 @@ TEST_CASE("US5 AS5: an unreachable module that answers again is reported NodeRec
     rig.recorder().clear();
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
     for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_transaction(node);
+        rig.module_drain_transaction(node);
     }
     REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
 
@@ -708,9 +755,166 @@ TEST_CASE("US5 AS5: an unreachable module that answers again is reported NodeRec
     CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 1u);
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
     for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_transaction(node);
+        rig.module_drain_transaction(node);
     }
     CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 2u);
+}
+
+TEST_CASE("US5 AS4: a module-addressed ERR_UNKNOWN_TARGET to a PARAMETER operation is not evidence "
+          "the slot is empty — 0x03 is \"unknown param/channel\"") {
+    // protocol/omgp-protocol.yaml's error_codes table gives ERR_UNKNOWN_TARGET as "unknown
+    // param/channel" and docs/protocol-l3.md §3.1's table says the same, so a LIVE module answers
+    // it itself for a parameter it never declared — and core/ validates neither param_id nor scope
+    // against the descriptor (get_param() admits any pair for an in-use Discovered node). trunk §8
+    // offers the same code as the answer a bridge gives "for a slot with no live module", so for
+    // SET_PARAM/GET_PARAM the two readings are indistinguishable and the engine must not pick the
+    // one that reports a module that answered every single request unreachable.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // The MODULE's own refusal: a ParamStep is the Param class's own step, so the backplane's
+    // polls and every other class are untouched by it.
+    rig.arm_param_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    for (unsigned i = 0; i < 2u * omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_transaction(node);
+    }
+    // The request itself failed to the application — that is spec FR-023/FR-024's business and it
+    // happened (one result per transaction, asserted so this case cannot pass vacuously).
+    CHECK(rig.recorder().result_ids.size() == 2u * omgp::TRUNK_suspect_after_failures);
+    // The module's LIVENESS is untouched: not suspect, not offline, not even counted.
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 0u);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+    CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+}
+
+TEST_CASE("US5 AS5: a bridged ERR_BUSY never reverses a delivered NodeOffline — the bridge "
+          "answered, the module did not (trunk §8)") {
+    // trunk §8 makes ERR_BUSY the answer a backplane returns INSTEAD of reaching the module, so it
+    // is evidence about the bridge and about nothing behind it. US5 AS5 is "an OFFLINE module that
+    // ANSWERS A POLL again"; telling the application a module it was already told was OFFLINE is
+    // live again, on an answer that module never gave, is a false positive on this story's central
+    // guarantee.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET); // the module dies
+    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
+    rig.run_for(kModuleOfflineAfterSuspectUs + static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeOffline) == 1u);
+
+    // Only the BACKPLANE's answer changes. The module is exactly as absent as it was.
+    rig.arm_bridged_error(bp, omgp::ERR_BUSY);
+    for (unsigned i = 0; i < 2u * omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    INFO("the module answered nothing; only its backplane said ERR_BUSY");
+    CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
+    CHECK(Bk::node(rig.engine(), node).offline);
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+    // Nor is it re-reported: ERR_BUSY advances nothing either (the unbounded-busy consequence
+    // docs/OPEN-QUESTIONS.md leaves open — trunk §10.5, #157 — is that it holds the count still).
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 1u);
+}
+
+TEST_CASE("US5 AS5: a module the cascade degraded is reported NodeRecovered when its backplane "
+          "recovers, without the application generating any traffic") {
+    // The cascade's inverse. core/ issues no module-addressed request of its own once a module's
+    // discovery and demand work are done, so a module degraded ONLY because its backplane went
+    // quiet has no route back to live unless its backplane's RECOVERED provides one — it would sit
+    // reported OFFLINE indefinitely, and AS5 ("told it is live again") would hold for the
+    // counter path and fail for the cascade path.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.go_silent(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    // Its own counter never condemned it: nothing module-addressed was ever issued.
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+    const size_t offline_before = rig.recorder().count_for(LifecycleKind::NodeOffline, node);
+
+    // The backplane answers its own polls again. No get_param(), no application traffic at all.
+    rig.arm_answering(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u; },
+                  400u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+    CHECK_FALSE(Bk::node(rig.engine(), node).offline);
+
+    // And it stays recovered: the dwell it is no longer serving out produces no later NodeOffline,
+    // and nothing re-reports the recovery.
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == offline_before);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+}
+
+TEST_CASE("US5 AS5: a module that went unreachable on its OWN account is NOT recovered by its "
+          "backplane recovering") {
+    // The other half of the restore rule, and the discriminating one: R-03 recovers a module when
+    // "both its backplane and its own polling say so". A module whose own TRUNK_suspect_after_
+    // failures ran out has to answer for itself — its backplane answering says nothing about the
+    // slot behind it, which is the same argument that makes ERR_BUSY inconclusive.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures ==
+            omgp::TRUNK_suspect_after_failures);
+
+    // Now the BACKPLANE goes down and comes back, while its slot stays just as empty.
+    rig.go_silent(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u; },
+                  400u);
+
+    CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
+}
+
+TEST_CASE("US5 AS1/AS4: no liveness is reported for a module the application was never told was "
+          "discovered") {
+    // spec US5 AS4 is scoped to "an ENROLLED module" and AS1 makes NodeDiscovered the first thing
+    // an application hears about a node. A slot reported occupied whose IDENTIFY the backplane
+    // answers ERR_UNKNOWN_TARGET for ever (tests/unit/test_core_discovery.cpp's own header note 1)
+    // gets a node id (FR-009) and is retried, but the application has never heard of it — so
+    // NodeSuspect and NodeOffline for that id would be health events about a node with no presence
+    // event to attach them to.
+    Rig rig;
+    rig.arm_bridged_error(omgp::ADDR_backplane_min, omgp::ERR_UNKNOWN_TARGET);
+    rig.run_superframes(40u);
+
+    INFO("NodeDiscovered=" << rig.recorder().count(LifecycleKind::NodeDiscovered)
+                           << " NodeSuspect=" << rig.recorder().count(LifecycleKind::NodeSuspect));
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
+    // The id really was assigned and really was being asked — otherwise this case would pass over
+    // an engine that never addressed the slot at all.
+    REQUIRE(rig.engine().node_in_use(omgp::ADDR_module_min));
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, omgp::ADDR_module_min) >= 1u);
+    CHECK(rig.engine().discovery_state(omgp::ADDR_module_min) != DiscoveryState::Discovered);
 }
 
 TEST_CASE("US5 AS4: a silent-but-present module is never reported removed, and a slot-reported "
@@ -722,7 +926,7 @@ TEST_CASE("US5 AS4: a silent-but-present module is never reported removed, and a
         rig.recorder().clear();
         rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
         for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-            rig.module_transaction(node);
+            rig.module_drain_transaction(node);
         }
         rig.run_for(kModuleOfflineAfterSuspectUs + static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
         CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
@@ -845,6 +1049,44 @@ TEST_CASE("R-03 cascade: a module behind a backplane that goes SUSPECT is report
     CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
 }
 
+TEST_CASE("R-03 cascade: a backplane's SUSPECT degrades ITS OWN modules and no others") {
+    // The cascade's one discriminating line is `node.backplane_addr != backplane_addr`. Every
+    // other case in this file runs ONE backplane, where dropping that line changes nothing
+    // observable — a rig with no second backplane has no module that could be wrongly degraded.
+    // Two live backplanes, one module each (the Rig's own contract), is the smallest rig that can
+    // tell "the modules behind THIS backplane" from "every module".
+    Rig rig;
+    const uint8_t bp1 = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    const uint8_t n1 = rig.bring_up(bp1);
+    const uint8_t n2 = rig.bring_up(bp2);
+    REQUIRE(n1 != n2);
+    REQUIRE(Bk::node(rig.engine(), n2).backplane_addr == bp2);
+    rig.recorder().clear();
+
+    rig.go_silent(bp1);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    REQUIRE(rig.recorder().first(LifecycleKind::BackplaneSuspect).ev.node_id == bp1);
+    // bp1's module: cascaded, as the case above asserts.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, n1) == 1u);
+    // bp2's module: nothing at all. Its backplane is answering every poll, so no notice about bp1
+    // may reach it — and with bp2 still answering no BUS_FAULT is declared either, which is what
+    // keeps this a per-backplane question rather than a bus-level one.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, n2) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, n2) == 0u);
+    CHECK_FALSE(Bk::node(rig.engine(), n2).suspect_or_worse);
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp2) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::BusFault) == 0u);
+
+    // Still true once bp1 is OFFLINE as well: the to_offline cascade is selective too.
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeOffline, n1) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, n2) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, n2) == 0u);
+    CHECK_FALSE(Bk::node(rig.engine(), n2).suspect_or_worse);
+}
+
 TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcome") {
     // The forwarding MAP, enumerated over all seven values of link/link_types.hpp:99-107 — the
     // only way to state "none falls into a catch-all that discards it" as a check rather than as a
@@ -888,10 +1130,18 @@ TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcom
     CHECK(rig.recorder().count(LifecycleKind::BusFault) == 1u);
 
     // The cascade is part of the map, not a separate feature: SUSPECT/OFFLINE/BUS_FAULT each
-    // degrade the modules behind that backplane (R-03). Monotone, so the three calls above
-    // produce one NodeSuspect and one NodeOffline for this module and no more.
-    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    // degrade the modules behind that backplane and RECOVERED restores the ones they degraded
+    // (R-03). Monotone WITHIN an episode, so the six calls above produce exactly two episodes for
+    // this module — SUSPECT then OFFLINE then RECOVERED closes the first, and BUS_FAULT opens a
+    // second with one more NodeSuspect (no NodeOffline: a bus fault degrades to SUSPECT, and
+    // BUS_RECOVERED deliberately restores nothing, see on_notice()). This module's own counter is
+    // clean, which is what makes it eligible for the restore in the first place.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 2u);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    CHECK(rig.recorder().index_of(LifecycleKind::NodeRecovered) <
+          rig.recorder().index_of(LifecycleKind::BusFault));
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
 }
 
 TEST_CASE("R-03: a bus-level notice names no node — the record at trunk address 0 is untouched") {
@@ -977,7 +1227,7 @@ TEST_CASE("CLAUDE.md rule 5: the liveness and bus-fault paths allocate nothing a
     rig.recorder().clear();
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
     for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_transaction(node);
+        rig.module_drain_transaction(node);
     }
     REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
 
@@ -1002,11 +1252,14 @@ TEST_CASE("CLAUDE.md rule 5: the liveness and bus-fault paths allocate nothing a
 
 TEST_CASE("CLAUDE.md rule 4: the module thresholds ARE trunk §7's generated symbols") {
     // Not a behaviour check: the one place this file states, as a check, that the derived
-    // module-level thresholds are the same symbols link::HealthTracker uses one layer down
-    // (research.md R-03, "for consistency of meaning"). A core/ that restated 1000 ms, or
-    // converted it wrongly, fails here rather than only in a boundary case whose expected value
-    // was computed from the same mistake.
+    // module-level dwell is trunk §7's own period as the generated header gives it, in this
+    // engine's own unit (research.md R-03, "for consistency of meaning"). What it catches is a
+    // WRONG CONVERSION — ms read as us, or scaled by the wrong factor — rather than a boundary
+    // case whose expected value was computed from the same mistake. What it does NOT catch is a
+    // core/ that restated the period as a literal equal to the right answer: 1 000 000 us passes
+    // this arithmetic exactly as the symbol does. The literal is tools/check_embedded.py's
+    // business (./pipeline.sh quality), not this case's.
     CHECK(kModuleOfflineAfterSuspectUs ==
-          static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u);
+          static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * omgp::core::kUsPerMs);
     CHECK(omgp::TRUNK_suspect_after_failures > 1u);
 }
