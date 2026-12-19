@@ -703,7 +703,17 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
         // behind every item queued after it.
         const ParamOpItem item = param_queue_.at(0);
         const size_t idx = node_index(item.node_id);
-        if (idx == kNoNodeIndex || !nodes_[idx].in_use ||
+        // `retired` FIRST, and before the node is consulted at all: an item this engine has
+        // already given up on is in the ring for its report alone, so whatever has since become
+        // of its node id — including FR-010 handing that id to a module in another slot — it
+        // must not be issued. Without this test the whole fix below would MISADDRESS: the
+        // departed slot's id goes back to the pool at once, the next newly occupied slot is
+        // assigned the lowest free id, and the parked item would then find a Discovered node at
+        // its own id and send that module a SET_PARAM nobody asked it for. Demonstrated: with
+        // this condition dropped, `User Story 1 AS3: an unreportable dropped operation does not
+        // stop the engine discovering another slot` fails on its queue-depth assertion, because
+        // the parked item leaves the ring by being issued to the module in the spare slot.
+        if (item.retired || idx == kNoNodeIndex || !nodes_[idx].in_use ||
             nodes_[idx].discovery != DiscoveryState::Discovered) {
             // The slot emptied under a queued operation (FR-010): dropped rather than
             // misaddressed — but REPORTED, never dropped in silence. FR-023 owes the
@@ -718,12 +728,45 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             // its own NodeRemoved into. Popping first would hand the surplus to a refused push
             // and lose it, and no application drain cadence could prevent that: the departure
             // event and the whole burst are enqueued by this one run_superframe() call. So the
-            // burst is bounded by the room there is. The item keeps its place in the ring, as
-            // admit_demand()'s refusal below already does (FR-005's carry-over BY IDENTITY),
-            // and the next superframe after the application has drained reports it.
+            // burst is bounded by the room there is: the item stays IN the ring and the next
+            // superframe after the application has drained reports it.
             // Red team, PR #973 round 4, finding F1.
+            //
+            // It keeps its TURN but loses its PLACE, which is FR-028's own treatment of a
+            // demoted target in rotate_past_demoted() and NOT admit_demand()'s carry-over below.
+            // The difference is what clears the two: a refused budget is the superframe's own
+            // and open_superframe() resets it, whereas room on a SHARED §8a ring is freed only
+            // by the application calling drain_callbacks(). So this item cannot hold the head of
+            // the ring — a parameter operation queued behind it, for a module that is present
+            // and answering, would be starved for the whole of an unbounded window (round 6, F2)
+            // — and this function must not answer Resume::Refused for it either, because
+            // issue_demand() reads that as the DEMAND BUDGET being spent and returns on it,
+            // withholding the descriptor-recovery sweep, retry_stalled_desc() and
+            // scan_identify() with it. That is User Story 1 AS3 exactly: a module plugged in
+            // while one unreportable item was parked would never be identified at all, which is
+            // the starvation the rest of this phase is built to avoid (rounds 6 and 7, F1).
+            // Rotated instead, the drain runs on, the lower-priority passes stay reachable, and
+            // the loop still terminates: `passes` is the ring's length read once, so an
+            // all-unreportable ring rotates each item exactly once and comes back to its
+            // original head, having reported none of them and lost none either.
             if (!report_param_dropped(item)) {
-                return Resume::Refused;
+                ParamOpItem parked{};
+                if (!param_queue_.pop(parked)) {
+                    // Unreachable while passes <= size(), and for the same reason as the
+                    // emptiness test above: defensive, not a known path.
+                    // mutant-ok(equivalent, cxx_replace_scalar_call): unreachable; see above.
+                    return Resume::Nothing;
+                }
+                // RETIRED on the way round, which is what makes the rotation safe: from here the
+                // item is a pending report and nothing else, and the test at the top of this
+                // pass refuses to issue it however the rig changes around its node id.
+                parked.retired = true;
+                // Order among the unreportable is preserved, as in rotate_past_demoted(): each
+                // goes to the back in the order it was met. push() cannot refuse — the pop above
+                // it made the room.
+                // mutant-ok(equivalent, cxx_replace_scalar_call): cannot refuse after the pop.
+                (void)param_queue_.push(parked);
+                continue;
             }
             ParamOpItem dropped{};
             (void)param_queue_.pop(dropped);

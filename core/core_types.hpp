@@ -365,6 +365,18 @@ struct ParamOpItem {
     uint16_t value = 0;            // Set only
     ParamRequestId request_id = 0; // Get only (R-10); a Set carries none — fire-and-forget
                                    // except for its own failure report (spec FR-023)
+    // RING BOOKKEEPING, not part of the operation: set when CoreEngine has given this operation
+    // up (its node left the rig, FR-010) but the §8a ring its report belongs on had no room for
+    // it. The item then stays in the ring for its report alone, and a retired item is never
+    // issued however the rig changes around it — which matters because FR-010 returns a departed
+    // module's node id to the pool at once, so a module plugged into another slot can be handed
+    // the very id this item names and would otherwise be sent a SET_PARAM nobody asked it for.
+    // No spare byte is spent: the struct's seven bytes already pad to eight.
+    //
+    // NOT in data-model.md §6's struct listing, which agents do not edit (the same gap
+    // LifecycleEvent::slot already stands in for §7). Recorded for ruling in
+    // docs/OPEN-QUESTIONS.md (2026-12-19).
+    bool retired = false;
 };
 
 // --- §7 Lifecycle event --------------------------------------------------------------------

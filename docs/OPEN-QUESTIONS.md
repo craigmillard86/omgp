@@ -6652,3 +6652,46 @@ only way to name one.
 agents do not edit the three authoritative documents). **Related:** #701, `tasks.md` T030, spec
 FR-023, CLAUDE.md golden rule 6, `docs/protocol-l3.md` §3/§3.1, and the bit0 entry immediately
 above, which this one mirrors.
+
+## 2026-12-19 — T030 (#701): `ParamOpItem` carries a `retired` flag that `data-model.md` §6 does not list
+
+**Context:** raised while fixing the red team's and review's rounds 6/7 finding F1 on PR #973 (the
+drop-report carry-over withholding the demand phase's discovery passes). The fix rotates an
+unreportable dropped item to the back of the parameter ring instead of returning
+`Resume::Refused`, so `issue_demand()` still reaches the descriptor-recovery sweep,
+`retry_stalled_desc()` and `scan_identify()` (User Story 1 AS3) and a queued operation for a
+HEALTHY node behind it is still issued (round 6, F2).
+
+**Why a flag is needed, precisely.** spec FR-010 returns a departed module's node id to the pool
+the moment its slot reports empty, and `reconcile_slot_map()` assigns the lowest free id to the
+next newly occupied slot. So once the discovery passes run again — which is the whole point of the
+fix — a module plugged into ANOTHER slot can be handed the very id a parked item names, and a
+rotation-only fix issues that item to it: a `SET_PARAM` the new module never asked for.
+DEMONSTRATED, not argued: with `item.retired` dropped from the drain loop's test (built, run,
+reverted — not pushed), `User Story 1 AS3: an unreportable dropped operation does not stop the
+engine discovering another slot` fails two assertions — the parked item leaves the ring
+(`param_queued` 0, not 1) and one report of 128 is lost — and is the only case in all 27 binaries
+to fail. `ParamOpItem::retired` marks an operation this engine has already given up on, so it is
+in the ring for its report alone and is never issued however the rig changes around its node id.
+
+**The gap.** `data-model.md` §6's struct listing (`specs/003-host-core-engine/data-model.md:137`)
+does not have the field, and agents do not edit Spec Kit artefacts outside the Spec Kit workflow
+(CLAUDE.md working agreements). The same gap already stands for `LifecycleEvent::slot`, which §7's
+listing does not have either, so this is the second instance of one pattern rather than a new
+kind of divergence. No memory is spent: `ParamOpItem`'s seven bytes already pad to eight.
+
+**Recommendation:** amend `data-model.md` §6 to list `bool retired` with the one-line rationale
+above, and §7 to list `slot`, resolving both instances together — the listings are descriptive of
+the host-core's own types, carry no protocol semantics and no wire format, and
+`protocol/omgp-protocol.yaml` is untouched either way. Alternatives: (b) keep the flag out of the
+struct and hold unreportable items in a second ring of their own — lossless and needs no flag, but
+costs `LIMIT_max_nodes` more `ParamOpItem`s of static RAM on a target where the first ring is
+already sized for the worst case, to solve a bookkeeping problem one existing pad byte solves;
+(c) purge the parameter ring of an id's items when `reconcile_slot_map()` RE-ASSIGNS that id,
+which needs no flag but loses a report whenever the shared §8a ring is full at that instant —
+re-opening, on a narrower path, the FR-023 silence round 3 closed. (a) is recommended.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/data-model.md` §6
+and §7 (Spec Kit artefacts; agents do not edit them outside the Spec Kit workflow).
+**Related:** #701, `tasks.md` T030, spec FR-005/FR-010/FR-023/FR-028, User Story 1 AS3,
+`core/core_types.hpp` (`ParamOpItem`, `LifecycleEvent::slot`), `CoreEngine::drain_params()`.

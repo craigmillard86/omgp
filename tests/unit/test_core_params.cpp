@@ -1325,6 +1325,7 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     Rig rig;
     bring_up_quiet_with_spare(rig);
     CoreEngine& engine = rig.engine();
+    const uint8_t departed = rig.a_discovered_node();
     REQUIRE(strand_a_ring_of_sets(rig, 0) == 1u); // one item parked, the shared ring full
     const size_t discovered_before = rig.discovered_count();
 
@@ -1334,10 +1335,30 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     rig.run_until("the module in the spare slot to be discovered",
                   [&] { return rig.discovered_count() > discovered_before; });
     CHECK(rig.discovered_count() == discovered_before + 1u);
-    // And the parked item is still parked, not lost to make room for the discovery: the two
-    // properties hold together, which is what distinguishes this fix from dropping the report.
+
+    // The SECOND half, and the reason this case is also the oracle for misaddressing: FR-010
+    // returns a departed module's node id to the pool at once and the next newly occupied slot
+    // takes the lowest free one, so the module just discovered in slot 4 holds the very id the
+    // parked Set names. The parked item must still be parked — not issued to a module that
+    // never asked for it, and not counted away under §8a to make room for the discovery. Both
+    // properties hold together, which is what distinguishes this from simply dropping the
+    // report; with ParamOpItem::retired not consulted, this is the assertion that fails.
+    CHECK(engine.discovery_state(departed) == DiscoveryState::Discovered); // the id was REUSED
     CHECK(Bk::param_queued(engine) == 1u);
-    CHECK(engine.dropped_deliveries() == 0u);
+    // dropped_deliveries() is NOT asserted zero here and the reason is worth stating: the
+    // discovery this case forced has its own NodeDiscovered event, and the application has still
+    // not drained, so §8a refuses and counts THAT — correctly, and it is a health-stream loss,
+    // not a parameter one. The counter cannot tell the two apart (which is its own follow-up),
+    // so the oracle for the parameter stream is the count of reports actually delivered below.
+
+    // And it is still reportable once the application drains: parked, never lost.
+    for (uint64_t i = 0; i < 4000u && Bk::param_queued(engine) != 0u; ++i) {
+        engine.drain_callbacks(kParamCapacity * 4u);
+        rig.step(byte_us());
+    }
+    REQUIRE(Bk::param_queued(engine) == 0u);
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == kParamCapacity);
 }
 
 TEST_CASE("FR-005: a queued operation for a HEALTHY node is issued while an unreportable drop is "
