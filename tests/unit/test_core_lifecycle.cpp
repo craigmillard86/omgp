@@ -267,9 +267,10 @@ constexpr uint16_t kParamValue = 1234;
 
 // --- the rig ------------------------------------------------------------------------------------
 //
-// ONE MODULE PER BACKPLANE in every case that scripts module answers, for contracts/mock-l3-node.md's
-// own reason: a module is addressed through its backplane's trunk address, so two modules behind one
-// backplane share one script and no case could say which of them answered.
+// ONE MODULE PER BACKPLANE in every case that scripts module answers, for the reason
+// contracts/mock-l3-node.md gives: a module is addressed through its backplane's own trunk
+// address, so two modules behind one backplane share one script and no case could then say which
+// of them answered.
 class Rig {
   public:
     Rig() : node_(clock_), descriptor_(make_descriptor()) {
@@ -521,7 +522,8 @@ TEST_CASE("US5 AS1: a module reaching Discovered is reported live exactly once, 
     CHECK(rig.recorder().count(LifecycleKind::NodeRemoved) == 0u);
 }
 
-TEST_CASE("US5 AS2: a slot reported unoccupied is reported gone exactly once and the id leaves use") {
+TEST_CASE("US5 AS2: a slot reported unoccupied is reported gone exactly once and the id leaves "
+          "use") {
     Rig rig;
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t node = rig.bring_up(bp);
@@ -548,7 +550,8 @@ TEST_CASE("US5 AS3: a slot re-occupied is reported rediscovered, never discovere
     rig.install_live(bp, 0x00u);
     rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
     rig.install_live(bp, 0x01u);
-    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRediscovered) == 1u; }, 200u);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRediscovered) == 1u; },
+                  200u);
 
     CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
     CHECK(rig.recorder().first(LifecycleKind::NodeRediscovered).ev.node_id == node);
@@ -563,7 +566,8 @@ TEST_CASE("US5 AS1-AS3: occupied, vacant and occupied again within a few superfr
     rig.install_live(bp, 0x00u);
     rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
     rig.install_live(bp, 0x01u);
-    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRediscovered) == 1u; }, 200u);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRediscovered) == 1u; },
+                  200u);
 
     // Edge Cases, spec.md: slot flapping is never coalesced — all three arrive, in the order the
     // rig produced them. A de-bouncing engine that reported only the net effect would deliver one.
@@ -824,9 +828,15 @@ TEST_CASE("R-03 cascade: a module behind a backplane that goes SUSPECT is report
     rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; }, 80u);
     const Delivery bp_suspect = rig.recorder().first(LifecycleKind::BackplaneSuspect);
     REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
-    // Same superframe, not some later one: a module whose own TRUNK_suspect_after_failures counter
-    // had to run out first would be reported superframes afterwards.
+    // Same superframe, not some later one, and adjacent in the delivered stream — the cascade is
+    // enqueued by the same on_notice() call that enqueued the backplane's own report. A module
+    // whose own TRUNK_suspect_after_failures counter had to run out first would be reported
+    // superframes afterwards, and on this rig would never be reported at all: a silent backplane
+    // carries no module-addressed traffic, so nothing could advance that counter (which is what
+    // makes the REQUIRE above the discriminating check, not this one).
     CHECK(rig.recorder().first(LifecycleKind::NodeSuspect).superframe == bp_suspect.superframe);
+    CHECK(rig.recorder().index_of(LifecycleKind::NodeSuspect) ==
+          rig.recorder().index_of(LifecycleKind::BackplaneSuspect) + 1u);
     CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
     // Still exactly one once the backplane goes OFFLINE too, plus its own NodeOffline.
     rig.run_for(static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u +
@@ -943,8 +953,7 @@ TEST_CASE("FR-021: run_superframe() invokes no callback, whatever it produces, a
 
     // A bounded drain invokes at most its budget.
     rig.engine().drain_callbacks(1);
-    const size_t after_one =
-        rig.recorder().deliveries.size() + rig.recorder().result_ids.size();
+    const size_t after_one = rig.recorder().deliveries.size() + rig.recorder().result_ids.size();
     CHECK(after_one <= 1u);
     rig.engine().drain_callbacks(2);
     CHECK(rig.recorder().deliveries.size() + rig.recorder().result_ids.size() <= after_one + 2u);
