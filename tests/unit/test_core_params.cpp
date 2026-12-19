@@ -272,9 +272,25 @@ class Rig {
     // the next T_poll, so the demand drain cannot issue the queued operation first. Calling
     // reconcile_slot_map() directly is what contracts/core-cpp.md makes it public for.
     void unplug_slot(uint8_t slot) {
+        set_slot(slot, false);
+    }
+
+    // The MIRROR of unplug_slot(): a module appears in a slot that was empty, by the same two
+    // halves and for the same reasons. This is how a case observes whether the engine can still
+    // DISCOVER a slot (User Story 1 AS3) while something else is parked on a demand ring;
+    // install() leaves a slot spare for it by counting more slots than it fills.
+    void plug_slot(uint8_t slot) {
+        set_slot(slot, true);
+    }
+
+    void set_slot(uint8_t slot, bool occupied) {
         std::vector<L3Step>& steps = scripts_[bp_addr_];
         REQUIRE(!steps.empty());
-        occupied_ &= ~(1u << slot);
+        if (occupied) {
+            occupied_ |= (1u << slot);
+        } else {
+            occupied_ &= ~(1u << slot);
+        }
         steps[0] = L3Step::of(SlotMapStep{slot_count_, occupied_, occupied_});
         node_.set_script(bp_addr_, steps.data(), steps.size());
 
@@ -445,6 +461,45 @@ void bring_up_quiet(Rig& rig) {
     REQUIRE(rig.engine().dropped_deliveries() == 0u);
     REQUIRE(Bk::results_pending(rig.engine()) == 0u);
     rig.recorder().clear();
+}
+
+// bring_up_quiet() on a backplane with FIVE slots and only four of them filled, so a case can
+// plug a module into the fifth later and ask whether the engine still discovers it.
+void bring_up_quiet_with_spare(Rig& rig) {
+    rig.install(omgp::ADDR_backplane_min, 5, 0x0Fu);
+    rig.run_until_discovered(4);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.engine().dropped_deliveries() == 0u);
+    REQUIRE(Bk::results_pending(rig.engine()) == 0u);
+    rig.recorder().clear();
+}
+
+// Fills the parameter ring with Sets for slot `slot`'s module, empties that slot under them
+// (FR-010) and runs the resulting drop burst to a standstill with NO application drain — the
+// real path's own timing, for the reason the `WHOLE RING` case states. Leaves the shared §8a
+// lifecycle ring FULL (the departure's own NodeRemoved plus every report that fitted) and one
+// item carried over in the parameter ring with nowhere to report. Returns what is still queued,
+// which every caller asserts is exactly one.
+size_t strand_a_ring_of_sets(Rig& rig, uint8_t slot) {
+    CoreEngine& engine = rig.engine();
+    const uint8_t target = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 0, 0}); // the module WOULD answer, were it there
+    for (size_t i = 0; i < kParamCapacity; ++i) {
+        REQUIRE(engine.set_param(target, static_cast<uint8_t>(i & 0x7Fu), 0, 100) ==
+                CoreStatus::Ok);
+    }
+    REQUIRE(Bk::param_queued(engine) == kParamCapacity);
+
+    rig.unplug_slot(slot);
+    REQUIRE(engine.discovery_state(target) != DiscoveryState::Discovered);
+    rig.run_until("the drop burst to start", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) > 0u;
+    });
+    for (int i = 0; i < 64; ++i) { // every pass the burst can make, run to a standstill
+        rig.step(byte_us());
+    }
+    REQUIRE(engine.dropped_deliveries() == 0u); // nothing counted away; see the `WHOLE RING` case
+    return Bk::param_queued(engine);
 }
 
 } // namespace
@@ -1252,6 +1307,65 @@ TEST_CASE("FR-023: a WHOLE RING of queued Sets whose node leaves is reported to 
     // One report per accepted operation, and no outcome counted as undeliverable.
     CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == queued);
     CHECK(engine.dropped_deliveries() == 0u);
+}
+
+TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the engine "
+          "discovering another slot [params][us2]") {
+    // The COST of the carry-over above, and the bound on it. An item whose report has nowhere to
+    // go keeps its place in the parameter ring — correct — but drain_params() must not then tell
+    // issue_demand() that the superframe's DEMAND BUDGET is spent, because the budget is not
+    // what ran out and the whole demand phase after the parameter ring is withheld with it: the
+    // descriptor-recovery sweep, retry_stalled_desc() and scan_identify() all sit behind that
+    // return. Its clearing condition is OUTSIDE the engine (only drain_callbacks() frees a §8a
+    // slot), so an application that drains in blocks loses IDENTIFY for the whole window and one
+    // that never drains loses it for ever — a module plugged in is then never discovered at all.
+    // That is verbatim the criterion issue_demand() is built around and cites twice: a slot
+    // whose module does not answer "does not block the discovery of any other slot or
+    // backplane". Red team/review, PR #973 rounds 6 and 7, finding F1.
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    REQUIRE(strand_a_ring_of_sets(rig, 0) == 1u); // one item parked, the shared ring full
+    const size_t discovered_before = rig.discovered_count();
+
+    // A module appears in the spare slot, and the application has still not drained — so the
+    // parked item is still parked for every superframe this takes.
+    rig.plug_slot(4);
+    rig.run_until("the module in the spare slot to be discovered",
+                  [&] { return rig.discovered_count() > discovered_before; });
+    CHECK(rig.discovered_count() == discovered_before + 1u);
+    // And the parked item is still parked, not lost to make room for the discovery: the two
+    // properties hold together, which is what distinguishes this fix from dropping the report.
+    CHECK(Bk::param_queued(engine) == 1u);
+    CHECK(engine.dropped_deliveries() == 0u);
+}
+
+TEST_CASE("FR-005: a queued operation for a HEALTHY node is issued while an unreportable drop is "
+          "carried over [params][us2]") {
+    // The same return, read the other way. The carried-over item is PEEKED at the head of the
+    // ring, so stopping the drain on it also starves every parameter operation behind it —
+    // including one for a module that is present and answering, which has nothing to do with the
+    // departed slot or with the full §8a ring. An item whose report has nowhere to go therefore
+    // loses its PLACE and keeps its turn, exactly as FR-028's demoted target does in
+    // rotate_past_demoted(): rotated to the back, so the ring still makes progress.
+    // Red team, PR #973 round 6, finding F2.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    REQUIRE(strand_a_ring_of_sets(rig, 0) == 1u);
+
+    // a_discovered_node() now names a SURVIVING module: slot 0's left the rig above.
+    const uint8_t healthy = rig.a_discovered_node();
+    REQUIRE(engine.set_param(healthy, 9, 0, 42) == CoreStatus::Ok);
+    REQUIRE(Bk::param_queued(engine) == 2u);
+
+    rig.run_until("the healthy node's Set to be issued past the carried-over drop",
+                  [&] { return Bk::param_queued(engine) < 2u; });
+    // Exactly one item left: the healthy Set went out and was accepted (§3.1's empty response,
+    // so SILENT and no further demand on the full ring), and the parked drop is still parked.
+    CHECK(Bk::param_queued(engine) == 1u);
+    CHECK(engine.dropped_deliveries() == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u); // nothing delivered yet
 }
 
 TEST_CASE("CLAUDE.md rule 7: an answer that is not this request's own response yields a not-ok "
