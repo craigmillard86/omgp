@@ -7223,3 +7223,132 @@ document gives. (a) is recommended; (c) stays queued behind #157.
 (Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
 #714, `tasks.md` T043, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §7/§8/§10.5,
 CLAUDE.md golden rules 2 and 6, #157, the 2026-09-06 "#110 F1b" entry.
+
+## 2026-12-19 — T043 (#714), review round 1: `ERR_UNKNOWN_TARGET` is "unknown param/channel", so the two-outcome rule above is wrong for parameter operations
+
+**Supersedes** the 2026-12-19 "T043 (#714): which module-addressed answers count as a liveness
+failure" entry above (append-only: that entry stands as the record of what was first implemented;
+this one is what PR #1064's review round 1 replaced it with). It does not supersede its
+**Recommendation** that R-03 or FR-022 state the rule explicitly — that recommendation now applies
+to the three-outcome rule below.
+
+**The defect in the superseded rule.** It treated an answered `ERROR`/`ERR_UNKNOWN_TARGET` as the
+backplane disowning the slot *whatever opcode was asked*. But `protocol/omgp-protocol.yaml`'s
+`error_codes` table defines `ERR_UNKNOWN_TARGET: 0x03` as **"unknown param/channel"**, and
+`docs/protocol-l3.md` §3.1's table says the same — so for a `SET_PARAM`/`GET_PARAM` it is equally
+the answer a LIVE module gives for a parameter it never declared. `core/` validates neither
+`param_id` nor `scope` against the descriptor (`param_target_ready()` tests `in_use` and
+`DiscoveryState::Discovered` only), so an application calling `get_param(node, 99, 0)` three times
+on a healthy module reached `NodeSuspect` and then `NodeOffline` for a module that answered every
+single request. trunk §8 offers `ERR_UNKNOWN_TARGET` only as an **example** of what a bridge may
+answer on a module's behalf ("the answer set is not closed to two elements"), which does not make
+that its exclusive meaning.
+
+**A second defect of the same shape.** The rule also made every non-failure *positive evidence of
+life*, `ERR_BUSY` included, which **cleared a delivered `NodeOffline` and reported
+`NodeRecovered`** on an answer the module never gave: trunk §8 makes `ERR_BUSY` precisely the
+answer a backplane returns *instead of* reaching the module. The superseded entry disclosed only
+the other half of this (an unbounded `ERR_BUSY` keeping a count fresh); reversing an already
+delivered `NodeOffline` is separable from that open question and is a false positive on US5 AS5's
+own guarantee.
+
+**What this change does.** Three outcomes, not two (`CoreEngine::ModuleEvidence`):
+- **`Unreachable`** — no answer at all (`link::Master` retry exhaustion, trunk §7), or
+  `ERROR`/`ERR_UNKNOWN_TARGET` to a request that names **no parameter and no channel**
+  (`IDENTIFY`, `READ_DESC`, `GET_EVENT`), where trunk §8's "a slot with no live module" is the
+  only reading left.
+- **`Alive`** — any non-`ERROR` answer (only the module can produce an `IdentifyResp`, a
+  descriptor chunk or a parameter value), or an `ERROR` carrying any code other than `ERR_BUSY`
+  and `ERR_UNKNOWN_TARGET`, which is the module itself refusing the request.
+- **`Inconclusive`** — advances nothing and clears nothing: `ERR_BUSY`, an unreadable answer, and
+  `ERR_UNKNOWN_TARGET` to a `SET_PARAM`/`GET_PARAM`. The failing request still reaches the
+  application through `on_param_result` (FR-023/FR-024), which is where it learns it asked for
+  something the module does not have.
+
+**Recommendation:** (a) adopt the three-outcome rule and state it in `research.md` R-03 or spec
+FR-022. Alternatives: (b) resolve the parameter ambiguity at source instead — validate `param_id`
+and `scope` against the cached descriptor in `get_param()`/`set_param()` and refuse an undeclared
+pair before it reaches the wire, after which `0x03` to a parameter operation IS unambiguous; this
+is the stronger answer and is also a user-visible API change belonging to T027's story, not this
+one. (c) give the protocol a distinct "no live module in that slot" error code, which removes the
+ambiguity everywhere but is a YAML + `docs/protocol-l3.md` change and therefore a human ruling
+(CLAUDE.md golden rule 1). (a) now; (b) is the one to revisit when parameter validation lands,
+and it would let the `ParamSet`/`ParamGet` arm of `classify_module_answer()` become `Unreachable`.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#714, PR #1064 review round 1, `tasks.md` T043, spec US5 AS4/AS5 / FR-022 / FR-023 / FR-024,
+`protocol/omgp-protocol.yaml` `error_codes`, `docs/protocol-l3.md` §3.1,
+`docs/trunk-link-layer.md` §8/§10.5, CLAUDE.md golden rules 1/6/11, #157, the 2026-09-06
+"#110 F1b" entry, and the superseded entry above.
+
+## 2026-12-19 — T042/T043 (#713/#714), review round 1: how a module the CASCADE degraded gets back to live
+
+**Context:** raised by PR #1064's review round 1. R-03's cascade degrades every module behind a
+`SUSPECT`/`OFFLINE` backplane "immediately, independent of its own `consecutive_failures`". As
+first implemented, nothing cascaded back: recovery was produced only by `note_module_outcome()`,
+i.e. by a module-addressed transaction concluding — and `core/` issues none of its own once a
+module's discovery and demand work are done. A module whose backplane went quiet and then came
+back was therefore left reported `NodeOffline` **indefinitely**, until the application happened to
+submit a parameter operation. Spec US5 AS5 and the story's own title ("the application always
+knows which nodes are live") are not met by that.
+
+**The tension.** R-03 says a module "recovers only when both its backplane and its own polling say
+so", which reads as forbidding a cascade back — but for a module the cascade degraded, its own
+polling never said anything bad in the first place, so there is nothing for it to retract.
+
+**What this change does.** `link::Notice::RECOVERED` for a backplane restores (and reports
+`NodeRecovered` for) exactly those modules behind it whose own `consecutive_failures` never
+reached `TRUNK_suspect_after_failures` — read as "its backplane now says so, and its own polling
+never said otherwise". A module that condemned itself answers for itself, exactly as before.
+`BUS_RECOVERED` still restores nothing: trunk §7 clears a declared bus fault on one address
+answering, which says nothing about the other fourteen, and each backplane's own `RECOVERED`
+follows for the ones that really came back.
+
+**Recommendation:** (a) adopt the above and state it in R-03 beside the cascade sentence.
+Alternatives: (b) issue a liveness re-probe (a module-addressed `GET_STATUS` or `IDENTIFY`) for
+every module in `suspect_or_worse` and recover only on its answer — strictly more honest, since it
+asks the module rather than inferring, and strictly more expensive: it is new scheduled traffic in
+a superframe plan whose budget FR-004/FR-005 already bound, and it needs a rate no document gives.
+(c) leave the module unreachable until the application asks — rejected: it makes the lifecycle
+stream's accuracy depend on application traffic, which is the opposite of US5. (b) is the one to
+revisit if a module-addressed health poll is ever added; it would subsume this rule entirely.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#713, #714, PR #1064 review round 1, `tasks.md` T042/T043, spec US5 AS5 / FR-022,
+`docs/trunk-link-layer.md` §7, `CoreEngine::restore_nodes_behind()`.
+
+## 2026-12-19 — T043 (#714), review round 1: liveness events for a node no presence event ever announced
+
+**Context:** raised by PR #1064's review round 1 (both reviewers; one routed it blocking, one a
+follow-up). As first implemented, derived module liveness was applied to every `in_use` node,
+which includes the discovery `IDENTIFY`/`READ_DESC` issued **before** `NodeDiscovered` is ever
+delivered. A slot reported occupied whose module never answers — the shape
+`tests/unit/test_core_discovery.cpp`'s header note 1 scripts, a backplane answering
+`ERR_UNKNOWN_TARGET` for its slot for ever — therefore produced `NodeSuspect`, and after the
+dwell `NodeOffline`, for a node id the application had never been told existed.
+
+**The gap.** Spec US5 AS4 is scoped to "an **enrolled** module" and AS1 makes `NodeDiscovered` the
+first thing an application hears about a node, but `data-model.md` §7 does not state an ordering
+between the presence kinds and the health kinds, so neither reading is written down.
+
+**What this change does.** Both liveness paths — `note_module_outcome()` from a concluded
+transaction and `degrade_nodes_behind()` from a backplane notice — skip a node that is not
+`DiscoveryState::Discovered`. Discovery retries for such a slot are untouched; they are simply not
+liveness evidence. The effect is that no health event can precede the presence event for its node.
+
+**Recommendation:** (a) adopt it and state in `data-model.md` §7 that a health kind is delivered
+only for a node already announced by `NodeDiscovered`/`NodeRediscovered`. Alternatives: (b) report
+liveness for an undiscovered slot as well and state in §7 that health events may precede presence
+events — defensible (an application arguably wants to know a slot is occupied but dead), but it
+needs its own kind or its own presence event first, since `NodeSuspect` for an id the application
+cannot name is not actionable; (c) deliver a presence event at slot-occupancy time instead, which
+US5 AS1 explicitly rejects ("fully identified and described"). (a) now; (b) is the one to revisit
+if an operator-facing "occupied but never answered" signal is ever wanted, which is closer to F5's
+CLI story than to this one.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/data-model.md` §7
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#714, PR #1064 review round 1, `tasks.md` T043, spec US5 AS1/AS4 / FR-017 / FR-022,
+`tests/unit/test_core_discovery.cpp` header note 1.

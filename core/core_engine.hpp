@@ -233,7 +233,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // notice for a backplane address becomes the matching LifecycleKind::Backplane*, and
     // BUS_FAULT/BUS_RECOVERED become the bus-level kinds carrying node_id 0 (data-model.md §7).
     // SUSPECT, OFFLINE and BUS_FAULT also cascade onto the modules behind that backplane
-    // (degrade_nodes_behind()) — spec FR-022 reports each health transition as its OWN event, so
+    // (degrade_nodes_behind()), and RECOVERED cascades back for the modules that cascade degraded
+    // (restore_nodes_behind()) — spec FR-022 reports each health transition as its OWN event, so
     // the backplane's report and its modules' reports both arrive and neither replaces the other.
     //
     // Calls NO link::HealthTracker method, not even state() or poll_due(): link/health.hpp:25-31
@@ -379,20 +380,32 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // --- derived module liveness (spec FR-022, research.md R-03) ----------------------------
 
+    // What one concluded module-addressed transaction proves about the MODULE in the slot — which
+    // is NOT the same question as what it proves about the backplane that bridged it (trunk §8).
+    // Three outcomes, because two would force an answer that proves nothing into one of the two
+    // that do: `Alive` is positive evidence (the module answered, including by refusing the
+    // request), `Unreachable` is positive evidence of absence (nothing answered, or the bridge
+    // disowned the slot), and `Inconclusive` is the honest third — the bridge answered on the
+    // module's behalf, or the answer is ambiguous or unreadable.
+    enum class ModuleEvidence : uint8_t { Alive, Unreachable, Inconclusive };
+
     // R-03: one module-addressed transaction's outcome, applied to that module's OWN liveness.
-    // `failed` is the caller's classification (see answer_disowns_module()); a failure advances
-    // NodeRecord::consecutive_failures and enqueues LifecycleKind::NodeSuspect on the
-    // TRUNK_suspect_after_failures-th, and anything else resets the count and enqueues
-    // NodeRecovered if this module was unreachable. Called only for a transaction whose L3 node id
-    // names a module — a status poll, a slot map and an enrolment probe all carry a BACKPLANE
-    // address there (trunk §5/§8), and backplane health is link::HealthTracker's, forwarded, not
-    // derived (on_notice()).
+    // `evidence` is the caller's classification (see classify_module_answer()): `Unreachable`
+    // advances NodeRecord::consecutive_failures and enqueues LifecycleKind::NodeSuspect on the
+    // TRUNK_suspect_after_failures-th, `Alive` resets the count and enqueues NodeRecovered if this
+    // module was unreachable, and `Inconclusive` does neither. Called only for a DISCOVERED node
+    // whose L3 node id names a module — a status poll, a slot map and an enrolment probe all carry
+    // a BACKPLANE address there (trunk §5/§8), and backplane health is link::HealthTracker's,
+    // forwarded, not derived (on_notice()).
     //
-    // Recovery needs no separate "is its backplane up again?" test, which R-03's "recovers only
-    // when both its backplane and its own polling say so" might suggest: a module-addressed answer
-    // only exists because that module's backplane bridged it (trunk §8), so a non-failed outcome
-    // here IS evidence about both. Proved by construction from the addressing rule, not assumed.
-    void note_module_outcome(uint8_t node_id, NodeRecord& node, bool failed, uint64_t now_us);
+    // What recovery here does NOT need is a separate "is its backplane up again?" test: an answer
+    // only the module could have produced exists only because that module's backplane bridged it
+    // (trunk §8), so `Alive` is evidence about both (proved by construction from the addressing
+    // rule). What it DOES need is that `Alive` really is such an answer, which is
+    // classify_module_answer()'s whole job — a bridged ERR_BUSY is the bridge answering for a
+    // module it never reached, and is not one.
+    void note_module_outcome(uint8_t node_id, NodeRecord& node, ModuleEvidence evidence,
+                             uint64_t now_us);
     // trunk §7's one time-only module transition (SUSPECT -> OFFLINE), the module-level twin of
     // link::HealthTracker::tick(). Once per superframe from open_superframe(), reading
     // kModuleOfflineAfterSuspectUs against NodeRecord::suspect_since_us. It has to be a tick
@@ -406,28 +419,43 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // bus-level notices' own address, trunk §5) means EVERY in-use module, which is what a
     // declared bus fault reports.
     void degrade_nodes_behind(uint8_t backplane_addr, bool to_offline);
+    // The cascade's INVERSE, on link::Notice::RECOVERED for that backplane, and spec US5 AS5's
+    // only route back for a module that never failed on its own account: this engine issues no
+    // module-addressed traffic of its own once a module's discovery and demand work are done, so
+    // without this a module degraded purely by its backplane stays reported OFFLINE until the
+    // APPLICATION happens to submit a parameter operation. Restores (and reports NodeRecovered
+    // for) only the modules behind `backplane_addr` whose own consecutive_failures never reached
+    // TRUNK_suspect_after_failures — R-03's "recovers only when both its backplane and its own
+    // polling say so", read as: its backplane now says so and its own polling never said
+    // otherwise. A module that condemned itself answers for itself.
+    void restore_nodes_behind(uint8_t backplane_addr);
     // One module's step of that cascade, and of nothing else. MONOTONE: a healthy module is
     // reported NodeSuspect, a suspect one NodeOffline, and neither kind is reported twice — so the
     // application never sees NodeOffline for a module it was never told was suspect, and a
     // standing condition re-observed by a later notice enqueues nothing.
     void degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us);
-    // Whether an ANSWERED module-addressed transaction's response is the backplane disowning the
-    // slot on the module's behalf: protocol-l3 §3.1's ERROR carrying ERR_UNKNOWN_TARGET, which
-    // trunk §8 defines as the answer "for a slot with no live module". That, and a transaction
-    // that got no answer at all, are the two failures R-03's "consecutive failed or absent
-    // answers" names.
+    // What an ANSWERED module-addressed transaction's response proves about the module, judged
+    // against the REQUEST it answers (`kind`) as well as its own bytes. The three outcomes and
+    // their reasons are at the definition; the two that matter to a reader here are:
     //
-    // ERR_BUSY is deliberately NOT one of them, and neither is any other error code: trunk §8
-    // MANDATES ERR_BUSY while the module bus is still working and CLAUDE.md rule 6 makes it the
-    // correct answer rather than a stall, so counting it would report a healthy-but-loaded rig's
-    // modules unreachable; and every other code is the module itself refusing a request, which is
-    // evidence that it is alive. The consequence — a backplane answering ERR_BUSY for ever keeps a
-    // dead module's liveness fresh — is the unbounded-busy question docs/OPEN-QUESTIONS.md leaves
-    // open (2026-09-06 "#110 F1b", trunk §10.5) and is not decided here.
+    //   * ERR_BUSY is never a failure AND never proof of life. trunk §8 makes it the answer a
+    //     backplane returns instead of reaching the module, so it is the BRIDGE's answer about
+    //     itself. Counting it would report a healthy-but-loaded rig's modules unreachable
+    //     (CLAUDE.md rule 6 makes it the correct answer rather than a stall); clearing a delivered
+    //     NodeOffline on it would tell the application a dead module is live again.
+    //   * ERR_UNKNOWN_TARGET is a failure only for a request that names no parameter and no
+    //     channel. protocol/omgp-protocol.yaml defines 0x03 as "unknown param/channel", so a
+    //     module answers it itself for a parameter it never declared; trunk §8 ALSO offers it as
+    //     the bridge's answer "for a slot with no live module". For IDENTIFY, READ_DESC and
+    //     GET_EVENT only the second reading exists.
+    //
+    // The consequence this leaves open — a bridge answering ERR_BUSY for ever keeps a module's
+    // count wherever it stood — is docs/OPEN-QUESTIONS.md's unbounded-busy question (2026-09-06
+    // "#110 F1b", trunk §10.5, #157) and is not decided here.
     //
     // TOTAL for any bytes (CLAUDE.md rule 7): nothing here indexes a payload by hand, so an
-    // arbitrary message decodes to "not a disowning answer" rather than over-reading.
-    bool answer_disowns_module(const uint8_t* resp, size_t len) const;
+    // arbitrary message decodes to Inconclusive rather than over-reading.
+    ModuleEvidence classify_module_answer(TxKind kind, const uint8_t* resp, size_t len) const;
     // One lifecycle event naming one node and nothing else — the shape every presence and liveness
     // report in this engine takes. Collapses the five-line LifecycleEvent{} + kind + node_id +
     // enqueue sequence the forwarding and cascade paths would otherwise repeat eleven times.
