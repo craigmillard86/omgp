@@ -1274,3 +1274,82 @@ TEST_CASE("CLAUDE.md rule 5: select_channel() and the per-superframe timeout che
     // included.
     REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchTimedOut) == 1u);
 }
+
+// --- FR-020 / User Story 1 AS3: this ring's position does not starve the rings behind it -------
+
+namespace {
+
+// The horizon, in superframes, these two cases allow a second module's discovery. A HORIZON, not
+// an assertion about latency: each case asserts that discovery completes inside it, and the control
+// case is what shows the number is reachable at all.
+constexpr uint32_t kDiscoveryHorizon = 600;
+
+// Runs until one more module is Discovered, calling `before_step` ahead of every step, and fails by
+// name at kDiscoveryHorizon superframes rather than leaving a later assertion to report the
+// absence. Returns how many superframes it took.
+template <typename Before>
+uint32_t run_until_one_more_discovered(Rig& rig, size_t before, Before before_step) {
+    const uint32_t sf0 = rig.transcript().last_superframe();
+    for (;;) {
+        before_step();
+        rig.step();
+        if (rig.discovered_ids().size() > before) {
+            return rig.transcript().last_superframe() - sf0;
+        }
+        if (rig.transcript().last_superframe() > sf0 + kDiscoveryHorizon) {
+            FAIL("no further module was discovered within "
+                 << kDiscoveryHorizon << " superframes: SELECT_CHANNELs "
+                 << rig.transcript().count(omgp::OP_SELECT_CHANNEL) << ", IDENTIFYs "
+                 << rig.transcript().count(omgp::OP_IDENTIFY) << ", GET_EVENTs "
+                 << rig.transcript().count(omgp::OP_GET_EVENT));
+            return 0;
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("US1 AS3/FR-020: an application re-requesting a switch EVERY superframe does not starve "
+          "the discovery behind this ring") {
+    // settle_ms = 0 is protocol-l3 §3.2's instant DSP module, and the worst case for this ring: a
+    // switch to such a module is reported at the superframe after it reaches the wire, so
+    // select_channel() is admissible again every superframe and the application can keep one item
+    // in this ring for ever. A descriptor with no SWITCHING record reads the same way
+    // (descriptor_settle_ms(); docs/OPEN-QUESTIONS.md 2026-12-20).
+    Rig rig(0);
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
+    rig.install(kBp2, kNeverSettles, 0); // a second module, neither enrolled nor identified yet
+    const size_t before = rig.discovered_ids().size();
+    REQUIRE(before == 1u);
+
+    // User Story 1 AS3's own criterion ("does not block the discovery of any other slot or
+    // backplane") applied to the ring this task adds AHEAD of R-07's three. Before the floor in
+    // issue_demand(), this ring took the demand slot of EVERY superframe: 269 SELECT_CHANNELs in
+    // 269 superframes, 0 GET_EVENTs, 0 further IDENTIFYs, discovery frozen at 1 of 2 modules
+    // (red-team round 4 on PR #1085, reproduced by this case).
+    const auto ask_again = [&] { (void)rig.engine().select_channel(id, kWanted); };
+    const uint32_t took = run_until_one_more_discovered(rig, before, ask_again);
+    REQUIRE(rig.discovered_ids().size() == before + 1u);
+    // Non-vacuous the other way too: the application was served throughout, so what the floor gives
+    // the rings behind it is a SHARE of the demand phase and not this ring switched off.
+    REQUIRE(rig.transcript().count(omgp::OP_SELECT_CHANNEL) > 1u);
+    WARN("discovery under a switch requested every step took "
+         << took << " superframes, with " << rig.transcript().count(omgp::OP_SELECT_CHANNEL)
+         << " SELECT_CHANNELs issued");
+}
+
+TEST_CASE("US1 AS3/FR-020 control: the same rig and the same horizon, with no switch requested") {
+    // The control for the case above, and the reason it is evidence rather than a tautology: a
+    // horizon generous enough to pass says nothing about the ring unless the same rig, stepped the
+    // same way, reaches discovery inside it with the select_channel() call as the only difference.
+    Rig rig(0);
+    (void)rig.bring_up(kBp, kNeverSettles);
+    rig.install(kBp2, kNeverSettles, 0);
+    const size_t before = rig.discovered_ids().size();
+    REQUIRE(before == 1u);
+
+    const uint32_t took = run_until_one_more_discovered(rig, before, [] {});
+    REQUIRE(rig.discovered_ids().size() == before + 1u);
+    REQUIRE(rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 0u);
+    WARN("discovery with no switch requested took " << took << " superframes");
+}
