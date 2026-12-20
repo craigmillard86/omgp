@@ -7398,3 +7398,69 @@ then rest on an answer and the Alive path's reset would be the only one.
 #713, #714, PR #1064 review round 3 and red team round 3 (ATK-2/ATK-8), the 2026-12-19
 T042/T043 entry above, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §5/§7/§8,
 `CoreEngine::complete_request()` and `CoreEngine::restore_nodes_behind()`.
+
+## 2026-12-20 — T042/T043 (#712), red team round 4: an unanswered bridged transaction belongs to the slot when the BRIDGE's own answers bracket it
+
+**Supersedes** part (1) of the 2026-12-20 "what an UNANSWERED module-addressed transaction proves"
+entry above (red team round 4 on PR #1064); part (2) of that entry — the restore leaving
+`consecutive_failures` alone — is unchanged and is not reopened here. Appended, never edited: the
+superseded reading stays as the record of what round 3 decided and why.
+
+**What round 3's reading cost, which round 3 did not state.** "An unanswered module-addressed
+transaction is `Inconclusive`, because `health_.on_result()` has already charged it to the trunk
+address" is true of the charge being MADE and false of it SURVIVING. `link::HealthTracker` declares
+on three CONSECUTIVE failures and any `ok` resets the run (`link/health.cpp`, trunk §7), so a
+backplane that keeps answering its own status polls and answers nothing at all for its slot has that
+charge wiped every superframe, while the module's own counter — after round 3 — never advanced at
+all. Measured on the production path: 4782 module-addressed transactions observed to go unanswered,
+across 20× the OFFLINE dwell, produced no `BackplaneSuspect`, no `NodeSuspect` and no `NodeOffline`,
+with `consecutive_failures` at 0 (red team round 4, ATK-A; the same through the application's own
+`GET_PARAM` traffic, ATK-B). The module is reported live for ever, which leaves spec US5 AS4 ("the
+application is told of each transition") unmet in a reachable configuration. Round 3 was right that
+charging one silence to two parties is wrong; charging it to neither is the opposite error.
+
+**The gap, restated.** `docs/trunk-link-layer.md` §8 fixes what a working bridge MUST answer for a
+slot it cannot reach and forbids it to stall the trunk; §5 keeps modules off the trunk. Neither
+section says which party owns a bridged transaction that nothing answered — and the host's own
+observation is that it depends on whether the bridge was answering for itself at the time, which no
+document discusses.
+
+**What this change does.** A module-addressed transaction that nothing answered is classified
+`Inconclusive` and DEFERRED, not discarded. It becomes that module's failure only when the
+backplane's own answers BRACKET it: its last own-behalf transaction (status poll, slot map or
+enrolment probe) had answered when the silence occurred, and its next own-behalf transaction answers
+too (`BackplaneRecord::own_transaction_answered`, `NodeRecord::silence_unattributed`,
+`CoreEngine::settle_bridged_silence()`). Inside that bracket trunk §8 leaves nothing else it can be:
+a bridge that demonstrably answers for itself and still produces nothing for its slot has a slot
+that produced nothing to bridge. A silence with a failure of the backplane's own on either side
+stays with the trunk address, where the tracker's run really is accumulating — so round 3's finding
+(a trunk outage's silence condemning the modules behind it and disqualifying them from the restore)
+stays closed.
+
+**The cost of THIS reading, stated.** (i) At most one silence is remembered per bracket window: a
+second unanswered transaction of the same module before its backplane's next own-behalf outcome is
+folded into the first. It under-charges, never over-charges, and on a rig polled once per superframe
+(FR-002) every silence gets a window of its own. (ii) The first unanswered bridged transaction of a
+trunk outage, if it concludes before any own-behalf transaction of that outage, does set the flag —
+and is then dropped by the failing poll that follows, which is why the round-3 case still asserts a
+counter of exactly 0 across the outage. (iii) A bridge that answers for itself but never for a
+healthy module is charged to the module rather than to itself; the host cannot distinguish those
+two, §8 makes it the bridge's obligation either way, and a module nothing can reach is unreachable
+to the application whichever party is at fault.
+
+**Recommendation:** (a) adopt, and amend R-03 to say that a bridged transaction NOTHING answered is
+evidence about the slot exactly when the backplane's own answers bracket it and about the trunk
+address otherwise — replacing the "only an ANSWER bridged back from a slot is evidence" wording the
+superseded entry proposed, which this round shows is too strong. Alternatives: (b) charge every
+unanswered bridged transaction to the module unconditionally — rejected, it is round 3's finding;
+(c) leave it charged to neither and add an engine-issued liveness re-probe for a module with no
+recent evidence (the 2026-12-19 T042/T043 entry's alternative (b)) — not rejected, and strictly
+better if ruled in, but it is new scheduled traffic and a spec question (FR-002 polls backplanes
+only), so it is not taken unattended here.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03 and
+the matching §7 wording in `quickstart.md` (Spec Kit artefacts; agents do not edit them outside the
+Spec Kit workflow). **Related:** #712, #713, #714, PR #1064 red team round 4 (ATK-A/ATK-B), the
+superseded 2026-12-20 entry and the 2026-12-19 T042/T043 entry above, spec US5 AS4/AS5 / FR-022,
+`docs/trunk-link-layer.md` §5/§7/§8, `CoreEngine::complete_request()` and
+`CoreEngine::settle_bridged_silence()`.

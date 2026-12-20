@@ -384,12 +384,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // is NOT the same question as what it proves about the backplane that bridged it (trunk §8).
     // Three outcomes, because two would force an answer that proves nothing into one of the two
     // that do: `Alive` is positive evidence (the module answered, including by refusing the
-    // request), `Unreachable` is positive evidence of absence (the bridge disowned the slot), and
-    // `Inconclusive` is the honest third — the bridge answered on the module's behalf, the answer
-    // is ambiguous or unreadable, or NOTHING answered at all. That last one belongs here and not
-    // under `Unreachable`: trunk §5 puts no module on the trunk, so a transaction that went
-    // unanswered is the backplane failing to respond, which link::HealthTracker already counts as
-    // the backplane's (see complete_request()).
+    // request), `Unreachable` is positive evidence of absence (the bridge disowned the slot, or a
+    // silence the bridge's own answers bracket — settle_bridged_silence()), and `Inconclusive` is
+    // the honest third — the bridge answered on the module's behalf, the answer is ambiguous or
+    // unreadable, or nothing answered at all AND the bracket is not yet closed. A silence is
+    // Inconclusive HERE and decided later, never discarded: trunk §5 puts no module on the trunk,
+    // so the party that failed to respond is the trunk address, and only the backplane's own next
+    // own-behalf outcome says whether that address was in fact failing (see complete_request()).
     enum class ModuleEvidence : uint8_t { Alive, Unreachable, Inconclusive };
 
     // R-03: one module-addressed transaction's outcome, applied to that module's OWN liveness.
@@ -441,6 +442,17 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // application never sees NodeOffline for a module it was never told was suspect, and a
     // standing condition re-observed by a later notice enqueues nothing.
     void degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us);
+    // Closes the bracket on every deferred module silence behind `backplane_addr` (the flags
+    // complete_request() sets), on that backplane's OWN next transaction outcome. `answered` is
+    // that outcome: true charges each held silence to its module as `Unreachable` — the bridge
+    // answered for itself either side of a silence while producing nothing for its slot, which
+    // trunk §8 leaves no room for — and false drops them, because the trunk address has now failed
+    // and link::HealthTracker holds that failure already. Also records `answered` as
+    // BackplaneRecord::own_transaction_answered, which is the OTHER half of the bracket for the
+    // next silence. Takes the record by reference because its caller has already resolved the
+    // index; `backplane_addr` is still needed, to select the modules behind it.
+    void settle_bridged_silence(uint8_t backplane_addr, BackplaneRecord& backplane, bool answered,
+                                uint64_t now_us);
     // What an ANSWERED module-addressed transaction's response proves about the module, judged
     // against the REQUEST it answers (`kind`) as well as its own bytes. The three outcomes and
     // their reasons are at the definition; the two that matter to a reader here are:
