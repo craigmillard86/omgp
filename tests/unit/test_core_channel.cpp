@@ -58,6 +58,7 @@ using omgp::core::DiscoveryState;
 using omgp::core::kUsPerMs;
 using omgp::core::LifecycleEvent;
 using omgp::core::LifecycleKind;
+using omgp::core::NodeRecord;
 using omgp::core::ParamRequestId;
 using omgp::core::ParamResult;
 using omgp::core::TranscriptEntry;
@@ -84,6 +85,15 @@ struct CoreEngineTestSeam {
     }
     static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
         return engine.nodes_[CoreEngine::node_index(node_id)];
+    }
+    // The per-superframe settle-timeout sweep, called directly: what `the sweep covers the WHOLE
+    // module address window` is the oracle for is the sweep's own BOUNDS, and a scripted rig cannot
+    // reach them — R-06 assigns node ids first-fit from ADDR_module_min, so no rig of fifteen
+    // backplanes puts an outstanding switch at the top of the window. Reaching it through
+    // open_superframe() instead would also fix the instant the sweep runs at to whenever a
+    // superframe happens to open, and the deadline INSTANT is half of what that case asserts.
+    static void tick_switch_timeouts(CoreEngine& engine, uint64_t now_us) {
+        engine.tick_switch_timeouts(now_us);
     }
     // The channel-switch demand ring's depth: what "refused, nothing queued" is asserted against.
     static size_t channel_queued(CoreEngine& engine) {
@@ -170,6 +180,28 @@ struct Transcript {
         for (const Line& l : lines) {
             if (l.entry.opcode == opcode && l.entry.node_id == node_id) {
                 return l.entry.dst;
+            }
+        }
+        FAIL("no transcript line for that opcode and node");
+        return 0;
+    }
+    // The node a given opcode went out for the FIRST time — the channel ring's service order read
+    // off the wire rather than off the ring.
+    uint8_t first_node(uint8_t opcode) const {
+        for (const Line& l : lines) {
+            if (l.entry.opcode == opcode) {
+                return l.entry.node_id;
+            }
+        }
+        FAIL("no transcript line for that opcode");
+        return 0;
+    }
+    // The superframe that carried `opcode` for `node_id`, the first time it did: what "these two
+    // requests did not share a superframe" is asserted against (FR-004/FR-005).
+    uint32_t superframe_of(uint8_t opcode, uint8_t node_id) const {
+        for (const Line& l : lines) {
+            if (l.entry.opcode == opcode && l.entry.node_id == node_id) {
+                return l.entry.superframe;
             }
         }
         FAIL("no transcript line for that opcode and node");
@@ -348,6 +380,19 @@ class Rig {
         const std::vector<uint8_t> ids = discovered_ids();
         REQUIRE(ids.size() == 1u);
         return ids.front();
+    }
+
+    // A FURTHER backplane with one module of its own, brought up alongside those already running,
+    // returning the node id R-06's first-fit pool gave it (so, after one bring_up(), the next id
+    // above the first module's). The channel-ring cases need two Discovered nodes to put two items
+    // in one ring; one module per backplane is kept for the reason the class comment gives.
+    uint8_t bring_up_more(uint8_t addr, const ChannelStep& channel, uint8_t pending = 0) {
+        const size_t before = discovered_ids().size();
+        install(addr, channel, pending);
+        run_until([&] { return discovered_ids().size() == before + 1u; }, 400u);
+        const std::vector<uint8_t> ids = discovered_ids();
+        REQUIRE(ids.size() == before + 1u);
+        return ids.back();
     }
 
     void step() {
@@ -548,6 +593,10 @@ constexpr ChannelStep kNeverSettles{false, 0};
 // The backplane every single-backplane case uses.
 constexpr uint8_t kBp = omgp::ADDR_backplane_min;
 
+// The second one, for the cases whose subject is the channel RING and which therefore need two
+// Discovered nodes with a switch each.
+constexpr uint8_t kBp2 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+
 // The channel these cases ask for: index 1, the descriptor's second CHANNEL record, so a request
 // that silently stayed at 0 is a different request.
 constexpr uint8_t kWanted = 1;
@@ -714,6 +763,105 @@ TEST_CASE("FR-013: a late CHANNEL_SETTLED does not resurrect a switch that has a
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 1u);
 }
 
+TEST_CASE("protocol-l3 §3.4: a CHANNEL_SETTLED naming only the channel — no `seq` byte — is still "
+          "that switch's completion") {
+    // §3.4's detail is `u8 channel, u8 seq`, and its HOST RULE is about the channel alone: the
+    // seq byte exists so "a host that issued several channel switches in quick succession" can
+    // match an event to its request, which this engine cannot do (select_channel() refuses a
+    // second switch while one is outstanding), and settle_matches() therefore never reads it. So
+    // a one-byte detail still NAMES the outstanding channel and completes the switch; only a
+    // detail with no bytes at all names nothing. Stated as the engine's reading of §3.4, not as
+    // a claim about what a conformant module sends — a conformant module sends both bytes.
+    const std::vector<uint8_t> channel_only{kWanted};
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles, 1, {settled_event(channel_only)});
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
+    REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
+}
+
+// --- the channel ring itself (FR-005/FR-027/FR-028) --------------------------------------------
+
+TEST_CASE("FR-028: a demoted node's queued switch loses its PLACE in the channel ring, so a "
+          "healthy node's switch reaches the wire first") {
+    Rig rig(20);
+    const uint8_t demoted = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t healthy = rig.bring_up_more(kBp2, kNeverSettles);
+    // Demoted FIRST and queued FIRST, so FIFO alone would serve it first: the rotation is the only
+    // thing that can put the healthy node's request ahead of it.
+    Bk::node(rig.engine(), demoted).demoted = true;
+    REQUIRE(rig.engine().select_channel(demoted, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(healthy, kWanted) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 2u);
+
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) >= 1u; }, 20u);
+    REQUIRE(rig.transcript().first_node(omgp::OP_SELECT_CHANNEL) == healthy);
+
+    // FR-028 demotes PRIORITY, never the turn: the demoted node keeps its request and it goes out
+    // too, behind the healthy one. (A ring that served nobody would be the starvation demotion
+    // exists to avoid — rotate_past_demoted()'s own note.)
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 2u; }, 20u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, demoted) == 1u);
+    REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, healthy) <
+            rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, demoted));
+}
+
+TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind it a superframe — "
+          "one pass drops the stale request and issues the live one") {
+    Rig rig(20);
+    const uint8_t stale = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t live = rig.bring_up_more(kBp2, kNeverSettles);
+    REQUIRE(rig.engine().select_channel(stale, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(live, kWanted) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 2u);
+
+    // The fourth of the drain's drop reasons, produced directly: the switch is no longer
+    // outstanding — its FR-012 deadline elapsed while the request was still queued, so
+    // tick_switch_timeouts() has already answered the application and putting the request on the
+    // wire now would be a switch it has been told did not happen. Written through the seam rather
+    // than by running a 0 ms window out, which would clear BOTH switches: every module in one rig
+    // shares one descriptor, so both would be dropped and nothing would be left behind the drop.
+    Bk::node(rig.engine(), stale).switch_outstanding = false;
+
+    // ONE drain pass does both: the ring goes 2 -> 0 and never rests at 1. A pass that stopped at
+    // the drop, or one that left the dropped item in the ring, would leave the live request behind.
+    rig.run_until([&] { return Bk::channel_queued(rig.engine()) < 2u; }, 20u);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 0u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, live) == 1u);
+    // Dropped, never addressed — and dropped in SILENCE: the timeout report is the only thing owed
+    // for it, and this case cleared the flag rather than letting the deadline elapse, so there is
+    // nothing at all to report for `stale`.
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, stale) == 0u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, stale) == 0u);
+}
+
+TEST_CASE("FR-005/FR-027: a queued switch whose target's OWN measured cost will not fit is never a "
+          "superframe's second demand item") {
+    Rig rig(20);
+    const uint8_t cheap = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t ruinous = rig.bring_up_more(kBp2, kNeverSettles);
+    // A measurement no superframe can afford: four periods against a budget of exactly one
+    // (TRUNK_T_poll_us, never an inline number — CLAUDE.md rule 4). FR-027's point is that the
+    // estimate is THIS target's own measured cost and not a per-item constant.
+    Bk::node(rig.engine(), ruinous).last_measured_duration_us =
+        4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
+    REQUIRE(rig.engine().select_channel(cheap, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(ruinous, kWanted) == CoreStatus::Ok);
+
+    // Both go out — admit_demand()'s first-item exception exists precisely so a target nothing can
+    // afford does not livelock the ring — but never in the SAME superframe: the cheap one spends
+    // that superframe's one exception, and the ruinous one's own estimate then has to fit what is
+    // left of the period, which four periods cannot. Replace the estimate with a small constant, or
+    // leave the exception unspent, and the two share a superframe.
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 2u; }, 40u);
+    REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, cheap) <
+            rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, ruinous));
+}
+
 // --- FR-012/FR-013: the settle timeout ---------------------------------------------------------
 
 TEST_CASE("AS2/FR-013: a switch that never settles is reported ChannelSwitchTimedOut, not left in "
@@ -828,6 +976,45 @@ TEST_CASE("FR-012: a descriptor with no SWITCHING record declares no switching t
     REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == requested_at);
     (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut, timeout_slack_us());
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
+}
+
+TEST_CASE("FR-013: the settle-timeout sweep covers the WHOLE module address window, and fires AT "
+          "the deadline instant rather than after it") {
+    // tick_switch_timeouts() driven directly, for the two reasons the seam's own note gives: R-06
+    // assigns node ids first-fit from ADDR_module_min, so no scripted rig can put an outstanding
+    // switch at the TOP of the window; and the sweep must be run at a CHOSEN instant for "at the
+    // deadline, not after it" to be asserted exactly rather than within a superframe's slack.
+    // The records are seeded through the seam — the only case in this file that writes engine
+    // state, and it writes only the three fields the sweep reads.
+    Rig rig(20);
+    CoreEngine& engine = rig.engine();
+    const uint64_t at = 7u * kUsPerMs;
+    const uint8_t lowest = omgp::ADDR_module_min;
+    const uint8_t next_up = static_cast<uint8_t>(omgp::ADDR_module_min + 1u);
+    const uint8_t highest = omgp::ADDR_module_max;
+    const uint8_t not_yet = static_cast<uint8_t>(omgp::ADDR_module_max - 1u);
+    for (const uint8_t id : {lowest, next_up, highest, not_yet}) {
+        NodeRecord& node = Bk::node(engine, id);
+        node.in_use = true;
+        node.switch_outstanding = true;
+        node.switch_deadline_us = (id == not_yet) ? at + 1u : at;
+    }
+
+    Bk::tick_switch_timeouts(engine, at);
+    engine.drain_callbacks();
+
+    // Every id in the window, not just the one the rigs above happen to use: the first, the one
+    // after it (so a sweep that stepped the wrong way is visible) and the last.
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, lowest) == 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, next_up) == 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, highest) == 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 3u);
+    REQUIRE(!Bk::node(engine, highest).switch_outstanding);
+
+    // One microsecond later is still the module's: the deadline instant is the FIRST instant the
+    // switch has overrun, so a window that has not reached it is untouched.
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, not_yet) == 0u);
+    REQUIRE(Bk::node(engine, not_yet).switch_outstanding);
 }
 
 // --- what the timeout is NOT --------------------------------------------------------------

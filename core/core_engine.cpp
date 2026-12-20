@@ -2842,9 +2842,14 @@ bool CoreEngine::settle_matches(const NodeRecord& node, const l3::GetEventResp& 
     // (2026-12-20): a duplicated settle for the SAME channel, arriving while a later switch to
     // that same channel is outstanding, would be accepted.
     //
-    // A settle with NO detail at all, or a one-byte one, names no channel and so matches nothing:
-    // the length is tested before the byte is read, which is what keeps this total for any
-    // payload the codec accepts (rule 7).
+    // A settle with NO detail at all names no channel and so matches nothing: the length is tested
+    // before the byte is read, which is what keeps this total for any payload the codec accepts
+    // (rule 7). A ONE-BYTE detail does name a channel, and IS accepted — the host rule above is
+    // about the channel alone and the `seq` byte is never read here, so requiring a second byte
+    // would refuse a settle whose channel byte is present and correct. Demonstrated by
+    // `protocol-l3 §3.4: a CHANNEL_SETTLED naming only the channel — no `seq` byte — is still that
+    // switch's completion`. That a conformant module sends both bytes is a statement about modules,
+    // not a bound this predicate imposes.
     return resp.detail.data != nullptr && resp.detail.len >= 1 &&
            resp.detail.data[0] == node.switch_channel;
 }
