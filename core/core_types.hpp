@@ -102,6 +102,16 @@ constexpr uint64_t kUsPerMs = 1000; // literal-ok: unit conversion, not a protoc
 constexpr uint64_t kModuleOfflineAfterSuspectUs =
     static_cast<uint64_t>(TRUNK_offline_after_suspect_ms) * kUsPerMs;
 
+// NodeRecord::switch_deadline_us for a channel switch that has been ACCEPTED but not yet put on
+// the wire: FR-012's window is the module's own declared switching time and has not started. An
+// instant CoreEngine::tick_switch_timeouts() can never reach, so the exemption needs no second
+// flag and no second test — `now_us < switch_deadline_us` is true for every reading a uint64_t
+// microsecond clock can hold. Not a reachable armed deadline either: arming computes
+// `now_us + settle_ms * kUsPerMs` with settle_ms capped at LIMIT_switching_settle_ms_max, so
+// reaching it would need a clock within 65 s of UINT64_MAX — ~585,000 years of monotonic
+// microseconds (ARGUED from the arithmetic, not measured).
+constexpr uint64_t kSwitchDeadlineUnarmed = UINT64_MAX;
+
 // --- Event flood fault (spec FR-026, research.md R-07 correction) --------------------------
 // FR-026 says a node over "a configured budget" is faulted, and names neither a window nor a
 // count. Ruled 2026-11-24 (docs/OPEN-QUESTIONS.md "RATIFIED — FR-026's flood fault is a run of 256
@@ -255,18 +265,28 @@ struct NodeRecord {
     // the node stays in ReadingDescriptor and is resumed at the bytes its cache entry already
     // holds. A stated divergence from R-07's ring order (docs/OPEN-QUESTIONS.md, 2026-09-28).
     uint32_t desc_stalled_superframe = 0;
-    // Channel-switch (spec User Story 3). All three are set by CoreEngine::select_channel() at
-    // ACCEPTANCE — the API call, not the issuance of the request — because spec FR-011 makes the
-    // outstanding request the thing being tracked and FR-012 fixes its deadline from the module's
-    // own declared switching time, which is known the moment the caller names the node. One per
-    // node, never a table: at most one switch is outstanding per node (contracts/core-cpp.md's
-    // refusal contract, CoreStatus::SwitchOutstanding above), so the record IS the pending state.
-    // Cleared by exactly two things, each exactly once: a drained CHANNEL_SETTLED for
-    // `switch_channel` (T036, protocol-l3 §3.4's host rule) and the deadline elapsing (T035,
-    // FR-013).
+    // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
+    // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the
+    // thing being tracked, and it is outstanding from the API call on. One per node, never a
+    // table: at most one switch is outstanding per node (contracts/core-cpp.md's refusal contract,
+    // CoreStatus::SwitchOutstanding above), so the record IS the pending state. Cleared by exactly
+    // two things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` (T036,
+    // protocol-l3 §3.4's host rule) and the deadline elapsing (T035, FR-013).
+    //
+    // `switch_deadline_us` is NOT armed at acceptance. FR-012's timeout is the module's own
+    // declared switching time (protocol-l3 §3.2, §4.1's SWITCHING record), which is the time the
+    // MODULE asked for — so it starts when the module has the request, not when the application
+    // made it. Until then the field holds kSwitchDeadlineUnarmed and
+    // CoreEngine::drain_channel_switches() arms it from the superframe's own now_us at the instant
+    // the request goes on the wire (CLAUDE.md rule 3: an injected reading, never a clock of this
+    // engine's own). Arming it at the API call instead spent the module's window on the demand
+    // ring: a module declaring settle_ms 0 (§3.2's "instant DSP module") had its switch reported
+    // timed out and then DROPPED UNSENT, because the sweep in open_superframe() runs ahead of the
+    // demand phase (review round 2 on PR #1085; pinned by `FR-012: settle_ms = 0 times out at the
+    // next superframe — never 'never', and never before the module has been SENT the switch`).
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
-    uint64_t switch_deadline_us = 0; // set from the descriptor's l3::SwitchingRec::settle_ms
+    uint64_t switch_deadline_us = kSwitchDeadlineUnarmed;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
@@ -477,10 +497,22 @@ struct EventDrainItem {
 };
 
 // SELECT_CHANNEL to node_id (spec FR-011, protocol-l3 §3.1/§3.2), queued by
-// CoreEngine::select_channel() and issued as a demand item. At most one per node is outstanding
-// at a time — the second request is refused, not queued (CoreStatus::SwitchOutstanding) — so this
-// ring never holds two items for the same node, and an item leaves it only by being issued or by
-// being dropped because its node went away under it.
+// CoreEngine::select_channel() and issued as a demand item. An item leaves the ring only by being
+// issued or by being dropped — because its node went away under it, or because the switch it
+// belongs to is no longer outstanding.
+//
+// THIS RING NEVER HOLDS TWO ITEMS FOR THE SAME NODE, and that is true BY CONSTRUCTION rather than
+// by the refusal alone: select_channel() is the only writer, and it forgets any item still queued
+// for that node before pushing (CoreEngine::forget_queued_switch()). The refusal
+// (CoreStatus::SwitchOutstanding) is not sufficient on its own — a switch can stop being
+// outstanding while its request is still queued (a CHANNEL_SETTLED drained for it before its
+// demand slot came round, or its node released and re-enrolled), and the next request for that
+// node is then accepted while the stale item is still in the ring. Left there, the drain would
+// peek the STALE item, find the record outstanding for the NEW request and put a SUPERSEDED
+// channel on the wire — the module moved to a channel nobody asked for, while the live request is
+// answered by a settle that then fails settle_matches() (review round 2 on PR #1085; pinned by
+// `AS3/FR-011: a request whose switch was cleared while it waited cannot put a SUPERSEDED channel
+// on the wire`).
 //
 // A FOURTH demand ring, where data-model.md §6 and research.md R-07 name three. The alternative
 // considered was no ring at all, scanning NodeRecord::switch_outstanding in issue_demand() the way

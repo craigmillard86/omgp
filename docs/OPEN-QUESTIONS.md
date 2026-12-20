@@ -7635,3 +7635,57 @@ human-ruling artefacts; this entry proposes no edit to either).
 **Amends:** none. **Supersedes:** none. **Related:** #706, #707, the 2026-09-06 "#110 F9" ruling,
 `docs/protocol-l3.md` §3.2/§3.3/§3.4, `data-model.md` §7, `CoreEngine::settle_matches()`,
 `CoreEngine::tick_switch_timeouts()` and `complete_request()`'s `TxKind::SelectChannel` arm.
+
+## 2026-12-20 — T034/T035 (#705/#706), review round 2 on PR #1085: when FR-012's declared switching window STARTS
+
+**Context.** `protocol-l3` §3.2 and spec FR-012 fix the LENGTH of a channel switch's timeout — "the
+host uses the descriptor's declared switching time as its timeout" — and neither names the instant
+it starts from. Three instants are available to this engine: the `select_channel()` call that
+accepts the request, the superframe whose demand phase puts the `SELECT_CHANNEL` on the wire, and
+the module's own acceptance answer (§3.2's empty payload, which FR-011 calls the acceptance).
+
+T034 took the first. Review round 2 on PR #1085 showed what that costs: the sweep runs at
+`open_superframe()`, **ahead of** the demand phase, so a request still queued when its window
+elapses is reported `ChannelSwitchTimedOut` and then dropped unsent by
+`drain_channel_switches()` — an answer, but never a switch. For a module declaring `settle_ms` 0
+(§3.2's "instant DSP module") or carrying no `SWITCHING` record that is *every* switch: the feature
+cannot work for such a module at all. The same window also let the channel ring hold two items for
+one node, which is fixed separately and by construction (`CoreEngine::forget_queued_switch()`,
+`core_types.hpp`'s `ChannelSwitchItem` block).
+
+**Taken here: the second.** `select_channel()` arms nothing and leaves
+`NodeRecord::switch_deadline_us` at `kSwitchDeadlineUnarmed`, an instant the sweep's own comparison
+can never reach; `drain_channel_switches()` arms it from that superframe's injected `now_us` at the
+instant the request goes on the wire. Reading the clock in `select_channel()` was also the one place
+this engine read time outside a superframe's own `now_us` argument (CLAUDE.md rule 3).
+
+**Options.** (a) Arm at acceptance, as T034 did — rejected above. (b) Arm at issuance, as here: the
+module gets at least its whole declared window, and the only time charged to it that is not its own
+is the `SELECT_CHANNEL` transaction's wire time. (c) Arm at the module's acceptance ANSWER, which is
+FR-011's own word for acceptance and the strictest read of §3.2 — it needs a second arming site in
+`complete_request()`'s `TxKind::SelectChannel` arm *and* one in the `!answered` branch, because a
+switch whose transaction fails outright would otherwise stay outstanding with no deadline at all and
+never be answered. (d) Two deadlines — one for acceptance-to-issuance, one for the module's window —
+which is a second field and a second report shape for what FR-013 makes one answer.
+
+**Residue, stated rather than guarded:** an accepted switch whose request never reaches the wire is
+not answered at all. Reachable only while no demand traffic is issued (a declared bus fault, trunk
+§7) — the item keeps its place and goes out when the fault clears, the same disposition the other
+three rings have under one. The drain's other drop routes cannot leave a switch unanswered: a
+released record has `switch_outstanding` false (FR-010, with its own `NodeRemoved`), and nothing in
+this engine moves a node out of `Discovered` without resetting its record. That last is a **control
+on the current contents of `core/core_engine.cpp`** — every `discovery = Identifying` store there is
+on a node in `Undiscovered`, `Identifying` or `ReadingDescriptor` — not a guarantee.
+
+**Recommended:** (b), as taken — with (c) as the better answer if `complete_request()` is to own the
+switch's whole lifecycle, and worth a ruling because it is one transaction's wire time in the only
+direction that favours the module.
+
+**Ruling:** pending — human (`docs/protocol-l3.md` §3.2 and spec FR-012 are human-ruling artefacts;
+this entry proposes no edit to either).
+
+**Amends:** none — it REFINES, without superseding, the 2026-12-20 T034-T036 entry above, whose
+reading that a descriptor with no `SWITCHING` record reads as `settle_ms` 0 still holds, now
+measured from the wire. **Supersedes:** none. **Related:** #705, #706, PR #1085 review round 2,
+`docs/protocol-l3.md` §3.2, spec FR-011/FR-012/FR-013, `CoreEngine::select_channel()`,
+`CoreEngine::drain_channel_switches()`, `CoreEngine::tick_switch_timeouts()`.

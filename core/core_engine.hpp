@@ -240,10 +240,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // ACCEPT-THEN-SETTLE (protocol-l3 §3.2, spec FR-011). The module's answer to the SELECT_CHANNEL
     // is an empty payload meaning ACCEPTED, never completion; completion arrives later as a drained
     // CHANNEL_SETTLED event and is reported as LifecycleKind::ChannelSettled. §3.2's own timeout —
-    // "the host uses the descriptor's declared switching time as its timeout" — is applied from
-    // THIS call: NodeRecord::switch_deadline_us is set to the injected Clock's reading now plus
-    // that module's SWITCHING record's settle_ms (FR-012), and a switch still outstanding when it
-    // elapses is reported as LifecycleKind::ChannelSwitchTimedOut (FR-013, run_superframe()).
+    // "the host uses the descriptor's declared switching time as its timeout" — is NOT applied from
+    // this call: the window is the MODULE's, so NodeRecord::switch_deadline_us stays
+    // kSwitchDeadlineUnarmed until the request reaches the wire, where
+    // drain_channel_switches() sets it to that superframe's own now_us plus this module's SWITCHING
+    // record's settle_ms (FR-012). A switch still outstanding when it elapses is reported as
+    // LifecycleKind::ChannelSwitchTimedOut (FR-013, run_superframe()). Consequently an accepted
+    // switch is never reported timed out before the module has been sent it.
     // Neither outcome is a retry: §3.2 and docs/omgp-spec-v0.7.md §7 give the host no re-issue
     // policy, and L2's own retry (trunk §7) is for transport failure, which a module that answered
     // and then failed to settle is not.
@@ -426,6 +429,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // required, so the validator would have refused such a descriptor, and this is the answer for
     // a blob that reached the cache anyway.
     uint16_t descriptor_settle_ms(const NodeRecord& node) const;
+    // Removes every channel_queue_ item for `node_id`, keeping the FIFO order of the rest, and
+    // leaves the ring untouched when it holds none. Called by select_channel() alone, immediately
+    // before it pushes: any item still queued for a node with nothing outstanding belongs to a
+    // switch that has already been answered, so issuing it would put a SUPERSEDED channel on the
+    // wire (core_types.hpp's ChannelSwitchItem block carries the full argument). One pass over the
+    // ring's own length, popping and re-pushing — no allocation, no middle-removal in Ring itself
+    // (CLAUDE.md rule 5), and safe here because this is an API call and no drain is mid-pass.
+    void forget_queued_switch(uint8_t node_id);
     // spec FR-013: the per-superframe settle-deadline check. Visits every in-use node once from
     // open_superframe() and, for each whose switch is still outstanding at or past its own
     // deadline, clears the switch and enqueues LifecycleKind::ChannelSwitchTimedOut — once,
@@ -701,10 +712,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
     // The fourth demand ring (core_types.hpp's ChannelSwitchItem), drained AHEAD of those three —
     // see drain_channel_switches() for why, and for why that cannot starve them. Sized like the
-    // others and for a stronger reason: at most one switch is outstanding per node, so
-    // LIMIT_max_nodes entries cannot be exceeded by any sequence of accepted calls, and QueueFull
-    // is therefore unreachable through this engine's own API (a control on select_channel()'s
-    // refusal, not a guarantee — the status exists because the ring's contract has it).
+    // others and for a stronger reason: the ring holds at most one item per node
+    // (forget_queued_switch(), called by the only writer before it pushes), and there are fewer
+    // module ids than LIMIT_max_nodes entries, so QueueFull is unreachable through this engine's
+    // own API — PROVED BY CONSTRUCTION from those two, not a control on the refusal. The status
+    // exists because the ring's contract has it.
     Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is

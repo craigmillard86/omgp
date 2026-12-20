@@ -1020,18 +1020,26 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // misaddressing a module: its slot emptied under it (FR-010, which returns the node id
             // to the pool at once — so issuing it could send a SELECT_CHANNEL to a module in
             // another slot that nobody asked to switch), it left Discovered, or the switch it
-            // belongs to is no longer outstanding. The last is the one this task creates: the
-            // deadline can elapse while the request is still queued (settle_ms 0, or a budget that
-            // never admitted it), and tick_switch_timeouts() has then already reported
-            // ChannelSwitchTimedOut for it — so putting the request on the wire now would be a
-            // switch the application has already been told did not happen.
+            // belongs to is no longer outstanding. The last is the one this task creates, and the
+            // route left to it is a drained CHANNEL_SETTLED: a GET_EVENT already in flight when the
+            // application called select_channel() concludes before this ring's next pass, and
+            // on_event_drain() clears the switch — so putting the request on the wire now would be
+            // a switch whose completion the application has already been given. It is NOT the
+            // deadline elapsing while the request waits: the window is not armed until the request
+            // is on the wire (select_channel(), core_types.hpp's kSwitchDeadlineUnarmed), so
+            // tick_switch_timeouts() cannot reach a queued switch at all.
             //
-            // Dropped in SILENCE, deliberately, and only for the first three: there is nothing to
-            // report that has not been reported. A departed node's own NodeRemoved (FR-010) already
-            // tells the application the module is gone, and the fourth case has just enqueued its
-            // own ChannelSwitchTimedOut. That is the difference from drain_params()' own drop path,
-            // which must report because FR-023 owes an outcome per accepted operation and no other
-            // report covers it.
+            // Dropped in SILENCE, deliberately: there is nothing to report that has not been
+            // reported. A departed node's own NodeRemoved (FR-010) already tells the application
+            // the module is gone — and a released record has switch_outstanding false, so a node
+            // that left takes its switch with it rather than leaving one unanswered. That is the
+            // difference from drain_params()' own drop path, which must report because FR-023 owes
+            // an outcome per accepted operation and no other report covers it.
+            //
+            // The remaining residue — a settle accepted on the channel byte alone can cancel a
+            // later, still-queued request to the SAME channel, which is then dropped here having
+            // been reported ChannelSettled — is the §3.4 `seq` question already on file in
+            // docs/OPEN-QUESTIONS.md (2026-12-20), not decided here.
             ChannelSwitchItem dropped{};
             (void)channel_queue_.pop(dropped);
             continue;
@@ -1048,12 +1056,16 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         // mutant-ok(equivalent, cxx_init_const): overwritten by the encoder before any read.
         size_t written = 0;
         l3::SelectChannelReq req{};
-        // The channel the ITEM carries, not the record's: the two agree today (select_channel()
-        // writes both from one argument), and taking it from the item is what keeps the request
-        // idempotent in the ring's own terms — the bytes that go out are the bytes that were
-        // queued. Killable: MockL3Node echoes this byte back as CHANNEL_SETTLED's first detail
-        // byte and settle_matches() refuses a settle for any other channel, so a mutation here
-        // turns `AS1/FR-011: the completion is reported once CHANNEL_SETTLED is drained` red.
+        // The channel the ITEM carries, not the record's. The two agree BY CONSTRUCTION for every
+        // item that reaches this line: select_channel() writes both from one argument, and it is
+        // the only writer of either — it forgets any earlier item for the node before pushing, so
+        // the one item a node can have in this ring is the one belonging to the switch the record
+        // now describes (core_types.hpp's ChannelSwitchItem block). Taking it from the item is what
+        // keeps the request idempotent in the ring's own terms — the bytes that go out are the
+        // bytes that were queued. Killable: MockL3Node echoes this byte back as CHANNEL_SETTLED's
+        // first detail byte and settle_matches() refuses a settle for any other channel, so a
+        // mutation here turns `AS1/FR-011: the completion is reported once CHANNEL_SETTLED is
+        // drained` red.
         req.channel = item.channel;
         if (l3::encode_select_channel(req, payload, sizeof payload, written) != l3::Status::Ok) {
             // Not a path this API can create: protocol/omgp-protocol.yaml puts no `max` on
@@ -1070,6 +1082,20 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             ChannelSwitchItem issued{};
             (void)channel_queue_.pop(issued); // removed only once it is actually on the wire
+            // spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared switching
+            // time as its timeout", and that window is the MODULE's — so it starts HERE, at the
+            // instant the request goes on the wire, and not at the API call that accepted it
+            // (select_channel() leaves it unarmed for exactly this). The reading is this
+            // superframe's own injected now_us, never a clock of this engine's (CLAUDE.md rule 3),
+            // and the millisecond-to-microsecond conversion is core_types.hpp's kUsPerMs, never an
+            // inline 1000 (rule 4). A STATED reading — §3.2 and FR-012 fix the LENGTH of the window
+            // and neither names its start — recorded in docs/OPEN-QUESTIONS.md (2026-12-20);
+            // arming at the module's acceptance answer instead would be the stricter read of
+            // FR-011, and costs the transaction's own wire time, which is the whole of a 0 ms
+            // window. Pinned by `FR-012/protocol-l3 §3.2: the declared switching window starts when
+            // the request REACHES THE WIRE`.
+            node.switch_deadline_us =
+                now_us + static_cast<uint64_t>(descriptor_settle_ms(node)) * kUsPerMs;
             demand_issued_ = true; // as in the other three drains: one demand item per budget
             return Resume::Issued;
         }
@@ -2743,31 +2769,65 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     if (node.switch_outstanding) {
         return CoreStatus::SwitchOutstanding;
     }
+    // Nothing is outstanding for this node, so any item still queued for it belongs to a switch
+    // that has already been answered — a CHANNEL_SETTLED drained for it while it waited for a
+    // demand slot, or a slot released and re-enrolled under it. Forgotten HERE, before the push,
+    // which is what makes "this ring never holds two items for the same node" true by construction
+    // (core_types.hpp's ChannelSwitchItem block). Left in place it would be peeked FIRST, found
+    // outstanding on this request's behalf, and put a superseded channel on the wire.
+    forget_queued_switch(node_id);
     ChannelSwitchItem item{};
     item.node_id = node_id;
     item.channel = channel;
     // Ring FIRST, record second: a record marked outstanding for a request the ring then refused
-    // would wait out its whole deadline and report ChannelSwitchTimedOut for a switch that was
-    // never accepted — and would refuse every later request for that node until it did. Nothing is
-    // written until the push has been made. (The push cannot in fact refuse through this API: the
-    // ring is LIMIT_max_nodes deep and holds at most one item per node, which the test above
-    // enforces — a control on that, not a guarantee, which is why the status exists at all.)
+    // would refuse every later request for that node for ever — nothing would ever clear it, since
+    // no request was queued to be issued, settled or dropped. Nothing is written until the push has
+    // been made. (The push cannot in fact refuse through this API: the ring is LIMIT_max_nodes deep
+    // and holds at most one item per node — by construction, per the call above — and there are
+    // fewer module ids than that.)
     // mutant-ok(equivalent, cxx_replace_scalar_call): see the parenthesis above — unreachable here.
     if (!channel_queue_.push(item)) {
         return CoreStatus::QueueFull;
     }
     node.switch_outstanding = true;
     node.switch_channel = channel;
-    // spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared switching time as
-    // its timeout". Measured from ACCEPTANCE of the request by this engine — the instant the
-    // application asked — and not from the instant the request reaches the wire: FR-013's subject
-    // is "a channel-switch request that is still outstanding", which begins here, and anchoring it
-    // to issuance would let a busy superframe silently extend every module's declared window.
-    // Time from the injected Clock alone (CLAUDE.md rule 3); the millisecond-to-microsecond
-    // conversion is core_types.hpp's own kUsPerMs, never an inline 1000 (rule 4).
-    node.switch_deadline_us =
-        clock_.now_us() + static_cast<uint64_t>(descriptor_settle_ms(node)) * kUsPerMs;
+    // NOT armed here. spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared
+    // switching time as its timeout" — that time is the one the MODULE declared, so it starts when
+    // the module HAS the request. drain_channel_switches() arms it from the superframe's own
+    // now_us at the instant the request goes on the wire; until then it is the unarmed sentinel and
+    // tick_switch_timeouts() cannot reach it (core_types.hpp's kSwitchDeadlineUnarmed).
+    //
+    // Arming it at acceptance instead charged every superframe the request spent in the demand
+    // ring to the module's own window, and for a module declaring settle_ms 0 (§3.2's "instant DSP
+    // module") or carrying no SWITCHING record that window was over before the first demand phase:
+    // the sweep in open_superframe() runs ahead of it, so the switch was reported timed out and
+    // then dropped UNSENT — an answer, but never a switch. Reading the clock here at all was also
+    // the one place this engine read time outside a superframe's own injected `now_us` (CLAUDE.md
+    // rule 3). Review round 2 on PR #1085; the reading is recorded in docs/OPEN-QUESTIONS.md
+    // (2026-12-20).
+    node.switch_deadline_us = kSwitchDeadlineUnarmed;
     return CoreStatus::Ok;
+}
+
+void CoreEngine::forget_queued_switch(uint8_t node_id) {
+    // The ring's own length, read once: each pass pops the head and re-pushes it unless it is this
+    // node's, so one pass visits every item exactly once and the survivors keep their FIFO order
+    // (FR-005's carry-over by identity is about an item's PLACE, which a full rotation preserves).
+    // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
+    const size_t passes = channel_queue_.size();
+    // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
+    for (size_t i = 0; i < passes; ++i) {
+        ChannelSwitchItem item{};
+        if (!channel_queue_.pop(item)) {
+            return; // unreachable while passes == size(); the ring cannot empty mid-rotation
+        }
+        if (item.node_id == node_id) {
+            continue; // forgotten: not re-pushed
+        }
+        // Cannot refuse: one item was just popped, so there is room for it.
+        // mutant-ok(equivalent, cxx_replace_scalar_call): the push cannot refuse; see above.
+        (void)channel_queue_.push(item);
+    }
 }
 
 uint16_t CoreEngine::descriptor_settle_ms(const NodeRecord& node) const {
@@ -2803,8 +2863,16 @@ void CoreEngine::tick_switch_timeouts(uint64_t now_us) {
         }
         // At the deadline, not after it: the module's declared window is the time it asked for, and
         // the instant it ends is the first instant the switch has overrun. `>=` rather than `>` is
-        // also what makes a declared settle_ms of 0 time out at the next superframe instead of
-        // never (pinned by `FR-012: settle_ms = 0 times out at the next superframe`).
+        // also what makes a declared settle_ms of 0 time out at the superframe after the request
+        // went out instead of never (pinned by `FR-012: settle_ms = 0 times out at the next
+        // superframe`).
+        //
+        // This is also the whole of the exemption for an ACCEPTED but not yet issued switch: its
+        // deadline is kSwitchDeadlineUnarmed, which no reading of a uint64_t microsecond clock can
+        // reach, so a request still waiting for its demand slot is skipped here without a second
+        // flag or a second test (core_types.hpp's note on the sentinel). PROVED BY CONSTRUCTION
+        // from the type's range; pinned by `FR-012/protocol-l3 §3.2: the declared switching window
+        // starts when the request REACHES THE WIRE`.
         if (now_us < node.switch_deadline_us) {
             continue;
         }

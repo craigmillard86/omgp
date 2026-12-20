@@ -196,6 +196,17 @@ struct Transcript {
         FAIL("no transcript line for that opcode");
         return 0;
     }
+    // The simulated instant `opcode` first went out for `node_id` — the instant FR-012's declared
+    // switching window starts at, read off the wire rather than assumed from the API call.
+    uint64_t at_us_of(uint8_t opcode, uint8_t node_id) const {
+        for (const Line& l : lines) {
+            if (l.entry.opcode == opcode && l.entry.node_id == node_id) {
+                return l.at_us;
+            }
+        }
+        FAIL("no transcript line for that opcode and node");
+        return 0;
+    }
     // The superframe that carried `opcode` for `node_id`, the first time it did: what "these two
     // requests did not share a superframe" is asserted against (FR-004/FR-005).
     uint32_t superframe_of(uint8_t opcode, uint8_t node_id) const {
@@ -490,10 +501,21 @@ class Rig {
         return requested_at_us + static_cast<uint64_t>(settle_ms_) * kUsPerMs;
     }
 
-    // What is left of that window from here, plus the slack the once-per-superframe check costs —
-    // the budget a case needs to see its timeout land, and no more.
+    // What is left of that window from here, plus the slack the once-per-superframe check costs,
+    // plus a demand slot's worth for the request to REACH THE WIRE — the window does not start
+    // until it does (FR-012; core_engine.cpp's arming at issuance), so a horizon measured from the
+    // API call has to carry the issuance too. A HORIZON, not an assertion: every case that pins
+    // when the timeout fired does so against deadline_for(issued_at(id)), exactly.
     uint64_t timeout_budget(uint64_t requested_at_us) const {
-        return deadline_for(requested_at_us) - now_us_ + timeout_slack_us();
+        return deadline_for(requested_at_us) - now_us_ + timeout_slack_us() +
+               transaction_budget_us();
+    }
+
+    // The instant this node's SELECT_CHANNEL reached the wire, read off the transcript. FR-012's
+    // declared switching window starts here: the module's settling time is the time IT asked for,
+    // and until the request is on the wire it has not been asked.
+    uint64_t issued_at(uint8_t node_id) const {
+        return transcript_.at_us_of(omgp::OP_SELECT_CHANNEL, node_id);
     }
 
     std::vector<uint8_t> discovered_ids() const {
@@ -820,11 +842,11 @@ TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind
     REQUIRE(Bk::channel_queued(rig.engine()) == 2u);
 
     // The fourth of the drain's drop reasons, produced directly: the switch is no longer
-    // outstanding — its FR-012 deadline elapsed while the request was still queued, so
-    // tick_switch_timeouts() has already answered the application and putting the request on the
-    // wire now would be a switch it has been told did not happen. Written through the seam rather
-    // than by running a 0 ms window out, which would clear BOTH switches: every module in one rig
-    // shares one descriptor, so both would be dropped and nothing would be left behind the drop.
+    // outstanding — a CHANNEL_SETTLED was drained for it while its request still waited for a
+    // demand slot — so putting the request on the wire now would be a switch whose completion the
+    // application has already been given. Written through the seam rather than by timing a settle
+    // into that window, which would make the case about the event path's cadence instead of about
+    // the ring.
     Bk::node(rig.engine(), stale).switch_outstanding = false;
 
     // ONE drain pass does both: the ring goes 2 -> 0 and never rests at 1. A pass that stopped at
@@ -837,6 +859,42 @@ TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind
     // nothing at all to report for `stale`.
     REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, stale) == 0u);
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, stale) == 0u);
+}
+
+TEST_CASE("AS3/FR-011: a request whose switch was cleared while it waited cannot put a SUPERSEDED "
+          "channel on the wire — the ring never holds two items for one node") {
+    // The ring's own invariant (core/core_types.hpp's ChannelSwitchItem), asserted rather than
+    // asserted ABOUT: a switch can stop being outstanding while its request is still queued (a
+    // CHANNEL_SETTLED drained for it before its demand slot came round), and the next
+    // select_channel() for that node is then accepted — correctly, nothing is outstanding. If the
+    // stale item survived that, the drain would peek IT, find the record outstanding for the NEW
+    // request, and put the superseded channel on the wire: the module moves to a channel nobody
+    // asked for and the live request is answered by a settle that fails settle_matches().
+    //
+    // The clearing is written through the seam, as `FR-005: an item the channel drain DROPS ...`
+    // writes it and for the same reason: the subject here is the RING, and arranging a settle to
+    // land inside that window would make the case about the event path's timing instead.
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs}, 1);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 1u);
+    Bk::node(rig.engine(), id).switch_outstanding = false;
+
+    // A new ABSOLUTE request for a DIFFERENT channel (CLAUDE.md rule 2), accepted because nothing
+    // is outstanding — and the ring still holds exactly one item for this node.
+    REQUIRE(rig.engine().select_channel(id, 0) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 1u);
+    REQUIRE(Bk::node(rig.engine(), id).switch_channel == 0u);
+
+    // The channel that reached the module is the LIVE one, read off the wire the only way this rig
+    // can: MockL3Node echoes the request's own channel back as CHANNEL_SETTLED's first detail byte
+    // and settle_matches() accepts a settle only for the channel asked for, so a superseded
+    // channel 1 on the wire arrives as a generic ModuleEvent and ChannelSettled never comes.
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
+    // One request on the wire, not two: the stale item was forgotten, not issued.
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
 }
 
 TEST_CASE("FR-005/FR-027: a queued switch whose target's OWN measured cost will not fit is never a "
@@ -868,9 +926,11 @@ TEST_CASE("AS2/FR-013: a switch that never settles is reported ChannelSwitchTime
           "indefinite silence") {
     Rig rig(20);
     const uint8_t id = rig.bring_up(kBp, kNeverSettles);
-    const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
-    const uint64_t deadline = rig.deadline_for(requested_at);
+    // The window is the module's, so it starts when the module HAS the request: the deadline is
+    // computed from the instant the transcript shows it going out, not from the API call.
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    const uint64_t deadline = rig.deadline_for(rig.issued_at(id));
 
     // NOT BEFORE the deadline: the whole window belongs to the module (protocol-l3 §3.2).
     rig.run_for(deadline - rig.now_us() - static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
@@ -883,6 +943,9 @@ TEST_CASE("AS2/FR-013: a switch that never settles is reported ChannelSwitchTime
     REQUIRE(fired <= deadline + timeout_slack_us());
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
     REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
+    // The switch the application was told did not complete is one the module was actually SENT:
+    // a report for a request that never reached the wire would be a timeout for nothing.
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
 }
 
 TEST_CASE("FR-013: the timeout fires EXACTLY ONCE, however far past the deadline the rig runs") {
@@ -902,17 +965,17 @@ TEST_CASE("FR-012: the deadline is THIS module's descriptor-declared settle_ms, 
           "a 20 ms module and a 200 ms module do not time out at the same instant") {
     Rig quick(20);
     const uint8_t quick_id = quick.bring_up(kBp, kNeverSettles);
-    const uint64_t quick_requested = quick.now_us();
     REQUIRE(quick.engine().select_channel(quick_id, kWanted) == CoreStatus::Ok);
-    const uint64_t quick_deadline = quick.deadline_for(quick_requested);
+    quick.run_until([&] { return quick.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    const uint64_t quick_deadline = quick.deadline_for(quick.issued_at(quick_id));
     const uint64_t quick_fired = quick.run_until_delivered(
         LifecycleKind::ChannelSwitchTimedOut, quick_deadline - quick.now_us() + timeout_slack_us());
 
     Rig slow(200);
     const uint8_t slow_id = slow.bring_up(kBp, kNeverSettles);
-    const uint64_t slow_requested = slow.now_us();
     REQUIRE(slow.engine().select_channel(slow_id, kWanted) == CoreStatus::Ok);
-    const uint64_t slow_deadline = slow.deadline_for(slow_requested);
+    slow.run_until([&] { return slow.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    const uint64_t slow_deadline = slow.deadline_for(slow.issued_at(slow_id));
 
     // The quick module's report has already landed by the time the slow module's deadline is still
     // ahead: a shared constant could not produce both. The two rigs run on their own clocks, so
@@ -920,7 +983,7 @@ TEST_CASE("FR-012: the deadline is THIS module's descriptor-declared settle_ms, 
     REQUIRE(quick_fired >= quick_deadline);
     REQUIRE(quick_fired <= quick_deadline + timeout_slack_us());
 
-    slow.run_for(quick_deadline - quick_requested + timeout_slack_us());
+    slow.run_for(quick_deadline - quick.issued_at(quick_id) + timeout_slack_us());
     REQUIRE(slow.now_us() < slow_deadline);
     REQUIRE(slow.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
 
@@ -930,16 +993,51 @@ TEST_CASE("FR-012: the deadline is THIS module's descriptor-declared settle_ms, 
     REQUIRE(slow_fired <= slow_deadline + timeout_slack_us());
 }
 
-TEST_CASE("FR-012: settle_ms = 0 times out at the next superframe — never 'never'") {
-    Rig rig(0);
+TEST_CASE("FR-012/protocol-l3 §3.2: the declared switching window starts when the request REACHES "
+          "THE WIRE, not when the application asked — a queued switch cannot time out unissued") {
+    // §3.2's window is the time the MODULE asked for, and a module that has not been sent the
+    // request has not started switching: the mock double says so itself ("a module starts its
+    // mute/switch/settle sequence when it has the request", tests/support/mock_l3_node.cpp). So
+    // acceptance arms NOTHING — were the deadline taken at the API call, every superframe the
+    // request spent in the demand ring would come out of the module's own window, and a short
+    // enough window would be spent before the request ever went out.
+    Rig rig(20);
     const uint8_t id = rig.bring_up(kBp, kNeverSettles);
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
-    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == requested_at);
 
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    const uint64_t issued_at = rig.issued_at(id);
+    // The request waited for its demand slot, so the two candidate anchors are distinguishable —
+    // a case where they coincided could not tell which one the engine used.
+    REQUIRE(issued_at > requested_at);
+    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == rig.deadline_for(issued_at));
+    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us > rig.deadline_for(requested_at));
+}
+
+TEST_CASE("FR-012: settle_ms = 0 times out at the next superframe — never 'never', and never "
+          "before the module has been SENT the switch") {
+    // A module declaring an instant switch (protocol-l3 §3.2's "instant DSP module") still has to
+    // be told: a zero window measured from the API call would be spent at the first superframe,
+    // and drain_channel_switches() would then drop the request as belonging to a switch no longer
+    // outstanding — the application told "did not complete" for a switch no module ever saw.
+    Rig rig(0);
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+
+    // On the wire FIRST, with nothing reported yet: the timeout sweep runs at open_superframe(),
+    // ahead of the demand phase, so a window armed at acceptance would have fired before this.
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
+    const uint64_t issued_at = rig.issued_at(id);
+    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == issued_at);
+
+    // And then, at the very next superframe, it is reported: a zero window is reachable, never
+    // "never" (the `>=` in tick_switch_timeouts()).
     const uint64_t fired =
         rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut, timeout_slack_us());
-    REQUIRE(fired >= requested_at);
+    REQUIRE(fired >= issued_at);
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
 }
 
@@ -952,9 +1050,9 @@ TEST_CASE("FR-012: settle_ms at the descriptor's own maximum is a REACHABLE dead
     const uint16_t settle_ms = static_cast<uint16_t>(omgp::LIMIT_switching_settle_ms_max);
     Rig rig(settle_ms);
     const uint8_t id = rig.bring_up(kBp, kNeverSettles);
-    const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
-    const uint64_t deadline = rig.deadline_for(requested_at);
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    const uint64_t deadline = rig.deadline_for(rig.issued_at(id));
     REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == deadline);
 
     const uint64_t coarse = omgp::TRUNK_T_poll_us;
@@ -971,11 +1069,14 @@ TEST_CASE("FR-012: a descriptor with no SWITCHING record declares no switching t
     // is read as settle_ms 0, the same answer as a declared 0.
     Rig rig(0, /*with_switching=*/false);
     const uint8_t id = rig.bring_up(kBp, kNeverSettles);
-    const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
-    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == requested_at);
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
+    // Sent, then timed out at the next superframe — the same disposition as a DECLARED 0, down to
+    // the deadline being the issuance instant itself.
+    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == rig.issued_at(id));
     (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut, timeout_slack_us());
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
 }
 
 TEST_CASE("FR-013: the settle-timeout sweep covers the WHOLE module address window, and fires AT "
@@ -1080,7 +1181,7 @@ TEST_CASE("FR-021: the timeout is ENQUEUED by run_superframe() and delivered onl
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
 
-    rig.run_for(rig.deadline_for(requested_at) - rig.now_us() + timeout_slack_us());
+    rig.run_for(rig.timeout_budget(requested_at));
     // Queued, with no callback invoked (the recorder has seen nothing at all).
     REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchTimedOut) == 1u);
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
@@ -1104,7 +1205,10 @@ TEST_CASE("CLAUDE.md rule 5: select_channel() and the per-superframe timeout che
     CoreStatus accepted = CoreStatus::QueueFull;
     HEAP_FREE_SCOPE({ accepted = rig.engine().select_channel(id, kWanted); });
     REQUIRE(accepted == CoreStatus::Ok);
-    const uint64_t deadline = rig.deadline_for(requested_at);
+    // The transcript is detached here, so the issuance instant cannot be read: the horizon carries
+    // the whole window plus a demand slot's worth for the request to reach the wire (FR-012's
+    // window starts there), which is what the assertion below needs to be non-vacuous.
+    const uint64_t deadline = rig.deadline_for(requested_at) + transaction_budget_us();
     HEAP_FREE_SCOPE({
         while (rig.now_us() <= deadline + timeout_slack_us()) {
             rig.step_bare();
