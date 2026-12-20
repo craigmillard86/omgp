@@ -259,19 +259,36 @@ unit_sources_plain() {
 # lowered" direction leaves it alone. This entry exists so the next reader does not conclude the
 # checkpoint skipped its measurement.
 # Why the delta is zero, and why that is not a measurement accident (rule 11): the ONLY change
-# between 87577cc (the commit that set 6831186) and this checkpoint's base is 46 lines of prose
-# in specs/003-host-core-engine/tasks.md — `git diff --name-status 87577cc..HEAD` names that one
-# file, and `git diff 87577cc..HEAD -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/`
-# is EMPTY. Every input to every binary is byte-identical, so the count is unchanged BY
+# between 87577cc (the commit that set 6831186) and this checkpoint's base 1eae6ce is 46 lines of
+# prose in specs/003-host-core-engine/tasks.md — `git diff --name-status 87577cc 1eae6ce` names
+# that one file, and `git diff 87577cc 1eae6ce -- tests/ core/ link/ l3/ CMakeLists.txt protocol/
+# tools/` is EMPTY. Both ends are fixed shas on purpose: a `..HEAD` form in a comment that lives
+# in the tree stops reproducing the moment the next commit lands, which is why the first draft of
+# this entry (citing `87577cc..HEAD`) was already naming three files by the time it was read.
+# Every input to every binary is byte-identical, so the count is unchanged BY
 # CONSTRUCTION; the run above is confirmation, not the argument. Per binary it also closes
 # exactly: the 29 Catch2 binaries' "All tests passed (N assertions...)" lines sum to 6831183 and
 # test_smoke prints EXECUTED: 8 (demonstrated: this run's build/native/Testing/Temporary/
-# LastTest.log), and all 14 figures that any entry above records match byte-for-byte
-# (test_core_events 1847534, test_core_lifecycle 2424761, test_core_channel 213823,
-# test_core_discovery 1069734, test_core_scheduler 573884, test_core_params 84604,
-# test_core_callback_queue 2411, test_core_types 897, test_link_master 313287, test_mock_wire
-# 6372, test_link_loop 6145, test_link_busfault 833, test_mock_l3_node 3168,
-# test_link_interfaces 6).
+# LastTest.log). Per-binary coverage of that total, stated exactly (rule 11; the first draft of
+# this entry said "all 14 figures that any entry above records match", which both overclaimed the
+# completeness of the check and omitted a binary — red-team round 1): SIXTEEN of the 30 binaries
+# have a per-binary figure recorded by some entry above. For FIFTEEN of them the most recently
+# recorded figure matches this run byte-for-byte — test_core_events 1847534, test_core_lifecycle
+# 2424761, test_core_channel 213823, test_core_discovery 1069734, test_core_scheduler 573884,
+# test_core_params 84604, test_core_callback_queue 2411, test_core_types 897, test_link_master
+# 313287, test_mock_wire 6372, test_link_loop 6145, test_link_busfault 833, test_mock_l3_node
+# 3168, test_l3_bp_slot_map 465 (recorded twice above, in the 002-final and T032 entries), and
+# test_link_interfaces 6. The SIXTEENTH does NOT match and is named rather than dropped:
+# test_link_responder, whose only recorded figure is 61784 at the 582296 entry (2026-09-11,
+# T033-T035), is 82602 in this run. That +20818 is growth that happened BEFORE the T032/#703 and
+# T037/#708 raises measured — it is inside 6617363 and 6831186 already, no entry above records a
+# post-T032 figure for it to check against, and it cannot have arrived in this range, since the
+# 87577cc..1eae6ce diff is prose only (above). So it is unattributed history, not a delta here.
+# The remaining 14 binaries' figures (smoke 8, test_l3_types 40, test_gen_constants 77,
+# test_l3_header 29, test_l3_payload 363, test_l3_descriptor 371, test_l3_roundtrip 133011,
+# test_link_types 86, test_link_frame 731, test_canonical_frame 97, test_l3_helper_dispatch 20,
+# test_link_stuffing 47466, test_link_resync 18039, test_link_health 327) are recorded by no
+# entry above; they are assumed equal on the no-changed-input construction. 16 + 14 = 30.
 # What that means for the SC-009-style "sum of what this story added" reading: it fails here, as
 # it did at 002's T050/#68 and at T032/#703. US4's own suite (test_core_events, 1847534 checks,
 # 29 cases) was already inside 6617363 — it landed on main via PR #952 (T038/#709 write-first,

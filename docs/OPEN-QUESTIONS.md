@@ -7707,10 +7707,12 @@ only honest action was to leave it at `6831186`.
 implementation — *before* the US2 checkpoint (T032/#703) took its measurement, so US4's checks were
 ratcheted in two checkpoints early; the T032 entry in `pipeline.sh` records exactly that
 ("two of its four new binaries … are US4's and US5's write-first suites, which landed on main ahead
-of this checkpoint"). Between `87577cc`, the commit that set 6831186, and T040's base,
-`git diff --name-status 87577cc..HEAD` names one file — 46 lines of prose in this feature's
-`tasks.md` — and `git diff 87577cc..HEAD -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/`
-is empty, so the count is unchanged *by construction* and the measurement only confirms it.
+of this checkpoint"). Between `87577cc`, the commit that set 6831186, and T040's base `1eae6ce`,
+`git diff --name-status 87577cc 1eae6ce` names one file — 46 lines of prose in this feature's
+`tasks.md` — and `git diff 87577cc 1eae6ce -- tests/ core/ link/ l3/ CMakeLists.txt protocol/
+tools/` is empty, so the count is unchanged *by construction* and the measurement only confirms it.
+(Both ends are fixed shas: this entry as first appended cited `87577cc..HEAD`, which stops
+reproducing as soon as a further commit lands — corrected in the same PR, red-team round 1.)
 
 **Why this is the same shape as the 2026-09-12 mutation ruling.** That ruling held that a checkpoint
 "must not demand diff-scoped mutation evidence from a diff that contains no in-scope source, because

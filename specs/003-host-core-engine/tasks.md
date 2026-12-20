@@ -480,8 +480,9 @@ measure simulated time to callback delivery against the calculable bound.
     the same total over the same binaries the T037/#708 entry records — so the floor stays at
     6831186 (total − 5) and the ratchet's "never lowered" direction leaves it alone. The delta is
     zero BY CONSTRUCTION, not by coincidence: the only change between `87577cc` (which set
-    6831186) and this checkpoint's base is 46 lines of prose in this file, and
-    `git diff 87577cc..HEAD -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/` is empty.
+    6831186) and this checkpoint's base `1eae6ce` is 46 lines of prose in this file, and
+    `git diff 87577cc 1eae6ce -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/` is empty
+    (both ends fixed shas — the `..HEAD` form this line first carried drifts with every commit).
     The reason is dispatch order, not a gap in US4: `test_core_events` (1847534 checks, 29 cases)
     landed on `main` via PR #952 — T038/#709 write-first, T039/#710 implementation — BEFORE the
     US2 checkpoint measured, so US4's checks were ratcheted in two checkpoints early. The T032
