@@ -200,19 +200,25 @@ unit_sources_plain() {
 # +171 is two pre-existing binaries whose own sources that same diff lists as MODIFIED:
 # test_core_discovery 1069734 here against the 1069615 the entry above records (+119) and
 # test_core_types 897 against the 845 the 002-final entry above records (+52). +119 +52 = the
-# whole +171, so the closure is exact and no third binary is hiding inside it.
-# Of the 25 pre-existing binaries only three have ANY input in that diff — those two plus
-# test_mock_l3_node, via tests/support/mock_l3_node.{cpp,hpp} (grep: that support source is
-# used by test_mock_l3_node, test_core_discovery and the four new binaries, and by nothing
+# whole +171, so the closure is exact in NET terms: the other 23 binaries contribute zero net
+# change. Arithmetic alone does not exclude offsetting moves among those 23, only a net one.
+# Of the 25 pre-existing binaries, three have a changed TEST input in that diff — those two
+# plus test_mock_l3_node, via tests/support/mock_l3_node.{cpp,hpp} (grep: that support source
+# is used by test_mock_l3_node, test_core_discovery and the four new binaries, and by nothing
 # else), and test_mock_l3_node is 3168 here, byte-identical to the figure the 002-final entry
-# records. The other 22 have no changed source of their own and CMakeLists.txt's only change
-# in that range is the four additive omgp_add_catch_test lines (no flag, no preset), so their
-# counts are unchanged BY CONSTRUCTION from the diff on this host's toolchain — not merely by
-# aggregate arithmetic; seven of them (test_link_master 313287, test_mock_wire 6372,
+# records. The other 22 have no changed test source of their own, and CMakeLists.txt's only
+# change in that range is the four additive omgp_add_catch_test lines (no flag, no preset).
+# That is deliberately NOT labelled a by-construction closure, because it is not one: core/
+# also changed inside d813b15..HEAD (core_engine.cpp +1782, core_engine.hpp, core_types.hpp),
+# omgp_add_catch_test links omgp_core into EVERY binary (CMakeLists.txt:58-62) and the
+# bootstrap path links $coresrcs into every non-smoke binary the same way, so all 22 DO have a
+# changed shared input, and an assertion COUNT is control flow that can read production
+# behaviour. Per rule 11 the 22 therefore rest on two different grounds: seven are
+# DEMONSTRATED unchanged — test_link_master 313287, test_mock_wire 6372,
 # test_core_callback_queue 2411, test_link_loop 6145, test_link_busfault 833,
-# test_l3_bp_slot_map 465, test_link_interfaces 6) additionally match the per-binary figures
-# the entries above record, byte-for-byte. The remaining 15 are assumed equal on that
-# construction; no entry above records their figures to check them against.
+# test_l3_bp_slot_map 465, test_link_interfaces 6 all match the per-binary figures the entries
+# above record, byte-for-byte. The remaining 15 are ASSUMED unchanged: no entry above records
+# their figures, so nothing here checks them, and the net closure above holds only if they are.
 # So this raise is NOT "the checks US2 added": two of its four new binaries (test_core_events,
 # test_core_lifecycle) are US4's and US5's write-first suites, which landed on main ahead of
 # this checkpoint. It is the ratchet catching up to every binary added since the US1
