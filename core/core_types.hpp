@@ -162,6 +162,16 @@ enum class CoreStatus : uint8_t {
     // contracts/core-cpp.md's CoreStatus block before 2026-10-07; added there in the same
     // change, with the reasoning in docs/OPEN-QUESTIONS.md (2026-10-07).
     InvalidValue,
+    // A channel switch asked for while one is already outstanding for that node.
+    // contracts/core-cpp.md §Engine requires select_channel() to refuse such a request —
+    // "refused (CoreStatus, nothing changes) if a switch is already outstanding for this node ...
+    // the second request is refused, not silently queued behind the first" — and the block above
+    // had no status that says so: QueueFull is about a FIFO with no room (this ring may well be
+    // empty), NotDiscovered is about the target (this one IS Discovered), and either would tell
+    // the caller to retry for the wrong reason. APPENDED after every existing member, so no
+    // enumerator's value moves. Added by T034 on the same precedent as InvalidValue above, and
+    // recorded the same way in docs/OPEN-QUESTIONS.md (2026-12-20).
+    SwitchOutstanding,
 };
 
 // --- §2 Discovery state (per module) -------------------------------------------------------
@@ -245,7 +255,15 @@ struct NodeRecord {
     // the node stays in ReadingDescriptor and is resumed at the bytes its cache entry already
     // holds. A stated divergence from R-07's ring order (docs/OPEN-QUESTIONS.md, 2026-09-28).
     uint32_t desc_stalled_superframe = 0;
-    // Channel-switch (spec User Story 3):
+    // Channel-switch (spec User Story 3). All three are set by CoreEngine::select_channel() at
+    // ACCEPTANCE — the API call, not the issuance of the request — because spec FR-011 makes the
+    // outstanding request the thing being tracked and FR-012 fixes its deadline from the module's
+    // own declared switching time, which is known the moment the caller names the node. One per
+    // node, never a table: at most one switch is outstanding per node (contracts/core-cpp.md's
+    // refusal contract, CoreStatus::SwitchOutstanding above), so the record IS the pending state.
+    // Cleared by exactly two things, each exactly once: a drained CHANNEL_SETTLED for
+    // `switch_channel` (T036, protocol-l3 §3.4's host rule) and the deadline elapsing (T035,
+    // FR-013).
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
     uint64_t switch_deadline_us = 0; // set from the descriptor's l3::SwitchingRec::settle_ms
@@ -456,6 +474,30 @@ static_assert(!is_l3_error_code(kParamFailureNoErrorCode),
 // drain per its own superframe turn (spec FR-025, R-07 correction).
 struct EventDrainItem {
     uint8_t node_id = 0;
+};
+
+// SELECT_CHANNEL to node_id (spec FR-011, protocol-l3 §3.1/§3.2), queued by
+// CoreEngine::select_channel() and issued as a demand item. At most one per node is outstanding
+// at a time — the second request is refused, not queued (CoreStatus::SwitchOutstanding) — so this
+// ring never holds two items for the same node, and an item leaves it only by being issued or by
+// being dropped because its node went away under it.
+//
+// A FOURTH demand ring, where data-model.md §6 and research.md R-07 name three. The alternative
+// considered was no ring at all, scanning NodeRecord::switch_outstanding in issue_demand() the way
+// the IDENTIFY scan and the stalled-chunk retry are scanned (core_engine.cpp) — rejected because
+// those two passes have a rotating cursor precisely because they can have work for ever, whereas a
+// channel switch is a bounded, application-initiated request that FIFO order serves exactly: a
+// scan would need either a fourth cursor or an extra NodeRecord flag to tell a switch that has been
+// issued from one that has not, which is the state a ring already carries. contracts/core-cpp.md
+// §Engine's own wording for select_channel() is "accepted immediately (queued as a demand item)",
+// which this satisfies literally. Recorded as a divergence from §6/R-07's count, for ruling, in
+// docs/OPEN-QUESTIONS.md (2026-12-20).
+struct ChannelSwitchItem {
+    uint8_t node_id = 0;
+    // The ABSOLUTE channel index asked for (CLAUDE.md rule 2: never a delta, never "the next
+    // one"), carried so the request encodes from the item rather than being recomputed from state
+    // that may have moved while it waited.
+    uint8_t channel = 0;
 };
 
 // Next READ_DESC chunk for node_id, starting at offset (R-09).

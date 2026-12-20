@@ -124,6 +124,13 @@ uint64_t timeout_slack_us() {
     return 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
 }
 
+// A generous budget, in simulated time, for a case waiting on a TRANSACTION rather than on a
+// deadline — the switch reaching the wire, its acceptance, and the GET_EVENT that drains a settle.
+// Twenty superframes: each of those is one demand slot, and the channel ring is served first.
+uint64_t transaction_budget_us() {
+    return 20u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
+}
+
 // --- the transcript (T023), stamped with the simulated instant each request went out ----------
 
 struct Line {
@@ -308,12 +315,13 @@ class Rig {
         }
     }
 
-    // A backplane with one occupied slot whose module answers IDENTIFY, READ_DESC and SELECT_CHANNEL
-    // (`channel`), reporting `pending` events in every status block. `pending` is armed from the
-    // START rather than after the switch, deliberately: re-installing a script resets MockL3Node's
-    // event queue, which would delete the very CHANNEL_SETTLED a ChannelStep had queued. A standing
-    // nonzero count costs only GET_EVENTs answered EVT_NONE (protocol-l3 §3.4) until there is
-    // something to drain.
+    // A backplane with one occupied slot whose module answers IDENTIFY, READ_DESC and
+    // SELECT_CHANNEL (`channel`), reporting `pending` events in every status block.
+    //
+    // `pending` is armed from the START rather than after the switch, deliberately: re-installing
+    // a script resets MockL3Node's event queue, which would delete the very CHANNEL_SETTLED a
+    // ChannelStep had queued. A standing nonzero count costs only GET_EVENTs answered EVT_NONE
+    // (protocol-l3 §3.4) until there is something to drain.
     void install(uint8_t addr, const ChannelStep& channel, uint8_t pending,
                  const std::vector<EventStep>& events = {}) {
         bp_addr_ = addr;
@@ -435,6 +443,12 @@ class Rig {
     // engine is in. Computed from the SAME input the descriptor carries, never from a literal.
     uint64_t deadline_for(uint64_t requested_at_us) const {
         return requested_at_us + static_cast<uint64_t>(settle_ms_) * kUsPerMs;
+    }
+
+    // What is left of that window from here, plus the slack the once-per-superframe check costs —
+    // the budget a case needs to see its timeout land, and no more.
+    uint64_t timeout_budget(uint64_t requested_at_us) const {
+        return deadline_for(requested_at_us) - now_us_ + timeout_slack_us();
     }
 
     std::vector<uint8_t> discovered_ids() const {
@@ -612,8 +626,7 @@ TEST_CASE("AS3: a second select_channel for a node already mid-switch is REFUSED
     REQUIRE(Bk::node(rig.engine(), id).switch_channel == kWanted);
 
     // And the first request's own outcome still arrives, exactly once.
-    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled,
-                                 20u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
     // Exactly one SELECT_CHANNEL went out: the refused call queued nothing to follow it.
@@ -625,8 +638,7 @@ TEST_CASE("AS3: once the first switch has completed, the next select_channel for
     Rig rig(20);
     const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs}, 1);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
-    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled,
-                                 20u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
     REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
     REQUIRE(rig.engine().select_channel(id, 0) == CoreStatus::Ok);
 }
@@ -640,8 +652,8 @@ TEST_CASE("AS1/FR-011: the completion is reported once CHANNEL_SETTLED is draine
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
 
-    const uint64_t at = rig.run_until_delivered(LifecycleKind::ChannelSettled,
-                                               20u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    const uint64_t at =
+        rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
     // Exactly one report, for this node, and NOT the generic kind the drain path would otherwise
     // have delivered (tasks.md T036).
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
@@ -668,8 +680,7 @@ TEST_CASE("protocol-l3 §3.4: a CHANNEL_SETTLED for a channel this node has no s
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
 
     // The foreign settle arrives as a ModuleEvent, carrying its bytes verbatim (FR-016) ...
-    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent,
-                                 20u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent, transaction_budget_us());
     const Delivery d = rig.recorder().first(LifecycleKind::ModuleEvent);
     REQUIRE(d.ev.module_event_type == omgp::EVT_CHANNEL_SETTLED);
     REQUIRE(d.detail_len == 2u);
@@ -679,9 +690,8 @@ TEST_CASE("protocol-l3 §3.4: a CHANNEL_SETTLED for a channel this node has no s
     REQUIRE(Bk::node(rig.engine(), id).switch_outstanding);
 
     // So the deadline still decides it.
-    const uint64_t fired = rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
-                                                   rig.deadline_for(requested_at) -
-                                                       rig.now_us() + timeout_slack_us());
+    const uint64_t budget = rig.timeout_budget(requested_at);
+    const uint64_t fired = rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut, budget);
     REQUIRE(fired >= rig.deadline_for(requested_at));
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
 }
@@ -693,16 +703,13 @@ TEST_CASE("FR-013: a late CHANNEL_SETTLED does not resurrect a switch that has a
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
-                                  static_cast<uint64_t>(omgp::TRUNK_T_poll_us) +
-                                      rig.deadline_for(requested_at) - rig.now_us() +
-                                      timeout_slack_us());
+                                  rig.timeout_budget(requested_at));
     REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
 
     // Now the module finally reports the settle it owed. Nothing is outstanding, so it is a plain
     // module event: no second ChannelSettled, and no second timeout either.
     rig.install(kBp, kNeverSettles, 1, {settled_event(detail)});
-    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent,
-                                 20u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent, transaction_budget_us());
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 1u);
 }
@@ -736,8 +743,7 @@ TEST_CASE("FR-013: the timeout fires EXACTLY ONCE, however far past the deadline
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
-                                  rig.deadline_for(requested_at) - rig.now_us() +
-                                      timeout_slack_us());
+                                  rig.timeout_budget(requested_at));
     // Ten more deadlines' worth of superframes: one request, one report.
     rig.run_for(10u * static_cast<uint64_t>(20u * kUsPerMs));
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
@@ -833,8 +839,7 @@ TEST_CASE("FR-013: a settle timeout is not a transport failure — no module hea
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
-                                  rig.deadline_for(requested_at) - rig.now_us() +
-                                      timeout_slack_us());
+                                  rig.timeout_budget(requested_at));
 
     // The node ANSWERED every transaction it was sent — the acceptance included — so trunk §7's
     // module-level accounting (research.md R-03) must see nothing at all.
@@ -853,8 +858,7 @@ TEST_CASE("FR-013: the timeout re-issues nothing — protocol-l3 §3.2 gives the
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
-                                  rig.deadline_for(requested_at) - rig.now_us() +
-                                      timeout_slack_us());
+                                  rig.timeout_budget(requested_at));
     const size_t issued = rig.transcript().count(omgp::OP_SELECT_CHANNEL);
     rig.run_for(10u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
     REQUIRE(issued == 1u);
