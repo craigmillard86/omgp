@@ -183,9 +183,47 @@ unit_sources_plain() {
 # (test_link_interfaces, 6 checks) leaves 1686408, below the floor — demonstrated by that
 # arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
 # 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
+# 6617363 = 6617368 executed (29 binaries) minus 5 slack — raised 2026-12-20 at the T032/#703
+# US2 checkpoint of feature 003 (contracts/tooling.md "pipeline.sh": "raised to the new total
+# minus 5, never lowered"). Was 1686409. Measured on the ctest path at this commit; the same
+# total printed on all four stage_unit runs taken at this head (reproducible on this host —
+# cross-host stability is what CI's own run establishes, not this measurement). One of those
+# four was the falsifier: at UNIT_TEST_FLOOR=6617369, one above the total, stage_unit exits 1
+# with "executed check count (6617368) below floor (6617369)", so a green run here is evidence
+# about the number and not just about the tests (CLAUDE.md working agreements).
+# Where the +4930954 since the entry above's 1686414 comes from (rule 11): 25 binaries became
+# 29, and the four new ones carry 4930783 of it — test_core_lifecycle 2424761 (T041/#712, US5
+# write-first), test_core_events 1847534 (T038/#709, US4 write-first), test_core_scheduler
+# 573884 (T025/#696) and test_core_params 84604 (T026/#697).
+# `git diff --name-status --diff-filter=A d813b15..HEAD -- tests/unit tests/property`
+# (d813b15 is the commit that set 1686409) names exactly those four sources. The remaining
+# +171 is two pre-existing binaries whose own sources that same diff lists as MODIFIED:
+# test_core_discovery 1069734 here against the 1069615 the entry above records (+119) and
+# test_core_types 897 against the 845 the 002-final entry above records (+52). +119 +52 = the
+# whole +171, so the closure is exact and no third binary is hiding inside it.
+# Of the 25 pre-existing binaries only three have ANY input in that diff — those two plus
+# test_mock_l3_node, via tests/support/mock_l3_node.{cpp,hpp} (grep: that support source is
+# used by test_mock_l3_node, test_core_discovery and the four new binaries, and by nothing
+# else), and test_mock_l3_node is 3168 here, byte-identical to the figure the 002-final entry
+# records. The other 22 have no changed source of their own and CMakeLists.txt's only change
+# in that range is the four additive omgp_add_catch_test lines (no flag, no preset), so their
+# counts are unchanged BY CONSTRUCTION from the diff on this host's toolchain — not merely by
+# aggregate arithmetic; seven of them (test_link_master 313287, test_mock_wire 6372,
+# test_core_callback_queue 2411, test_link_loop 6145, test_link_busfault 833,
+# test_l3_bp_slot_map 465, test_link_interfaces 6) additionally match the per-binary figures
+# the entries above record, byte-for-byte. The remaining 15 are assumed equal on that
+# construction; no entry above records their figures to check them against.
+# So this raise is NOT "the checks US2 added": two of its four new binaries (test_core_events,
+# test_core_lifecycle) are US4's and US5's write-first suites, which landed on main ahead of
+# this checkpoint. It is the ratchet catching up to every binary added since the US1
+# checkpoint, and that is recorded here rather than smoothed into an SC-009 story.
+# At total-5 the gate still fires if ANY ONE of the 29 binaries stops reporting: the smallest
+# (test_link_interfaces, 6 checks) leaves 6617362, below the floor — demonstrated by that
+# arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
+# 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
-UNIT_TEST_FLOOR=1686409
+UNIT_TEST_FLOOR=6617363
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
