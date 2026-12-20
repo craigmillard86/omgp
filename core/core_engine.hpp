@@ -384,9 +384,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // is NOT the same question as what it proves about the backplane that bridged it (trunk §8).
     // Three outcomes, because two would force an answer that proves nothing into one of the two
     // that do: `Alive` is positive evidence (the module answered, including by refusing the
-    // request), `Unreachable` is positive evidence of absence (nothing answered, or the bridge
-    // disowned the slot), and `Inconclusive` is the honest third — the bridge answered on the
-    // module's behalf, or the answer is ambiguous or unreadable.
+    // request), `Unreachable` is positive evidence of absence (the bridge disowned the slot), and
+    // `Inconclusive` is the honest third — the bridge answered on the module's behalf, the answer
+    // is ambiguous or unreadable, or NOTHING answered at all. That last one belongs here and not
+    // under `Unreachable`: trunk §5 puts no module on the trunk, so a transaction that went
+    // unanswered is the backplane failing to respond, which link::HealthTracker already counts as
+    // the backplane's (see complete_request()).
     enum class ModuleEvidence : uint8_t { Alive, Unreachable, Inconclusive };
 
     // R-03: one module-addressed transaction's outcome, applied to that module's OWN liveness.

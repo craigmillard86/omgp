@@ -7352,3 +7352,49 @@ CLI story than to this one.
 (Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
 #714, PR #1064 review round 1, `tasks.md` T043, spec US5 AS1/AS4 / FR-017 / FR-022,
 `tests/unit/test_core_discovery.cpp` header note 1.
+
+## 2026-12-20 — T042/T043 (#712), review round 3: what an UNANSWERED module-addressed transaction proves, and whether the cascade's restore clears the module's own run
+
+**Context:** raised by PR #1064's round-3 reviewers as two findings with one root. Both concern
+`NodeRecord::consecutive_failures` — the run of failed module-addressed transactions
+`restore_nodes_behind()` reads to tell a module the cascade degraded from one that condemned
+itself. Appended beside the 2026-12-19 T042/T043 entry above, whose ruling is still pending and
+which this entry does not reopen.
+
+**The two findings.** (1) An unanswered module-addressed transaction was classified
+`ModuleEvidence::Unreachable`, so a backplane's own L2 silence advanced the counters of the
+modules behind it; three parameter operations across one trunk outage therefore disqualified a
+module from the restore and left it reported `NodeOffline` indefinitely. (2) The restore cleared
+the run (`consecutive_failures = 0`), so a module answering trunk §8's "a slot with no live
+module" for ever was reported `NodeRecovered` once per backplane flap and `NodeOffline` never —
+trunk §7 makes a marginal backplane flap, and each flap wiped the evidence.
+
+**The gap.** `docs/trunk-link-layer.md` §8 says what a backplane MUST answer for a slot it cannot
+reach (`ERR_BUSY`, or `ERR_UNKNOWN_TARGET` for a slot with no live module) and §5 keeps modules
+off the trunk entirely, so a bridged transaction answered by nothing at all is the backplane
+failing. No document says so in those words, and none says whether a module the cascade reports
+live is owed a fresh run of §7's three failures.
+
+**What this change does.** (1) An unanswered module-addressed transaction is `Inconclusive`:
+`health_.on_result()` has already charged that failure to the trunk address, where it counts
+towards the backplane's own `SUSPECT`, and charging it again to the module makes one failure
+condemn two parties. The counter therefore holds the module's own polling and nothing else.
+(2) The restore leaves the counter alone. The module has answered nothing, so it has earned no
+reset; the part-finished run is the evidence the next episode needs. The cost is stated: a module
+whose run was part-finished when its backplane blipped is re-condemned after the remainder of §7's
+three failures rather than after a fresh three — the lesser error, since those remaining failures
+are its own and nothing has retracted them.
+
+**Recommendation:** (a) adopt both and state in R-03 that only an ANSWER bridged back from a slot
+is evidence about that slot, in either direction. Alternatives for (2): (b) clear the run on
+restore — rejected, demonstrated to make a permanently dead module unreportable; (c) keep the run
+but re-report `NodeSuspect` on restore when it is already part-finished — rejected as noise, since
+the module's own next failure reports it anyway. If the 2026-12-19 entry's alternative (b) (a
+module-addressed liveness re-probe) is ever ruled in it subsumes (2) entirely: the restore would
+then rest on an answer and the Alive path's reset would be the only one.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#713, #714, PR #1064 review round 3 and red team round 3 (ATK-2/ATK-8), the 2026-12-19
+T042/T043 entry above, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §5/§7/§8,
+`CoreEngine::complete_request()` and `CoreEngine::restore_nodes_behind()`.

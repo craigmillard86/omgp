@@ -1334,11 +1334,29 @@ void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) 
     // slot are unchanged (issue_demand() keeps offering it); they are simply not liveness
     // evidence. This runs BEFORE the response is dispatched below, so the transaction that itself
     // completes discovery is still judged against the state it was issued in.
+    //
+    // AN UNANSWERED one is the BACKPLANE's failure, not the module's, and is therefore
+    // Inconclusive. trunk §5 puts no module on the trunk: what failed to respond within T_resp,
+    // after trunk §7's retries, is the trunk ADDRESS — and `health_.on_result()` above has already
+    // charged it to that address, where it counts towards the backplane's own SUSPECT. trunk §8
+    // leaves no reading on which the silence could also be the module's: a backplane "MUST begin
+    // its response within T_turn ... with the module's reply if it is ready, otherwise ERR_BUSY
+    // ... or ERR_UNKNOWN_TARGET for a slot with no live module", and "MUST NOT stall the trunk"
+    // (CLAUDE.md rule 6). So a working backplane always answers SOMETHING for its slot, and what
+    // it answers is the only thing that speaks for the slot (classify_module_answer()); when it
+    // answers nothing, nothing about the slot behind it was observable at all.
+    //
+    // Counting it against the module instead would charge ONE failure to two parties and would let
+    // a backplane's own silence disqualify its modules from restore_nodes_behind()'s route back —
+    // leaving a module reported NodeOffline indefinitely, which is the state that route exists to
+    // remove. Demonstrated by `US5 AS5: module-addressed traffic that the BACKPLANE never answered
+    // is not evidence about the module ...` (review round 3). It is also what makes the counter a
+    // record of the module's OWN polling, which is the thing restore_nodes_behind() reads.
     if (node_idx != kNoNodeIndex && nodes_[node_idx].in_use &&
         nodes_[node_idx].discovery == DiscoveryState::Discovered) {
         const ModuleEvidence evidence =
             answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
-                     : ModuleEvidence::Unreachable;
+                     : ModuleEvidence::Inconclusive;
         note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
     }
     if (kind == TxKind::EventDrain && node_idx != kNoNodeIndex) {
@@ -2730,7 +2748,9 @@ void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
         // when both its backplane and its own polling say so"). The condemned one stays unreachable
         // until it answers for itself (note_module_outcome()'s Alive path); its backplane answering
         // is not evidence about the slot behind it, which is the same argument that makes a bridged
-        // ERR_BUSY inconclusive.
+        // ERR_BUSY inconclusive. What the counter holds is the module's own polling and nothing
+        // else: complete_request() classifies an unanswered module-addressed transaction as
+        // Inconclusive, so no failure of the backplane's ever reaches it.
         if (node.consecutive_failures >= TRUNK_suspect_after_failures) {
             continue;
         }
@@ -2738,11 +2758,15 @@ void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
         // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
         node.offline = false;
         node.suspect_since_us = 0;
-        // The episode is closed and the application has been told this module is live, so trunk
-        // §7's run starts over — the Alive path's own rule. Leaving a part-finished run behind
-        // would condemn a module the host just reported recovered after fewer failures than §7
-        // allows.
-        node.consecutive_failures = 0;
+        // consecutive_failures is DELIBERATELY left alone, and this is the one line of the restore
+        // whose absence is load-bearing. The Alive path clears the run because the module ANSWERED;
+        // here it has answered nothing, so clearing it would record a success that never happened —
+        // and worse, trunk §7 makes a marginal backplane flap, so a cleared run can never complete
+        // again: a module answering §8's "no live module" for ever would be reported NodeRecovered
+        // once per flap and NodeOffline never, with AS4's "told of each transition" unmet.
+        // Demonstrated by `US5 AS4/AS5: a flapping backplane never launders a dead module ...` and
+        // `US5 AS5: a module the cascade restored keeps its OWN part-finished run ...` (red team
+        // round 3, ATK-8/ATK-2); recorded in docs/OPEN-QUESTIONS.md 2026-12-20.
         report(LifecycleKind::NodeRecovered, id);
     }
 }
