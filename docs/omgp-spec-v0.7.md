@@ -216,6 +216,8 @@ Mix = 22%
   
 Cab = 4x12 V30
 
+Preset recall is bounded *(Amended 2026-09-06, #110 F1(c))*: every preset recall has a deadline, and when the deadline passes the host reports which elements of the preset were applied and which were not. A recall never ends silently incomplete — a node that does not answer, or that answers busy for longer than the recall can wait, appears in the partial-completion report.
+
 # 9. Audio Philosophy and Signal Levels
 
 OMGP distinguishes the operating level inside a module from the capability of the interconnect/backplane. A vintage 9 V effect does not have to be redesigned to operate at the same level as a high-output tube preamp.
@@ -320,6 +322,10 @@ MODULE_ENABLE
 
 - Backplanes should report current, power-good and fault status where practical.
 
+- Rail approval is derived from a descriptor read at this insertion, never from a cached descriptor *(Amended 2026-09-06, #110 F3)*. The descriptor cache is a latency optimisation; its CRC detects corruption and staleness, not forgery, and no power or safety decision rests on a cache hit.
+
+- The per-slot eFuse is the control for a module that under-declares its power *(Amended 2026-09-06, #110 F7(5))*. A descriptor is a module's own claim; a module drawing more than it declared is contained by the slot's hardware protection, not by validation. This is an accepted risk with a hardware control.
+
 # 17. Tube Module Scope
 
 OMGP v1 supports real preamp tubes but does not attempt to power output valves. A single tube-preamp module may contain up to four dual-triode valves (eight triode sections) within its declared power envelope.
@@ -340,6 +346,8 @@ OMGP v1 supports real preamp tubes but does not attempt to power output valves. 
 | T4        | 4 dual triodes / 8 sections | 2.0 A                       | 35 mA             |
 
 T1–T4 are compatibility/allocation classes. The host reserves power using the module's declared maximum requirements. Initial v1 maximum B+ allocation for one module is 40 mA.
+
+A module's declared currents MUST be consistent with its declared class *(Amended 2026-09-06, #110 F7(3))*. Where they disagree, the class wins: the host allocates no more than the declared class's row above, whatever larger figure the descriptor's current fields carry.
 
 # 19. Tube Supply Targets
 
@@ -529,6 +537,10 @@ Module bus (module-to-backplane, per backplane segment):
 - Segments are short and local to one backplane, limiting bus capacitance and confining electrical faults.
 
 - The backplane controller may power-cycle an individual slot to recover a hung device; a faulty module must not take down other backplanes or the trunk.
+
+- Slot recovery is mandatory *(Amended 2026-09-06, #110 F1(a))*: after 3 consecutive module-bus timeouts on one slot the backplane controller isolates or power-cycles that slot and raises a backplane event, and the host marks the node FAULT. Slots are serviced round-robin, so a hung slot is not selected again before every other slot has had a turn.
+
+- IRQ# is sampled per slot *(Amended 2026-09-06, #110 F11)*: an alert is attributed to the slot that raised it. After N consecutive alert cycles in which one slot's alert yields no event (N is fixed with the backplane design; 3 is suggested), the backplane controller masks that slot's IRQ# and raises a backplane event, and the host marks the node FAULT.
 
 - Every MCU family provides I2C peripheral support, so module developers need no bus transceiver or protocol stack beyond the SDK.
 

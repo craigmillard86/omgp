@@ -7912,3 +7912,64 @@ and none of the artefact amendments named in items 1, 3, 4 and 5 has landed with
 
 **Amends:** none. **Supersedes:** none. **Rules:** the entries named in items 1–6, to the extent
 stated. **Related:** #1112, #1113, #1114, #1116, #155, #156, #157.
+
+---
+
+## 2026-12-20 — #155: the 2026-09-06 #110 document amendments are enacted; trunk §6's poll regime is ruled
+
+**Context.** #155 is the document half of the #110 rulings of 2026-09-06 (entries "#110 F1" to
+"#110 F11" above). It sat unreleased as T3 human-directed work; the maintainer directed in session
+on 2026-12-20 that it be drafted as a pull request for maintainer review and merge. This entry
+records what that PR enacts, one new ruling it needed, and where it departs from #155's own text.
+
+**Enacted, each with its `(Amended …, #110 F<n>)` marker:**
+- `docs/trunk-link-layer.md` — §3 babble containment (F4); §5 receiver rule (F5); §6 status-poll
+  capacity and staleness (F2(b)); §7 definition of a failed transaction and the 8-answer `ERR_BUSY`
+  budget (F1(b)); §8 mandatory slot recovery (F1(a)), unforwardable module message (F10), per-slot
+  IRQ# (F11); §10.5 marked ruled.
+- `docs/protocol-l3.md` — §2 receiver rule (F5); §3 reserved flag bits (residue, FR-012); §3.1
+  `READ_DESC` response rule (F8); §3.4 drain policy (F6) and the unallocated-event-type narrowing
+  (ruling 2026-12-20, item 5 of the rulings entry above); §4 host admission rules (F7(4), F8);
+  §4.1 the cache is not a trust boundary (F3); §6 open question 4 marked ruled.
+- `docs/omgp-spec-v0.7.md` — §8 preset recall deadline and partial-completion report (F1(c)); §16
+  rail approval and the eFuse (F3, F7(5)); §18 class wins (F7(3)); §28 slot recovery and per-slot
+  IRQ# (F1(a), F11).
+
+**New ruling this PR needed — trunk §6.** F2(b) says status polls are "round-robin with a stated
+staleness bound". Host-core as built (spec 003 FR-002) polls every enrolled backplane every
+superframe. #110's arithmetic gives 480 µs per status poll and 380 µs per probe at the reference
+rate, so poll-all fits only up to 3 backplanes in a 2 ms superframe. **Ruling:** human, 2026-12-20,
+in session — every enrolled backplane is polled each superframe while that fits (P = 3 at the
+reference rate); above P, polls rotate, P per superframe, and each backplane is polled at least
+every ⌈N / P⌉ superframes. The options not taken: always round-robin (contradicts the engine even
+on a small rig) and keep poll-all with a 3-backplane cap (the specification's own example rig has
+4 to 5). Host-core implements the first regime only; the rotation is tracked in #1127 and is a
+recorded divergence until it lands (CLAUDE.md rule 11).
+
+**Departures from #155's own text, stated rather than silent:**
+1. *F4 is not re-amended.* Trunk §7, `specs/002-trunk-link-layer/data-model.md` §7 and
+   `contracts/link-cpp.md` were amended on 2026-09-13, and that ruling withdrew F4's "re-probes the
+   reference rate on a fixed cadence" and "returns when a quorum answers" clauses. So no
+   `T_rate_reprobe` symbol is introduced and neither `specs/002` file is touched. Only F4's §3
+   babble-containment sentence was still missing; it is added here.
+2. *No per-finding entries are added.* #155's acceptance asks for "one dated entry per finding".
+   Those entries already exist, dated 2026-09-06, directly above the backplane-class entry; adding
+   twelve more would duplicate them. This single entry records the enactment instead.
+3. *F9 is not touched.* `protocol-l3.md` §3.4 already carries the `CHANNEL_SETTLED` detail and host
+   rule (landed with #154).
+4. *Two values are left as named gaps, not invented:* the `ERR_BUSY` back-off base and ceiling
+   (trunk §7) and the descriptor read attempt budget (protocol §4). Each needs a symbol in
+   `protocol/omgp-protocol.yaml`, tracked in #1128.
+
+**Claim label (CLAUDE.md rule 11).** This PR changes prose only. No test, scenario or pipeline run
+demonstrates anything about it, and a green pipeline is not evidence for the amendments. Several of
+them state behaviour no code implements yet: the round-robin regime (#1127), the `ERR_BUSY` budget
+(#157), the receiver rule (#158), the integrity pass (#160), the read budget (#161), and every
+backplane-side rule, for which no backplane firmware exists. `protocol-l3.md` §4.1's "rail approval
+is re-derived from a descriptor read at this insertion" also sits beside spec 003 FR-008, which
+skips the descriptor read on a cache hit; host-core makes no power decision today, so nothing
+conflicts yet, but the first power-policy story must reconcile the two.
+
+**Ruling:** human — the F-rulings 2026-09-06 (via #110); the §6 regime and the direction to draft,
+2026-12-20, in session. **Amends:** none. **Supersedes:** none. **Related:** #110, #154, #155, #156,
+#157, #158, #160, #161, #1127, #1128.
