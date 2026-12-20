@@ -1,0 +1,74 @@
+# Scenario: an application re-requesting a channel switch every superframe must not starve the
+# discovery behind the channel-switch ring (spec FR-011/FR-020, User Story 1 AS3).
+#
+# NOT EVIDENCE YET, for the reason f3-settle-timeout.yaml gives: tests/scenarios/ has no runner on
+# main — pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner — so this file is checked for SHAPE only and asserts nothing about
+# the host-core today. The executable reproducer for this defect is
+# tests/unit/test_core_channel.cpp, `US1 AS3/FR-020: an application re-requesting a switch EVERY
+# superframe does not starve the discovery behind this ring`, with its control; that case was red
+# before CoreEngine::switch_floor_defers() and is green after it.
+#
+# Verifies (once the runner exists): with a module whose descriptor declares a switching time of 0
+# (protocol-l3 §3.2's "instant DSP module", so every switch to it is reported as not completed at
+# the next superframe and the next select_channel is admissible at once), an application asking for
+# a switch between every advance still leaves the host able to discover a SECOND backplane's
+# module. Before the floor this ring took the demand slot of every superframe: no further IDENTIFY
+# and no GET_EVENT went out at all, and the second module was never discovered.
+name: f3-switch-ring-fairness
+requirement: spec-003 FR-011/FR-020 (User Story 1 AS3, protocol-l3 §3.2)
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    # The second backplane is enrolled from boot but its module's discovery needs demand slots:
+    # IDENTIFY and then the descriptor read. Those are the slots the switch ring was taking.
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {settle_ms: 0, settles: false}      # accepts, never reports CHANNEL_SETTLED
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/ts808.json
+
+script:
+  - boot: {}
+  - advance_ms: 20                                  # enrolment, before bp1/slot0 is switchable
+  - expect: {node: bp1/slot0, state: READY}
+  # The greedy loop: a switch asked for between every advance. Each is accepted, reaches the wire,
+  # and is reported not completed at the next superframe (settle_ms 0), so the next is accepted too.
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 2
+  # The assertion the starvation breaks: the OTHER backplane's module is discovered anyway. The
+  # application was served throughout — every switch above was answered, which the timeout reports
+  # below show — so this is a share of the demand phase, not the ring switched off.
+  - expect: {node: bp2/slot0, state: READY}
+  - expect_event: {source: bp1/slot0, type: CHANNEL_SWITCH_TIMED_OUT}
