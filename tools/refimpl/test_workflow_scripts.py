@@ -246,11 +246,26 @@ def _claude_steps(workflow):
     return [s for j in wf["jobs"].values() for s in j.get("steps", []) if "claude-code-action" in s.get("uses", "")]
 
 
+# The per-loop model pin, keyed by workflow file because that is the granularity the model-tier
+# rulings are written at. The 2026-09-11 ruling put all ten loops on claude-opus-5; the
+# 2026-12-20 ruling (#1101) moved agent-dispatch's `implement` loop alone to claude-opus-5-5 and
+# left the other nine. A ruling that moves one loop adds one entry here; it must not be
+# expressed by weakening the comparison below.
+MODEL_DEFAULT = "claude-opus-5"
+MODEL_BY_WORKFLOW = {"agent-dispatch.yml": "claude-opus-5-5"}
+
+
 def test_every_agent_loop_runs_on_opus():
-    """Ruling 2026-09-11 (docs/OPEN-QUESTIONS.md), superseding the 2026-08-31 split: every
-    Claude loop runs claude-opus-5, the implementation loops (dispatch, router auto-fix,
-    mentions, review-fix) as well as the judgement loops. No step may fall back to the action's
-    default model.
+    """Rulings 2026-09-11 and 2026-12-20 (docs/OPEN-QUESTIONS.md): every Claude loop runs
+    claude-opus-5 -- the implementation loops (router auto-fix, mentions, review-fix) as well as
+    the judgement loops -- EXCEPT agent-dispatch's `implement` loop, which runs claude-opus-5-5
+    (MODEL_BY_WORKFLOW). No step may fall back to the action's default model.
+
+    The model id is matched as an EXACT token, not a substring. Until 2026-12-20 this asserted
+    `"--model claude-opus-5" in args`, which `--model claude-opus-5-5` also satisfies -- so it
+    could not tell those two ids apart, would not go red when a loop was moved to a neighbouring
+    id, would not catch a half-applied move (one step moved and its twin left behind), and
+    silently accepted any future claude-opus-5* id. See #1098.
 
     Checked over EVERY workflow file, not only the named list, so a new workflow that adds a
     Claude step without the flag fails here. The named list is kept as well, so a loop that
@@ -262,11 +277,16 @@ def test_every_agent_loop_runs_on_opus():
         assert _claude_steps(wfn), f"{wfn} no longer has a Claude step"
     swept = 0
     for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        expect = MODEL_BY_WORKFLOW.get(path.name, MODEL_DEFAULT)
         for s in _claude_steps(path.name):
             swept += 1
             args = s["with"].get("claude_args", "")
-            assert "--model claude-opus-5" in args, (path.name, s.get("name"))
-            assert args.count("--model") == 1, (path.name, s.get("name"), "one --model flag only")
+            assert args.count("--model") == 1, (
+                path.name, s.get("name"), "exactly one --model flag; zero falls back to the "
+                "action default, two is ambiguous")
+            found = re.search(r"--model\s+(\S+)", args).group(1)
+            assert found == expect, (
+                path.name, s.get("name"), f"model is {found!r}, expected {expect!r}")
     assert swept >= len(LOOPS)
 
 

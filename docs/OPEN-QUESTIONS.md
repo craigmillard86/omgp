@@ -7750,3 +7750,110 @@ this would reword, and an agent does not reword a convention it executes).
 the 2026-09-12 entry "T040's 'local mutation run': an empty diff scope discharges it, and the
 criterion is the defect" (the same shape in the mutation gate), `pipeline.sh`'s `UNIT_TEST_FLOOR`
 comment block, `docs/ADDING-AN-OPCODE.md` §6, `specs/003-host-core-engine/tasks.md` T040.
+
+---
+
+## 2026-12-20 — #1098 split: the model pin is made falsifiable now; moving agent-dispatch to claude-opus-5-5 is human-push work
+
+**Context.** #1098 asks for one loop — the `implement` job of `.github/workflows/agent-dispatch.yml`,
+both its `agent` step (`:177`) and its #361 no-op retry twin `agent_retry` (`:232`) — to run
+`claude-opus-5-5`, re-splitting the 2026-09-11 "every Claude loop runs claude-opus-5" ruling for that
+loop alone. The maintainer's direction on the issue is "Approved", then "Approved for agent delivery,
+remove the need for human", then — after `ready-gate` refused the release twice because
+`docs/DEFINITION-OF-READY.md` makes T3 undispatchable — "Split the story".
+
+Two findings shaped the split.
+
+1. **The pinning test could not see the difference.** `test_every_agent_loop_runs_on_opus` asserted
+   `"--model claude-opus-5" in args` (`test_workflow_scripts.py:268`), a **substring** test that
+   `--model claude-opus-5-5` also satisfies. Demonstrated, not argued: with the old assertion and the
+   new one run against the same three hand-mutated ids at `agent-dispatch.yml:177`
+   (`claude-opus-5-5`, `claude-opus-5-5-x`, `claude-opus-51`), the old assertion returns PASS on all
+   three and the new one fails on all three. So the test would not have gone red before the move,
+   would not have caught a half-applied one — the first step moved and the retry twin left behind,
+   which `agent-dispatch.yml:220-224` exists to prevent — and silently accepted any future
+   `claude-opus-5*` id. That gap existed on `main` independently of whether the model moves, so it is
+   repaired first and separately (#1099, this commit).
+
+2. **An agent cannot enact the workflow half at all.** The GitHub App the agent loops push with has
+   no `workflows` permission. Observed, not assumed — the push of a commit carrying the two
+   `--model` lines was refused by the remote:
+   `refusing to allow a GitHub App to create or update workflow '.github/workflows/agent-dispatch.yml'
+   without 'workflows' permission`. This is a **mechanical** floor under the policy one: T3 workflow
+   work is not merely *ruled* human (GOVERNANCE §1, `risk-score.yml:74`), it is unpushable by any
+   agent regardless of labels, and "remove the need for human" cannot be honoured for a
+   `.github/workflows/` edit. Worth knowing before a future story tries again.
+
+**Ruling:** the split stands, in two parts.
+- **#1099 — enacted here.** `test_every_agent_loop_runs_on_opus` compares the `--model` token
+  exactly, against a per-workflow expectation (`MODEL_BY_WORKFLOW`, empty today) with
+  `MODEL_DEFAULT = "claude-opus-5"`. Every sweep property is kept: the `*.yml` glob rather than a
+  literal list, the named `LOOPS` floor `swept >= len(LOOPS)`, and exactly-one-`--model`. Green
+  against `main`'s 13 unchanged steps; a loop that moves is now a one-line expectation change, and
+  one that moves *without* that change is a failing suite.
+- **#1101 — pending, human.** The two `--model claude-opus-5-5` lines, the `review-fix.yml:306`
+  comment that still reads "like every agent loop" and would then contradict the code (an explicit
+  AC of the precedent #362), the `MODEL_BY_WORKFLOW` entry, and an entry here amending — **not**
+  superseding — the 2026-09-11 ruling, whose other nine loops are unchanged. Authorised by the
+  maintainer direction quoted above; **not enacted**, because of finding 2. The change is authored
+  and verified locally (the test red before it, green after, both half-application mutants killed);
+  what is missing is a human push.
+
+**Assumption, not a verified fact** (carried forward from the 2026-08-31 entry's own discipline,
+CLAUDE.md rule 11): that `claude-opus-5-5` is available to the `CLAUDE_CODE_OAUTH_TOKEN`
+subscription. Nothing in this repo demonstrates it — unlike claude-opus-5, which the judgement loops
+have run on since 2026-08-31. Falsified by the post-merge check #362 specified: the first
+`agent-dispatch` run after #1101 merges shows `claude-opus-5-5` in its `modelUsage`, and the next
+`claude-review` run still shows `claude-opus-5`. If the id is not available, the symptom lands in the
+`implement` loop — the one whose failures are already the expensive ones — so that check is the
+revert trigger, and the revert is two lines plus the `MODEL_BY_WORKFLOW` entry.
+
+**Amends:** none yet. The 2026-09-11 "Model tiers: the implementation loops move to claude-opus-5
+too" entry stands exactly as made; #1101's own entry will amend its agent-dispatch half.
+**Supersedes:** none. **Related:** #1098, #1099, #1101, #362 (the precedent, closed 2026-09-11),
+#365 (`.claude/settings.json`'s `"model": "sonnet"`, closed without action and out of scope),
+`docs/GOVERNANCE.md` §1/§3, `docs/DEFINITION-OF-READY.md`, `test_every_agent_loop_runs_on_opus`.
+
+---
+
+## 2026-12-20 — Model tiers: agent-dispatch's `implement` loop moves to claude-opus-5-5
+
+**Context.** The second half of the #1098 split (#1101). The 2026-12-20 "#1098 split" entry above
+records why the half is separate: the pinning test is made falsifiable first (#1099), and the
+workflow edit is human-push work because the agent App has no `workflows` permission.
+
+**Ruling:** the `implement` job of `.github/workflows/agent-dispatch.yml` — and only that loop —
+runs `claude-opus-5-5`. Both its `agent` step and its #361 retry twin `agent_retry` carry
+`--model claude-opus-5-5`; the two read the same prompt precisely so they cannot diverge
+(`agent-dispatch.yml:220-224`), so they cannot differ in model either. The other nine Claude loops —
+the other eleven `claude-code-action` steps — stay on `claude-opus-5`. Authorised by the maintainer
+direction recorded on #1098: "Approved" and then, after `ready-gate` refused T3 dispatch,
+"Split the story" (2026-12-20). The human push of this change is the second gate and is not
+enacted by this entry.
+
+**Enacted by:** `MODEL_BY_WORKFLOW = {"agent-dispatch.yml": "claude-opus-5-5"}` in
+`tools/refimpl/test_workflow_scripts.py` (one table entry; the comparison is unchanged), the two
+`--model` lines, and the `review-fix.yml` comment that read "like every agent loop" and would
+otherwise contradict the code. **Demonstrated, by `test_every_agent_loop_runs_on_opus`:** red
+against `main`'s workflows with the new expectation in place, naming the workflow and the id it
+found (`'agent-dispatch.yml', 'Claude Code — implement task', "model is 'claude-opus-5', expected
+'claude-opus-5-5'"`), green after the two lines. That test also fails if only one of the two steps
+moves, since each is compared to the same expectation.
+
+**Assumption, not a verified fact** (CLAUDE.md rule 11): that `claude-opus-5-5` is available to the
+`CLAUDE_CODE_OAUTH_TOKEN` subscription. Nothing in this repo demonstrates it; claude-opus-5, by
+contrast, has run in the judgement loops since 2026-08-31. **Falsified by** the post-merge check,
+which is not a merge blocker: the first `agent-dispatch` run after merge shows `claude-opus-5-5` in
+its `modelUsage`, and the next `claude-review` run still shows `claude-opus-5`. If the id is
+unavailable the failure lands in the `implement` loop, so that check is the revert trigger; the
+revert is the two lines plus the table entry.
+
+**Not decided here:** the other nine loops; `ci-failure-router` auto-fix and `review-fix`
+(implementation loops, but not `implement`); `.claude/settings.json`'s `"model": "sonnet"`
+(#365); any `claude_args` flag other than `--model`; any "latest model" indirection — pinned
+literals are what keep the split a reviewable diff (2026-08-31 entry).
+
+**Amends:** the 2026-09-11 "Model tiers: the implementation loops move to claude-opus-5 too" entry
+— its agent-dispatch half only; its other nine loops stand unchanged. **Supersedes:** none.
+**Related:** #1098, #1099, #1101, #362, `docs/GOVERNANCE.md` §1/§3,
+`test_every_agent_loop_runs_on_opus`.
