@@ -454,6 +454,80 @@ measure simulated time to callback delivery against the calculable bound.
 - [ ] T040 [US4] Full `./pipeline.sh` + `./pipeline.sh esp32`; raise `UNIT_TEST_FLOOR`; local
       mutation run; confirm the SC-002 latency assertion holds in both the isolated and
       concurrent-load cases
+  - Three of the four clauses are discharged on the T040/#711 checkpoint PR, one of them
+    vacuously and said so. `./pipeline.sh` (codegen quality build unit refimpl diffcheck
+    scenarios, one chained invocation) exits 0 at that head on the CMake path — 30 binaries,
+    6831191 executed checks, 30/30 ctest passes, `tools/check_test_set.py` green inside
+    `stage_unit`, `quality` with the pinned clang-format 23.1.5 clean over 74 files,
+    `check_embedded` 25 files clean, `refimpl` 562 passed, `diffcheck` 43890 cases agreeing.
+    Same qualification as T037/#708, disclosed rather than smoothed: on this dispatch image that
+    run is green only with the host's own `safe.bareRepository` flipped from `explicit` to `all`
+    for its duration and flipped back afterwards — the finding recorded at T032/#703
+    (`docs/OPEN-QUESTIONS.md`, 2026-12-20, "`stage_refimpl` cannot pass on a host whose git sets
+    `safe.bareRepository = explicit`", ruling still pending). The first run of this checkpoint
+    reproduced that entry exactly, `2 failed, 560 passed` in the same two
+    `test_metrics_ledger.py` tests, before anything on the branch had changed; nothing in
+    `tools/` or `pipeline.sh`'s stage definitions was touched to clear it.
+    `./pipeline.sh esp32` exits 0 on `espressif/idf:v5.3`, the tag in `IDF_VERSION`, target
+    `esp32s3` built by `xtensa-esp32s3-elf-g++` (never a generic ARM toolchain, rule 10), and
+    `core/core_engine.cpp` is COMPILED in it by the `omgp_core` component
+    (`esp-idf/omgp_core/CMakeFiles/__idf_omgp_core.dir/w/core/core_engine.cpp.obj`, then
+    `libomgp_core.a`, then `Project build complete`). Still not LINKED into the image — nothing
+    in `app_main()` references a `core/` symbol, so the archive's members are dropped at link;
+    that half is T045/#716 and this checkpoint does not close it.
+  - The **`UNIT_TEST_FLOOR` raise is discharged vacuously**: there was nothing to raise it by, and
+    that is the finding rather than an omission. The measured total is 6831191 over 30 binaries —
+    the same total over the same binaries the T037/#708 entry records — so the floor stays at
+    6831186 (total − 5) and the ratchet's "never lowered" direction leaves it alone. The delta is
+    zero BY CONSTRUCTION, not by coincidence: the only change between `87577cc` (which set
+    6831186) and this checkpoint's base is 46 lines of prose in this file, and
+    `git diff 87577cc..HEAD -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/` is empty.
+    The reason is dispatch order, not a gap in US4: `test_core_events` (1847534 checks, 29 cases)
+    landed on `main` via PR #952 — T038/#709 write-first, T039/#710 implementation — BEFORE the
+    US2 checkpoint measured, so US4's checks were ratcheted in two checkpoints early. The T032
+    entry in `pipeline.sh` already said so. The gate is still live at the unchanged value, by the
+    falsifier: at `UNIT_TEST_FLOOR=6831192`, one above the total, `stage_unit` exits 1 with
+    "executed check count (6831191) below floor (6831192)" while all 30 binaries still pass. A
+    question about the criterion — a checkpoint clause that can only be discharged vacuously —
+    is appended to `docs/OPEN-QUESTIONS.md` (2026-12-20); no ruling is taken there.
+  - The **SC-002 latency clause is discharged** in both forms the task line names, by three named
+    cases in `tests/unit/test_core_events.cpp`, all inside the binary that reports
+    `All tests passed (1847534 assertions in 29 test cases)` in the run above (*demonstrated* at
+    binary granularity: Catch2 fails the binary if any one assertion fails; *not* demonstrated
+    case-by-case, because this host's dispatch allow-list refuses a direct
+    `build/native/test_core_events` or `ctest -R` invocation, so no per-case transcript was
+    taken). Isolated: `AS1/FR-015/SC-002: a nonzero event_pending drains fully within the SC-002
+    bound`. Concurrent-load, both `[concurrent-load]`-tagged: `AS1/FR-020/SC-002: the bound holds
+    while a 40-operation parameter burst competes for the same budget` (SC-002's own "including
+    scenarios with concurrent parameter-set traffic") and `SC-006/FR-025: a flooding node never
+    delays another node's event past the bound`. The bound is computed from the generated header's
+    symbols rather than written down (rule 4; that file's §"SC-002's bound, computed rather than
+    written down"). `tests/unit/test_core_scheduler.cpp` explicitly declines to be an oracle for
+    it and defers the concurrent-load case to T040 — so this is where that confirmation lands.
+  - The **local mutation run** is not discharged, for the same two reasons it was not at T024/#695,
+    T032/#703 and T037/#708: this branch changes no source under `mutate.cfg`'s `scope_dirs`
+    (`l3 link core`) and no `tests/unit/test_(l3|link|core)_*` either — its diff is `pipeline.sh`,
+    this file and `docs/OPEN-QUESTIONS.md` — so `tools/mutate.sh --diff origin/main` takes the
+    "nothing in scope" exit at `tools/mutate.sh:178-180` and returns 0 having mutated nothing
+    (*demonstrated by reading that source*, not by running it: `tools/mutate.sh` is outside this
+    host's dispatch allow-list, so not even the empty-scope line is an agent-run observation).
+    A pass there would attest nothing — the 2026-09-12 ruling, "an empty diff scope discharges it,
+    and the criterion is the defect". That ruling's remedy is to cite the gate where the scoped
+    source changed: US4's implementation landed on PR #952, whose branch carries
+    `83e4383 core(003): label the six provably-equivalent T039 mutants (Refs #710)` — six
+    `// mutant-ok(` labels added to `core/core_engine.cpp` as that run's own triage
+    (*demonstrated*: `git show 83e4383`, comment-only, 6 insertions) — under CI's
+    `deep-verify-mutate` job (`ci.yml:274-279`, `./tools/mutate.sh --diff origin/main --require`,
+    a required check inside `ci-gate` for T2/T3; *assumed* from `ci.yml`'s contents at this head,
+    not re-verified against that run's logs). 75 `mutant-ok(` labels are readable in
+    `core/core_engine.cpp` today (*demonstrated*: `grep -c` at this head).
+  - Scenario coverage, stated because the checkpoint criterion asks for a transcript there is no
+    runner for: `stage_scenarios` prints `scenario-lint: all scenarios well-formed`. Both scenario
+    files — `example-heater-budget.yaml` and `f3-settle-timeout.yaml` — are LINTED, neither is
+    EXECUTED; no `scenario_runner` target exists at this head and the runner is F4's deliverable.
+    This checkpoint adds no scenario YAML of its own, by design: one added here would be new
+    behaviour on a checkpoint.
+  - Box left unticked on the mutation clause alone, mirroring T024/#695, T032/#703 and T037/#708.
 
 **Checkpoint**: User Stories 1-4 independently functional.
 
