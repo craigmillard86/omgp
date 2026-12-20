@@ -7857,3 +7857,58 @@ literals are what keep the split a reviewable diff (2026-08-31 entry).
 — its agent-dispatch half only; its other nine loops stand unchanged. **Supersedes:** none.
 **Related:** #1098, #1099, #1101, #362, `docs/GOVERNANCE.md` §1/§3,
 `test_every_agent_loop_runs_on_opus`.
+
+---
+
+## 2026-12-20 — Maintainer rulings on seven pending entries (backlog-triage session of 2026-12-20)
+
+**Context:** the backlog was triaged in session on 2026-12-20 down to the items that affect a user
+of the system (group issues #1112–#1116 and the ruled host stories #157–#161). The maintainer then
+ruled, one question at a time, on the pending entries that blocked those items. Each ruling is
+recorded here rather than by editing the entry it rules (this file is append-only). In every case
+the option taken is the one the entry itself recommended. **This is not a sweep:** entries not
+named below keep their pending line.
+
+1. **2026-12-20 "T035/T036 (#706/#707): the parts of `protocol-l3` §3.2/§3.4's host rules this
+   layer cannot keep, and what it does instead", reading 3** — **Ruling:** option (c). An `ERROR`
+   answer to `SELECT_CHANNEL` clears the outstanding switch and is reported at once as a new
+   `ChannelSwitchRefused` lifecycle kind carrying the error code. The `data-model.md` §7 amendment
+   that adds the kind is ratified by this ruling; it lands in the PR that implements it.
+2. **The same entry, reading 2** — **Ruling:** option (b). The engine records the issuing L3 `seq`
+   of a node's outstanding `SELECT_CHANNEL` and accepts a `CHANNEL_SETTLED` only when both the
+   channel and the `seq` byte match. **Reading 1** (the `active_channel` cross-check) is **not**
+   ruled here and stays pending.
+3. **2026-11-24 "T030 (#701): a `ParamResult` the §8a ring refuses retires its `ParamRequestId`
+   for ever"** — **Ruling:** the recommendation is adopted. A `ParamRequestId` is released when its
+   result is delivered **or when that delivery is refused** by the §8a ring. `research.md` R-10's
+   release rule is amended to say so in the implementing PR.
+4. **2026-12-19 "T042/T043 (#713/#714), review round 1: how a module the CASCADE degraded gets back
+   to live"** — **Ruling:** option (a). A backplane's `RECOVERED` restores, and reports
+   `NodeRecovered` for, the modules behind it whose own `consecutive_failures` never reached
+   `TRUNK_suspect_after_failures`. This is the behaviour on `main`; `research.md` R-03 is to state
+   it beside the cascade sentence. Option (b), a module-addressed re-probe, is the one to revisit
+   if a module health poll is ever added.
+5. **2026-11-23 "T039 (#710): an UNALLOCATED event type never reaches `core/` — the L3 codec
+   refuses it"** — **Ruling:** the first recommendation. The codec is left as it is for v1: event
+   types `0x05`–`0xEF` are refused and do not reach the application. No codec, Python reference or
+   golden vector changes. `docs/protocol-l3.md` §3.4 is to record the narrowing ("a host MAY ignore
+   an event type outside this set; the codecs refuse it"); that edit is human-ruling-artefact work
+   and rides with the #155 document amendments.
+6. **2026-09-03 "Persistent ERR_BUSY: no bound anywhere detects a wedged bridge" — the layering
+   consequence its 2026-09-06 ruling line left open** ("where the busy-count lives … is a design
+   ruling owed before #157/T039 is written") — **Ruling:** host-core counts. `core/` already reads
+   L3 answers, so it counts consecutive `ERR_BUSY` answers to one request and passes a busy/not-busy
+   hint to the link layer's health tracker. `link/` stays payload-blind; no carve-out to the
+   L2/L3 opacity invariant is granted. This closes the fourth dependency bullet of #157.
+7. **Direction, not an entry:** the maintainer directed that #155 (the 2026-09-06 #110 document
+   amendments) and #156 (`docs/THREAT-MODEL.md`) be drafted in session as pull requests for
+   maintainer review and merge, and that each item ruled above be split out of its group issue
+   into its own story written against `docs/DEFINITION-OF-READY.md`. Release (`ready`/`queued`)
+   stays the maintainer's.
+
+**Ruling:** human, 2026-12-20, in session (one-at-a-time question and answer). **Claim label
+(CLAUDE.md rule 11):** these are decisions, not demonstrations — nothing here is enacted in code,
+and none of the artefact amendments named in items 1, 3, 4 and 5 has landed with this entry.
+
+**Amends:** none. **Supersedes:** none. **Rules:** the entries named in items 1–6, to the extent
+stated. **Related:** #1112, #1113, #1114, #1116, #155, #156, #157.
