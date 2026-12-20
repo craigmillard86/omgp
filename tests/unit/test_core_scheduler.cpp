@@ -1954,13 +1954,19 @@ TEST_CASE("FR-027/R-11: a second demand item is admitted on its OWN measured cos
     INFO("second target's own measured cost " << second_cost << " us, R-11's fixed bound "
                                               << worst_case_seed_us() << " us, period "
                                               << omgp::TRUNK_T_poll_us << " us");
+    INFO("shared superframe " << shared);
     CHECK(both_in_one_superframe);
-    // And that superframe stayed inside the period it was admitted against: admitting a second
-    // item on its own cost is not the same as admitting it for free (FR-005).
-    if (both_in_one_superframe) {
-        INFO("shared superframe " << shared);
-        CHECK(Bk::budget(rig.engine()).remaining_us <= omgp::TRUNK_T_poll_us);
-    }
+    // Deliberately NOT asserted here (red-team on #1076, round 2, finding 1): that the shared
+    // superframe "stayed inside its period", read as `budget_.remaining_us <= TRUNK_T_poll_us`.
+    // That comparison cannot fail — `remaining_us` is written only at core_engine.cpp:211 (set to
+    // `period_us`, itself TRUNK_T_poll_us) and at :1304-1307 (a clamped unsigned decrement), so it
+    // is an invariant by construction, not an observation of this walk. It would also have been
+    // read after run_until() returned, i.e. in whatever superframe the engine ended in rather than
+    // in `shared`. Per CLAUDE.md rule 11 an assertion whose output is identical when the property
+    // it names is absent is evidence of nothing, so it is gone rather than restated. The second
+    // item's admissibility premise IS asserted, above, as `second_cost < TRUNK_T_poll_us`:
+    // `cost_estimate()` of a measured target is that measurement (core_engine.cpp:620-625), which
+    // is what `admit_demand()` compares against `remaining_us`.
 }
 
 TEST_CASE("data-model.md §9: the budget is ONE meter across all three demand kinds — reset once "
