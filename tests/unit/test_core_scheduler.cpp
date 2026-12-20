@@ -141,6 +141,13 @@ struct CoreEngineTestSeam {
     static const ParamOpItem& param_at(CoreEngine& engine, size_t i) {
         return engine.param_queue_.at(i);
     }
+    // T031: whether the ONE outstanding transaction (trunk §3) is a descriptor chunk. Returned as
+    // a bool and not as the TxKind itself, because TxKind is a private nested enum this seam may
+    // name and the test bodies below — which are not friends — may not. It brackets the moment the
+    // chunk concludes, which is the only moment its own debit can be attributed to it.
+    static bool tx_is_read_desc(CoreEngine& engine) {
+        return engine.tx_kind_ == CoreEngine::TxKind::ReadDesc;
+    }
 };
 } // namespace omgp::core
 
@@ -1914,4 +1921,56 @@ TEST_CASE("data-model.md §9: the budget is ONE meter across all three demand ki
     CHECK(samples > 0u); // and the within-superframe check was reached
     CHECK(rig.transcript().count(omgp::OP_GET_EVENT) > 0u);
     CHECK(rig.transcript().count(omgp::OP_READ_DESC) > 0u);
+}
+
+TEST_CASE("FR-027/data-model.md §9: a descriptor chunk DEBITS the shared budget by its own "
+          "measured duration, not merely gets tested against it [scheduler][us2]") {
+    // The other half of criterion 1. The carry-over case above shows a chunk is TESTED against
+    // `budget_.remaining_us`; nothing above showed it also PAYS into it, and the two are
+    // independent — complete_request()'s debit is one kind-independent statement, so a branch
+    // exempting TxKind::ReadDesc from it is a one-line change that costs a chunk nothing while
+    // leaving every admission assertion in this file satisfied. A chunk that rode free is exactly
+    // what T031's "one shared meter, so a long descriptor read cannot quietly overrun a superframe"
+    // forbids, and the event ring's own debit is already pinned by `FR-004/FR-005: one superframe
+    // admits ONE demand item beyond the first-item exception` (an eight-item event burst collapses
+    // into one superframe without it).
+    //
+    // DISCRIMINATION, measured not assumed (CLAUDE.md rule 11): with
+    // `if (kind != TxKind::ReadDesc)` wrapped round that debit, the whole unit suite and the
+    // scenario suite stayed green before this case existed, and this case fails on its last two
+    // assertions. The figures are in the PR body.
+    Rig rig;
+    bring_up_rig(rig);
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    const uint8_t target = ids[0];
+    Bk::node(rig.engine(), target).discovery = DiscoveryState::ReadingDescriptor;
+    REQUIRE(Bk::push_desc(rig.engine(), target, 0));
+
+    const size_t before = rig.transcript().count(omgp::OP_READ_DESC);
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_READ_DESC) > before; }, 8u);
+    REQUIRE(Bk::tx_is_read_desc(rig.engine())); // on the wire, and not yet concluded
+    const uint32_t sf = Bk::superframe(rig.engine());
+    const uint64_t at_issue = Bk::budget(rig.engine()).remaining_us;
+
+    // Step to the conclusion of THAT transaction and no further. link::Master runs one at a time
+    // (trunk §3) and the engine issues at most one request per call, so between the two budget
+    // reads below the only thing that can touch the meter is this chunk's own debit — which is
+    // what makes the delta attributable to the chunk rather than to whatever the superframe did
+    // around it.
+    for (uint32_t i = 0; i < 400u && Bk::tx_is_read_desc(rig.engine()); ++i) {
+        rig.step(byte_us());
+    }
+    REQUIRE(!Bk::tx_is_read_desc(rig.engine()));
+    // No superframe boundary crossed in between, so the delta is a debit and not a reset
+    // (open_superframe() is the only other writer of remaining_us).
+    REQUIRE(Bk::superframe(rig.engine()) == sf);
+
+    const uint64_t after = Bk::budget(rig.engine()).remaining_us;
+    const uint64_t measured = Bk::node(rig.engine(), target).last_measured_duration_us;
+    CHECK(measured > 0u);    // the answer really did take wire time, so a debit is owed at all
+    CHECK(after < at_issue); // it paid, rather than riding free
+    // By EXACTLY its own measured cost — FR-027's correction to R-11's worst-case seed, and the
+    // same quantity the admission test above spends. A debit of some other amount (a constant, or
+    // another transaction's cost) fails here while passing both of the checks above.
+    CHECK(at_issue - after == measured);
 }
