@@ -345,6 +345,27 @@ class Rig {
         node_.set_script(addr, steps.data(), steps.size());
     }
 
+    // trunk §8 BROKEN THE OTHER WAY: the backplane answers its OWN polls for ever (its slot map and
+    // its status, the latter with a standing event_pending) and answers NOTHING AT ALL for its
+    // slot — every module-addressed request falls back to the wildcard SilenceStep and ends in
+    // link::Master's retry exhaustion. §8 forbids this of a working bridge ("MUST begin its
+    // response within T_turn ... otherwise ERR_BUSY ... or ERR_UNKNOWN_TARGET", "MUST NOT stall the
+    // trunk"), and the host can see which party is at fault: the bridge demonstrably answered for
+    // itself on both sides of the silence, so what produced nothing is the slot behind it.
+    // Distinct from go_silent(), where the backplane's own polls fail too and the silence is the
+    // trunk address's (the cascade case).
+    // `event_pending` is 1 by default, which is what keeps the ENGINE addressing GET_EVENTs to the
+    // slot with no application traffic at all; 0 instead leaves the application's own parameter
+    // operations as the only module-addressed traffic.
+    void arm_bridged_silence(uint8_t addr, uint8_t event_pending = 1) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(event_pending)}));
+        steps.push_back(L3Step::of(SilenceStep{}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
     // The module answers parameter operations again. Deliberately NO wildcard: a SilenceStep or
     // ErrorStep is taken by the first request of ANY class, so the status poll that opens every
     // superframe would consume it before a parameter request could.
@@ -1058,6 +1079,72 @@ TEST_CASE("US5 AS4/AS5: a flapping backplane never launders a dead module — it
     rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
     CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) >= 1u);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+}
+
+TEST_CASE("US5 AS4: a backplane answering its OWN polls while never answering for its slot "
+          "condemns the MODULE — nothing answering is not nothing being told") {
+    // The other end of the same question (red team round 4, ATK-A). The case below is right that
+    // an unanswered module-addressed transaction is not, BY ITSELF, evidence about the module.
+    // But "charge it to the backplane's own SUSPECT instead" only holds while the backplane's own
+    // L2 run is actually running: link::HealthTracker declares on THREE CONSECUTIVE failures and
+    // any ok resets the run (trunk §7), so a backplane that keeps answering its own polls and
+    // never answers for its slot has that charge wiped every superframe. Read as "the module's
+    // counter never advances either", the host observes an unbounded number of its own
+    // transactions go unanswered and tells the application NOTHING — neither BackplaneSuspect nor
+    // NodeSuspect — with AS4's "told of each transition" unmet in a reachable configuration.
+    //
+    // What this engine concludes instead is the narrow reading: a module-addressed silence
+    // BRACKETED by the backplane's own answers (one before it, one after it) is the slot's,
+    // because trunk §8 leaves a working bridge no way to produce nothing for its slot while
+    // producing answers for itself. A silence with a failure of the backplane's own on either side
+    // stays Inconclusive — which is the case below, unchanged.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_silence(bp);
+    rig.run_until([&] { return rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u; },
+                  400u);
+    // The bridge itself was never at fault for more than one transaction in a row, so the tracker
+    // never declared it — which is why the charge the case below relies on does not survive.
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneOffline, bp) == 0u);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >= omgp::TRUNK_suspect_after_failures);
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+
+    // AS4's second transition: the dwell is served out and the application is told OFFLINE too.
+    // A SPAN, not a superframe count — the dwell is a period, and a superframe here is short
+    // (one answered poll plus one silent drain), so 400 of them are not TRUNK_offline_after_
+    // suspect_ms of simulated time.
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+}
+
+TEST_CASE("US5 AS4: the same bracketing reads the APPLICATION's own bridged traffic — parameter "
+          "operations a backplane never answers for its slot condemn the module") {
+    // The second shape of the same finding (red team round 4, ATK-B): with no standing
+    // event_pending the engine addresses the slot nothing of its own, and every module-addressed
+    // transaction is a parameter operation the application submitted. Each one fails to it through
+    // on_param_result (FR-024) and must also reach the module's own liveness, for the same AS4
+    // reason — otherwise an application can watch an unbounded number of its own operations fail
+    // and never be told the module is suspect.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_silence(bp, /*event_pending=*/0);
+    // One more than the threshold: a silence settles on the backplane's NEXT own-behalf answer, so
+    // the threshold-th failure is charged during the operation that follows it.
+    for (unsigned i = 0; i <= omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_transaction(node, 400u);
+    }
+    INFO("failures=" << static_cast<unsigned>(Bk::node(rig.engine(), node).consecutive_failures));
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >= omgp::TRUNK_suspect_after_failures);
 }
 
 TEST_CASE("US5 AS5: module-addressed traffic that the BACKPLANE never answered is not evidence "
