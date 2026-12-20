@@ -272,8 +272,10 @@ struct NodeRecord {
     // thing being tracked, and it is outstanding from the API call on. One per node, never a
     // table: at most one switch is outstanding per node (contracts/core-cpp.md's refusal contract,
     // CoreStatus::SwitchOutstanding above), so the record IS the pending state. Cleared by exactly
-    // two things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` (T036,
-    // protocol-l3 §3.4's host rule) and the deadline elapsing (T035, FR-013).
+    // three things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` (T036,
+    // protocol-l3 §3.4's host rule), an ERROR answer to the SELECT_CHANNEL itself (issue #1123,
+    // ruling 2026-12-20 item 1: reported as LifecycleKind::ChannelSwitchRefused), and the deadline
+    // elapsing (T035, FR-013).
     //
     // `switch_deadline_us` is NOT armed at acceptance. FR-012's timeout is the module's own
     // declared switching time (protocol-l3 §3.2, §4.1's SWITCHING record), which is the time the

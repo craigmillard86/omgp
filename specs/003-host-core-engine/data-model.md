@@ -173,6 +173,16 @@ enum class LifecycleKind : uint8_t {
                                                              // correction) — never the backplane's
                                                              // own status poll or the enrolment
                                                              // probe, which demotion never touches
+    ChannelSwitchRefused,                                   // AMENDED 2026-12-20 (issue #1123),
+                                                             // ratified by docs/OPEN-QUESTIONS.md
+                                                             // 2026-12-20 "Maintainer rulings on
+                                                             // seven pending entries", item 1,
+                                                             // option (c): spec User Story 3 — an
+                                                             // ERROR answer to SELECT_CHANNEL
+                                                             // (module refusal, or trunk §8's
+                                                             // bridged ERR_BUSY) clears the
+                                                             // outstanding switch and is reported
+                                                             // at once, carrying the error code
 };
 
 struct LifecycleEvent {
