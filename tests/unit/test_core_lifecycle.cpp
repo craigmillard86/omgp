@@ -894,15 +894,15 @@ TEST_CASE("US5 AS5: a module that went unreachable on its OWN account is NOT rec
 
 TEST_CASE("US5 AS5: a module that goes unreachable on its own account AFTER the cascade degraded "
           "it is NOT recovered by its backplane recovering") {
-    // The ORDERING the case above does not cover, and the one that matters: there, the module's own
-    // TRUNK_suspect_after_failures ran out BEFORE the backplane notice, so whatever the restore rule
-    // reads had already been written. Here the cascade latches first and the module dies during the
-    // outage — every module-addressed request it is given answers trunk §8's "a slot with no live
-    // module" (ERR_UNKNOWN_TARGET to GET_EVENT, which names no parameter and no channel, so this is
-    // the unambiguous reading; see this file's header note). The two orderings carry IDENTICAL
-    // module evidence and differ only in which latch was set first, so AS5's "a module that went
-    // unreachable on its OWN account is not recovered by its backplane recovering" must not depend
-    // on the order.
+    // The ORDERING the case above does not cover, and the one that matters: there, the module's
+    // own TRUNK_suspect_after_failures ran out BEFORE the backplane notice, so whatever the
+    // restore rule reads had already been written. Here the cascade latches first and the module
+    // dies during the outage — every module-addressed request it is given answers trunk §8's "a
+    // slot with no live module" (ERR_UNKNOWN_TARGET to GET_EVENT, which names no parameter and no
+    // channel, so this is the unambiguous reading; see this file's header note). The two orderings
+    // carry IDENTICAL module evidence and differ only in which latch was set first, so AS5's "a
+    // module that went unreachable on its OWN account is not recovered by its backplane
+    // recovering" must not depend on the order.
     Rig rig;
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t node = rig.bring_up(bp);
@@ -924,8 +924,7 @@ TEST_CASE("US5 AS5: a module that goes unreachable on its own account AFTER the 
     for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures + 2u; ++i) {
         rig.module_drain_transaction(node);
     }
-    CHECK(Bk::node(rig.engine(), node).consecutive_failures >=
-          omgp::TRUNK_suspect_after_failures);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >= omgp::TRUNK_suspect_after_failures);
     // Still reported exactly once each: the count advancing while degraded must not re-report the
     // transition it already reported (spec FR-022 / SC-006's one event per transition).
     CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
@@ -965,8 +964,7 @@ TEST_CASE("US5 AS5: a module part-way through its own run when the cascade degra
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
     rig.module_drain_transaction(node);
-    CHECK(Bk::node(rig.engine(), node).consecutive_failures >=
-          omgp::TRUNK_suspect_after_failures);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >= omgp::TRUNK_suspect_after_failures);
 
     rig.recorder().clear();
     rig.engine().on_notice(Notice::RECOVERED, bp);

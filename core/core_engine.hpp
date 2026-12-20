@@ -393,7 +393,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // `evidence` is the caller's classification (see classify_module_answer()): `Unreachable`
     // advances NodeRecord::consecutive_failures and enqueues LifecycleKind::NodeSuspect on the
     // TRUNK_suspect_after_failures-th, `Alive` resets the count and enqueues NodeRecovered if this
-    // module was unreachable, and `Inconclusive` does neither. Called only for a DISCOVERED node
+    // module was unreachable, and `Inconclusive` does neither. The count runs on (saturating) past
+    // the threshold while the module stays unreachable — it is the standing record of what this
+    // module's own polling has said, which restore_nodes_behind() reads; NodeSuspect stays an edge
+    // because the report is gated on the latch, not on the count stopping. Called only for a
+    // DISCOVERED node
     // whose L3 node id names a module — a status poll, a slot map and an enrolment probe all carry
     // a BACKPLANE address there (trunk §5/§8), and backplane health is link::HealthTracker's,
     // forwarded, not derived (on_notice()).

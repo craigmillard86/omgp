@@ -2670,9 +2670,9 @@ void CoreEngine::on_notice(link::Notice notice, uint8_t addr) {
         // module-addressed traffic of its own once a module's discovery and demand work are done
         // (tick_node_liveness()'s note), so a module degraded purely by its backplane would
         // otherwise stay reported OFFLINE for ever — until the APPLICATION happened to submit a
-        // parameter operation. Restores only the modules whose own counter never condemned them;
-        // one that reached TRUNK_suspect_after_failures on its own answers for itself
-        // (restore_nodes_behind()).
+        // parameter operation. Restores only the modules whose own counter never condemned them, in
+        // either order: one that reached TRUNK_suspect_after_failures on its own — before this
+        // outage or during it — answers for itself (restore_nodes_behind()).
         restore_nodes_behind(addr);
         break;
     case link::Notice::BUS_FAULT:
@@ -2722,13 +2722,15 @@ void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
         if (!node.suspect_or_worse) {
             continue; // nothing to close: no NodeSuspect was ever reported for it
         }
-        // ONLY the modules the cascade degraded. note_module_outcome() stops advancing the counter
-        // once a module is suspect_or_worse, so a module that went unreachable on its OWN account
-        // is holding exactly TRUNK_suspect_after_failures here and one the cascade degraded is
-        // holding fewer — which is what distinguishes "its own polling never said anything bad"
-        // from "its own polling condemned it" (R-03's "both ... say so"). The latter stays
-        // unreachable until it answers for itself (note_module_outcome()); its backplane answering
-        // is not evidence about the slot behind it.
+        // ONLY the modules the cascade degraded, and the counter is what says which those are:
+        // note_module_outcome() advances it on every Unreachable outcome whether or not the node is
+        // already degraded (see its comment), so a count at or past TRUNK_suspect_after_failures
+        // means this module's OWN polling condemned it — before the outage, during it, or both —
+        // and a count below means its own polling never said anything bad (R-03's "recovers only
+        // when both its backplane and its own polling say so"). The condemned one stays unreachable
+        // until it answers for itself (note_module_outcome()'s Alive path); its backplane answering
+        // is not evidence about the slot behind it, which is the same argument that makes a bridged
+        // ERR_BUSY inconclusive.
         if (node.consecutive_failures >= TRUNK_suspect_after_failures) {
             continue;
         }
@@ -2736,6 +2738,11 @@ void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
         // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
         node.offline = false;
         node.suspect_since_us = 0;
+        // The episode is closed and the application has been told this module is live, so trunk
+        // §7's run starts over — the Alive path's own rule. Leaving a part-finished run behind
+        // would condemn a module the host just reported recovered after fewer failures than §7
+        // allows.
+        node.consecutive_failures = 0;
         report(LifecycleKind::NodeRecovered, id);
     }
 }
@@ -2779,19 +2786,24 @@ void CoreEngine::note_module_outcome(uint8_t node_id, NodeRecord& node, ModuleEv
         }
         return;
     }
-    if (node.suspect_or_worse) {
-        // Already unreachable: the count has done its job and the dwell towards OFFLINE is
-        // tick_node_liveness()'s, measured from suspect_since_us. Leaving the counter alone here
-        // is what keeps NodeSuspect an EDGE — a level would re-report it on every later failure.
-        return;
-    }
+    // The count keeps running while the node is already unreachable, saturating rather than
+    // wrapping. It is the record of what this module's OWN polling has said, which
+    // restore_nodes_behind() reads to tell a module the cascade degraded from one that condemned
+    // itself — so it may not stop at the latch: the cascade sets suspect_or_worse WITHOUT touching
+    // the counter (degrade_node()), and a count frozen there cannot distinguish a module that
+    // answered trunk §8's "no live module" to every request of the outage from one that was never
+    // asked anything at all. What keeps NodeSuspect an EDGE is the latch below, not a stalled
+    // count: the transition is reported on the superframe the count CROSSES the threshold and
+    // never again until a NodeRecovered closes the episode.
     if (node.consecutive_failures < UINT8_MAX) {
         ++node.consecutive_failures;
     }
     // trunk §7: 3 consecutive failed transactions -> SUSPECT, by the generated symbol
     // (CLAUDE.md rule 4). >= rather than ==, so a count that somehow passed the threshold still
-    // reports rather than running on silently.
-    if (node.consecutive_failures >= TRUNK_suspect_after_failures) {
+    // reports rather than running on silently. The dwell towards OFFLINE is tick_node_liveness()'s,
+    // measured from the suspect_since_us stamped here — later failures of the same episode do not
+    // re-stamp it, so a module failing steadily still reaches OFFLINE on time.
+    if (!node.suspect_or_worse && node.consecutive_failures >= TRUNK_suspect_after_failures) {
         node.suspect_or_worse = true;
         node.suspect_since_us = now_us;
         report(LifecycleKind::NodeSuspect, node_id);
