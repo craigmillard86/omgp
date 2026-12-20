@@ -221,9 +221,40 @@ unit_sources_plain() {
 # (test_link_interfaces, 6 checks) leaves 6617362, below the floor — demonstrated by that
 # arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
 # 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
+# 6831186 = 6831191 executed (30 binaries) minus 5 slack — raised 2026-12-20 at the T037/#708
+# US3 checkpoint of feature 003. 003 has no contracts/tooling.md, so the "minus 5, never
+# lowered" slack rule is carried over from specs/002-trunk-link-layer/contracts/tooling.md
+# ("unit") and from this feature's own T024/#695 and T032/#703 raises above, which both used
+# it — assumed to still bind, not derived from a 003 artefact. Was 6617363. Measured on the
+# ctest path at this commit.
+# Where the +213823 since the entry above's 6617368 comes from (rule 11): one binary,
+# test_core_channel (213823 checks here; tests/unit/test_core_channel.cpp, T033/#704 via
+# PR #1085). 29 binaries became 30, and the delta is that binary's count EXACTLY — the other
+# 29 sum to 6617368, the entry above's total to the check (demonstrated: this run's 30
+# EXECUTED lines, summed, minus test_core_channel's). `git diff --name-status 099728d..HEAD
+# -- tests/unit tests/property` (099728d is the commit that set 6617363) names exactly that
+# one addition, and CMakeLists.txt's only change in that range is the single additive
+# omgp_add_catch_test line for it (no flag, no preset, no removal).
+# What that closure does NOT establish, stated rather than smoothed: the same range MODIFIES
+# core/core_engine.{cpp,hpp} and core/core_types.hpp (T034-T036, #705-#707), which are inputs
+# to all eight test_core_* binaries, so their counts are NOT unchanged by construction here —
+# unlike the l3/link binaries, which have no changed source of their own and are unchanged by
+# construction from that diff on this host's toolchain. They are unchanged by MEASUREMENT: all
+# seven pre-existing ones match the figures the T032 entry above records, byte-for-byte
+# (test_core_lifecycle 2424761, test_core_events 1847534, test_core_discovery 1069734,
+# test_core_scheduler 573884, test_core_params 84604, test_core_callback_queue 2411,
+# test_core_types 897), and the 29-binary aggregate closes exactly, so no compensating pair is
+# hiding inside it. The remaining 15 binaries' figures are recorded by no entry above; they are
+# assumed equal on the no-changed-input construction.
+# So this raise IS "the checks US3 added", the SC-009-style reading that held at T024/#695 and
+# did not at T032/#703: test_core_channel is US3's own write-first suite and is the whole delta.
+# At total-5 the gate still fires if ANY ONE of the 30 binaries stops reporting: the smallest
+# (test_link_interfaces, 6 checks) leaves 6831185, below the floor — demonstrated by that
+# arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
+# 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
-UNIT_TEST_FLOOR=6617363
+UNIT_TEST_FLOOR=6831186
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
