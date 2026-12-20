@@ -7973,3 +7973,40 @@ conflicts yet, but the first power-policy story must reconcile the two.
 **Ruling:** human — the F-rulings 2026-09-06 (via #110); the §6 regime and the direction to draft,
 2026-12-20, in session. **Amends:** none. **Supersedes:** none. **Related:** #110, #154, #155, #156,
 #157, #158, #160, #161, #1127, #1128.
+
+---
+
+## 2026-12-20 — Maintainer rulings: where a host-side FAULT lives, and persistent ERR_BUSY reaches OFFLINE
+
+**Context.** Both were raised by the review of PR #1130 (the #155 document amendments) and filed as
+#1136 and #1132. Stories #157 and #161 were released the same day and both depend on the answers.
+
+1. **#1136 — "the host marks the node `FAULT`" named no host-side state.** Trunk §8, spec §28 and
+   protocol §3.4 use the phrase; the link health states are UNENROLLED, ENROLLED, SUSPECT and
+   OFFLINE, and the only `FAULT` in the YAML is a module's self-reported status-block state.
+   **Options:** (a) a per-node fault condition kept in host-core and reported to the application as
+   a lifecycle event naming its cause, as host-core already does for an event flood
+   (`NodeEventFault`); (b) a fifth state in the link health tracker; (c) treat a faulted node as
+   OFFLINE. **Ruling:** (a). Not (b): most causes are known only from a payload, which `link/` never
+   reads. Not (c): the application could not tell a misbehaving node from a silent one.
+2. **#1132 — persistent `ERR_BUSY` reached SUSPECT but never OFFLINE.** The 8-answer budget makes
+   three exhaustions a SUSPECT node, but §7's node-dead rule is "1 s in SUSPECT without a valid
+   response" and a busy answer is a valid response, so a node answering only busy stayed SUSPECT for
+   ever while §10.5 was marked ruled. **Options:** (a) once a request's budget is exhausted, further
+   busy answers to it are not valid responses for the 1 s rule; (b) leave the node SUSPECT, backed
+   off and reported, for the application to act on. **Ruling:** (a). A single busy answer, and every
+   busy answer inside the budget, stays valid.
+
+**Enacted in the same PR:** `docs/trunk-link-layer.md` §7 gains both rules with their markers, and
+§10.5's ruled note is corrected to say the bound now reaches OFFLINE.
+
+**Claim label (CLAUDE.md rule 11).** Decisions, not demonstrations. No code implements either: the
+busy-to-OFFLINE rule is added to #157's acceptance criteria, and the fault report's shape (a
+lifecycle kind and its cause field) is left to the first story that needs one, #161, within
+`data-model.md` §7. `NodeEventFault` is cited as precedent **from reading `core/core_types.hpp`**,
+not as a design those stories must copy.
+
+**Ruling:** human, 2026-12-20, in session (question and answer). Both take the recommended option.
+**Amends:** the 2026-12-20 "#155: the 2026-09-06 #110 document amendments are enacted" entry — its
+trunk §7 text, to the extent stated. **Supersedes:** none. **Related:** #1132, #1136, #1130, #157,
+#161, #110 F1(b).
