@@ -363,6 +363,52 @@ way.
       generic `ModuleEvent` — make the rest of T033 pass
 - [ ] T037 [US3] Full `./pipeline.sh` + `./pipeline.sh esp32`; raise `UNIT_TEST_FLOOR`; local
       mutation run
+  - Three of the four clauses are discharged on the T037/#708 checkpoint PR. `./pipeline.sh`
+    (codegen quality build unit refimpl diffcheck scenarios, one chained invocation) exits 0 at
+    that head on the CMake path — 30 binaries, 6831191 executed checks, 30/30 ctest passes,
+    `tools/check_test_set.py` green inside `stage_unit`, `refimpl` 562 passed, `diffcheck`
+    43890 cases agreeing. One qualification, disclosed rather than smoothed: on this dispatch
+    image that run is green only with the host's own `safe.bareRepository` flipped from
+    `explicit` to `all` for its duration and flipped back afterwards — the finding already
+    recorded at T032/#703 (`docs/OPEN-QUESTIONS.md`, 2026-12-20, "`stage_refimpl` cannot pass
+    on a host whose git sets `safe.bareRepository = explicit`", ruling still pending). The
+    first run of this checkpoint reproduced that entry exactly, `2 failed, 560 passed` in the
+    same two `test_metrics_ledger.py` tests, before anything on the branch had changed; nothing
+    in `tools/` or `pipeline.sh`'s stage definitions was touched to clear it.
+    `./pipeline.sh esp32` exits 0 on `espressif/idf:v5.3`, the tag in `IDF_VERSION`, target
+    `esp32s3`, and `core/core_engine.cpp` — the file T034-T036 changed — is COMPILED in it, by
+    the `omgp_core` component that `esp32-host/main/CMakeLists.txt`'s `REQUIRES` pulls into the
+    graph (`esp-idf/omgp_core/CMakeFiles/__idf_omgp_core.dir/w/core/core_engine.cpp.obj`,
+    then `libomgp_core.a`). Not LINKED into the image: nothing in `app_main()` references a
+    `core/` symbol, so the archive's members are dropped at link — that half is T045/#716, and
+    this checkpoint does not close it. And `UNIT_TEST_FLOOR` is raised 6617363 → 6831186
+    (total − 5) with its per-binary evidence comment in the same commit, plus the falsifier the
+    working agreements ask for: at `UNIT_TEST_FLOOR=6831192`, one above the total, `stage_unit`
+    exits 1 with "executed check count (6831191) below floor (6831192)" while all 30 binaries
+    still pass, so a green run here is evidence about the number and not only about the tests.
+    The second comparison site (the bootstrap, no-`cmake` path) is not reachable on this host —
+    `cmake` is installed — and is left to the standing `bootstrap` CI job (2026-09-16 ruling),
+    which runs the same stage list down that branch and asserts the branch was taken.
+  - The **local mutation run** is not discharged, for the same two reasons it was not at
+    T024/#695 and T032/#703: this branch changes no source under `mutate.cfg`'s `scope_dirs`
+    (`l3 link core`) — its diff is `pipeline.sh` and this file — so `tools/mutate.sh --diff
+    origin/main` short-circuits on an empty scope and a pass there would attest nothing
+    (2026-09-12 ruling, "an empty diff scope discharges it, and the criterion is the defect");
+    and `tools/mutate.sh` is outside the dispatch allow-list here, so not even the empty-scope
+    line is an agent-run observation. That ruling's remedy is to cite the gate where the scoped
+    source changed: US3's implementation landed on PR #1085 (commits `3d2f403`, `fe0c1ee`,
+    `54ecdad`, `a0e6009`), whose head carried CI `deep-verify-mutate` (`ci.yml`'s
+    `./tools/mutate.sh --diff origin/main --require`, a required check inside `ci-gate` for
+    T2/T3) — *assumed from `ci.yml`'s contents, not re-verified against that run* — and 75
+    `mutant-ok(` labels are readable in `core/core_engine.cpp` today (*demonstrated*: `grep -c`
+    at this head), 11 of them added by those commits' own triage.
+  - Scenario coverage, stated because the checkpoint criterion asks for a runner transcript
+    there is no runner for: T034-T036 did land `tests/scenarios/f3-settle-timeout.yaml`
+    (`3d2f403`), but no `scenario_runner` target exists in `CMakeLists.txt` at this head, so
+    `stage_scenarios` takes its documented fallback and prints `scenario-lint: all scenarios
+    well-formed`. Both scenario files are LINTED, neither is EXECUTED; the runner is F4's
+    deliverable (`tools/scenario_lint.py`'s own docstring, `pipeline.sh:512-515`).
+  - Box left unticked on the mutation clause alone, mirroring T024/#695 and T032/#703.
 
 **Checkpoint**: User Stories 1-3 independently functional.
 
