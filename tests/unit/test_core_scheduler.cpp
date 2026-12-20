@@ -1759,8 +1759,11 @@ TEST_CASE("AS3/FR-020: a concurrent event burst drains ahead of a parameter burs
 // 2910 and 8000 are on the SAME side of every value `remaining_us` can take, so no assertion in a
 // refusal case can tell them apart. The direction that CAN is the opposite one — a cheap target's
 // item admitted as a superframe's SECOND demand item, which the fixed constant forbids outright —
-// and `FR-027/R-11: a second demand item is admitted on its OWN measured cost` below is the case
-// that asserts it.
+// and there is one such case PER RING below, because a case on one ring is not evidence about the
+// other (red-team on #1076, round 3, finding 1): `FR-027/R-11: a second demand item is admitted on
+// its OWN measured cost` drives the event gate (core_engine.cpp:738) and issues no descriptor item
+// at all, and `FR-005/FR-027/R-11: a descriptor chunk is admitted as a superframe's SECOND demand
+// item` drives the chunk gate (:375).
 
 TEST_CASE("FR-005/FR-027/R-11: a descriptor-chunk item whose target's own cost will not fit is "
           "carried over by identity, never issued alongside another demand item "
@@ -1967,6 +1970,78 @@ TEST_CASE("FR-027/R-11: a second demand item is admitted on its OWN measured cos
     // item's admissibility premise IS asserted, above, as `second_cost < TRUNK_T_poll_us`:
     // `cost_estimate()` of a measured target is that measurement (core_engine.cpp:620-625), which
     // is what `admit_demand()` compares against `remaining_us`.
+}
+
+TEST_CASE("FR-005/FR-027/R-11: a descriptor chunk is admitted as a superframe's SECOND demand item "
+          "on its target's OWN measured cost [scheduler][us2]") {
+    // The chunk ring's own admission direction (core_engine.cpp:375), which the case above does
+    // NOT establish: that one pushes two events and issues no descriptor item at all, so it is
+    // evidence about the event gate (:738) only. Both gates pass the same
+    // `cost_estimate(node.last_measured_duration_us)`, which is a construction argument — a
+    // control, not a guarantee (CLAUDE.md rule 11) — and a one-ring change (a zero cost, or
+    // R-11's fixed bound, argued at :375 alone) leaves every other assertion in this file
+    // satisfied. Raised as red-team finding 1 on #1076, round 3.
+    //
+    // The observation, as in the event case: under R-11's original fixed worst-case bound
+    // `admit_demand()` collapses to `!demand_issued_` for every reachable `remaining_us` (see the
+    // "WHAT A REFUSAL CASE CANNOT SHOW" note above), so NO superframe can carry a second demand
+    // item of any cost. A READ_DESC issued after another node's GET_EVENT in the SAME superframe
+    // is therefore an admission the constant forbids and only a per-target measurement permits.
+    REQUIRE(worst_case_seed_us() > omgp::TRUNK_T_poll_us); // else this case discriminates nothing
+
+    Rig rig;
+    bring_up_rig(rig);
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    const uint8_t event_node = ids[0], desc_node = ids[1];
+    // Honest measurements the rig took for itself through bring-up — not a number stipulated
+    // through the seam — so what is admitted below is admitted on a cost the engine measured.
+    const uint64_t desc_cost = Bk::node(rig.engine(), desc_node).last_measured_duration_us;
+    REQUIRE(Bk::node(rig.engine(), event_node).last_measured_duration_us > 0u);
+    REQUIRE(desc_cost > 0u);
+    CHECK(desc_cost < worst_case_seed_us()); // an honest cost IS cheaper than the seed
+
+    // Events drain before chunks (R-07), so the event is what spends this superframe's first-item
+    // exception and the chunk behind it faces the real budget test — the same arrangement the
+    // carry-over case uses, with an AFFORDABLE target in place of the ruinous one.
+    Bk::node(rig.engine(), desc_node).discovery = DiscoveryState::ReadingDescriptor;
+    REQUIRE(Bk::push_event(rig.engine(), event_node));
+    REQUIRE(Bk::push_desc(rig.engine(), desc_node, 0));
+
+    // Everything before this index is bring_up_rig()'s own traffic, which contains a READ_DESC for
+    // every one of the 12 modules: a whole-transcript scan would find desc_node's bring-up chunk
+    // beside some earlier GET_STATUS and prove nothing about this walk. The scan below is by INDEX
+    // over the walk's window and keyed to both node ids, which also rules out a superframe shared
+    // with bring-up's last one.
+    const size_t line_begin = rig.transcript().lines.size();
+    rig.run_until([&] { return Bk::event_queued(rig.engine()) == 0u; }, 20u);
+    rig.run_superframes(2u); // give the chunk its superframe even if the event took the last one
+
+    bool chunk_after_event = false;
+    uint32_t shared = 0;
+    bool saw_chunk = false;
+    const std::vector<TranscriptEntry>& lines = rig.transcript().lines;
+    for (size_t i = line_begin; i < lines.size(); ++i) {
+        if (lines[i].opcode != omgp::OP_READ_DESC || lines[i].node_id != desc_node) {
+            continue;
+        }
+        saw_chunk = true;
+        // An EARLIER entry of the same superframe, so this is ordering and not mere co-occurrence:
+        // the chunk was issued with the first-item exception already spent (core_engine.cpp:1149),
+        // i.e. it passed `estimate <= remaining_us` on its own target's measurement.
+        for (size_t j = line_begin; j < i; ++j) {
+            if (lines[j].superframe == lines[i].superframe &&
+                lines[j].opcode == omgp::OP_GET_EVENT && lines[j].node_id == event_node) {
+                chunk_after_event = true;
+                shared = lines[i].superframe;
+            }
+        }
+    }
+    INFO("descriptor target's own measured cost " << desc_cost << " us, R-11's fixed bound "
+                                                  << worst_case_seed_us() << " us, period "
+                                                  << omgp::TRUNK_T_poll_us << " us");
+    INFO("shared superframe " << shared);
+    CHECK(saw_chunk); // so the scan above was reached at all
+    CHECK(chunk_after_event);
 }
 
 TEST_CASE("data-model.md §9: the budget is ONE meter across all three demand kinds — reset once "
