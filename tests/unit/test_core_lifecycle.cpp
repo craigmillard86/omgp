@@ -892,6 +892,116 @@ TEST_CASE("US5 AS5: a module that went unreachable on its OWN account is NOT rec
     CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
 }
 
+TEST_CASE("US5 AS5: a module that goes unreachable on its own account AFTER the cascade degraded "
+          "it is NOT recovered by its backplane recovering") {
+    // The ORDERING the case above does not cover, and the one that matters: there, the module's own
+    // TRUNK_suspect_after_failures ran out BEFORE the backplane notice, so whatever the restore rule
+    // reads had already been written. Here the cascade latches first and the module dies during the
+    // outage — every module-addressed request it is given answers trunk §8's "a slot with no live
+    // module" (ERR_UNKNOWN_TARGET to GET_EVENT, which names no parameter and no channel, so this is
+    // the unambiguous reading; see this file's header note). The two orderings carry IDENTICAL
+    // module evidence and differ only in which latch was set first, so AS5's "a module that went
+    // unreachable on its OWN account is not recovered by its backplane recovering" must not depend
+    // on the order.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // 1. The backplane degrades first. The cascade degrades the module with its own count clean.
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    rig.engine().on_notice(Notice::OFFLINE, bp);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+
+    // 2. The slot now has no live module, for more than the threshold's worth of requests. Its own
+    //    polling says so every single time, and must be heard: a count that stops counting while
+    //    the node is degraded cannot later distinguish this module from one that answered nothing
+    //    because nothing was ever asked of it.
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures + 2u; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >=
+          omgp::TRUNK_suspect_after_failures);
+    // Still reported exactly once each: the count advancing while degraded must not re-report the
+    // transition it already reported (spec FR-022 / SC-006's one event per transition).
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+
+    // 3. The backplane answers for itself again. The module has answered nothing but "no live
+    //    module", so its own polling HAS said otherwise and R-03's "both ... say so" is unmet.
+    rig.recorder().clear();
+    rig.engine().on_notice(Notice::RECOVERED, bp);
+    rig.engine().drain_callbacks();
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+    CHECK(Bk::node(rig.engine(), node).offline);
+}
+
+TEST_CASE("US5 AS5: a module part-way through its own run when the cascade degrades it keeps "
+          "counting, and is not recovered once that run completes") {
+    // The in-between state: the module's own count is non-zero but below the threshold when the
+    // cascade latches, so neither "its own polling never said anything bad" nor "its own polling
+    // condemned it" is settled yet. Whichever way the restore rule reads the record, the answer has
+    // to follow the evidence that arrives AFTER the latch, not the value frozen at it.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    for (unsigned i = 0; i + 1u < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures ==
+            omgp::TRUNK_suspect_after_failures - 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+
+    // The cascade latches mid-run; the run then completes while the module is degraded.
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    rig.module_drain_transaction(node);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >=
+          omgp::TRUNK_suspect_after_failures);
+
+    rig.recorder().clear();
+    rig.engine().on_notice(Notice::RECOVERED, bp);
+    rig.engine().drain_callbacks();
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+}
+
+TEST_CASE("US5 AS5: a module the cascade restored starts a FULL run again, not a part of one") {
+    // The other half of reporting NodeRecovered: having told the application this module is live,
+    // the engine owes it trunk §7's whole run of TRUNK_suspect_after_failures failed transactions
+    // before condemning it again — exactly what the Alive path does (note_module_outcome() clears
+    // the count on an answer). A restore that reports recovery but leaves a part-finished run
+    // behind would report NodeSuspect again after fewer failures than trunk §7 allows.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // One failure of its own — not enough to condemn it — then the cascade and the route back.
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    rig.module_drain_transaction(node);
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 1u);
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+
+    // It answers for itself again, so its own polling never said otherwise about the episode.
+    rig.arm_answering(bp);
+    rig.engine().on_notice(Notice::RECOVERED, bp);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+}
+
 TEST_CASE("US5 AS1/AS4: no liveness is reported for a module the application was never told was "
           "discovered") {
     // spec US5 AS4 is scoped to "an ENROLLED module" and AS1 makes NodeDiscovered the first thing
@@ -1259,7 +1369,14 @@ TEST_CASE("CLAUDE.md rule 4: the module thresholds ARE trunk §7's generated sym
     // core/ that restated the period as a literal equal to the right answer: 1 000 000 us passes
     // this arithmetic exactly as the symbol does. The literal is tools/check_embedded.py's
     // business (./pipeline.sh quality), not this case's.
+    //
+    // The FACTOR is pinned here as a number on purpose. Written as
+    // `TRUNK_offline_after_suspect_ms * kUsPerMs` the check would be core_types.hpp:102's own
+    // definition restated — true for every value of kUsPerMs, including a wrong one — so it would
+    // catch no wrong conversion at all. 1000 is the definition of a microsecond, not a protocol
+    // value (rule 1/rule 4 reach the ms symbol, which IS taken from the generated header below).
+    CHECK(omgp::core::kUsPerMs == 1000u);
     CHECK(kModuleOfflineAfterSuspectUs ==
-          static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * omgp::core::kUsPerMs);
+          static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u);
     CHECK(omgp::TRUNK_suspect_after_failures > 1u);
 }
