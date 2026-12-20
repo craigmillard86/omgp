@@ -609,6 +609,14 @@ enum class LifecycleKind : uint8_t {
     // BACKPLANE address and `slot` the slot that went unassigned: the slot has no node id, which
     // is the whole finding. Recorded in docs/OPEN-QUESTIONS.md (2026-09-28).
     NodeIdPoolExhausted,
+    // Spec User Story 3 / protocol-l3 §3.2, §3.1: the module answered a node's SELECT_CHANNEL with
+    // an ERROR — it refused the channel, or trunk §8's backplane answered ERR_BUSY on its behalf.
+    // The switch is cleared and reported AT ONCE, never left for FR-013's deadline to name a
+    // timeout (docs/OPEN-QUESTIONS.md 2026-12-20 "Maintainer rulings on seven pending entries",
+    // item 1, option (c); data-model.md §7 amended under that ruling). `node_id` names the module,
+    // `refused_channel` the channel asked for and `refused_error` the ERROR's own code. APPENDED
+    // after every existing member, as NodeIdPoolExhausted was, so no enumerator's value moves.
+    ChannelSwitchRefused,
 };
 
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file
@@ -646,6 +654,13 @@ struct LifecycleEvent {
     // other kind. Not a data-model.md §7 field — added with NodeIdPoolExhausted, which cannot
     // be reported at all without it (see the enumerator's own note).
     uint8_t slot = 0;
+    // ChannelSwitchRefused: the channel the refused SELECT_CHANNEL asked for, and the protocol-l3
+    // §3.1 error code its ERROR answer carried (e.g. ERR_UNKNOWN_TARGET, or trunk §8's bridged
+    // ERR_BUSY). Meaningless for every other kind. Not data-model.md §7 struct fields — added with
+    // ChannelSwitchRefused, which the 2026-12-20 ruling makes "carry the error code", in the same
+    // way `slot` was added with NodeIdPoolExhausted.
+    uint8_t refused_channel = 0;
+    uint8_t refused_error = 0;
     // Demoted/DemotionCleared: node_id names a module, or (this true) a backplane whose MODULES
     // were demoted.
     bool demoted_is_backplane = false;
