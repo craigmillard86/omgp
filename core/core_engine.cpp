@@ -58,6 +58,13 @@ constexpr uint8_t kDemoteAfterOverrunSuperframes = 3;
 // share should instead scale with the wire rate, in docs/OPEN-QUESTIONS.md (2026-10-08).
 constexpr uint64_t kMinFairShareUs = 450;
 
+// data-model.md §7: "node_id 0 for BusFault/BusRecovered" — the bus-level sentinel the forwarded
+// notices carry, matching link/health.cpp:40's own kBusAddr one layer down (link/health.hpp:21-23:
+// every bus-level notice arrives with addr 0). Not a protocol value and not an address: trunk §5
+// gives 0 to the host, so it names no backplane and no module, which is exactly what makes it
+// usable as "this event is about the trunk, not about a node".
+constexpr uint8_t kBusNodeId = 0; // literal-ok: the data model's bus-level sentinel, not an address
+
 // data-model.md §9 / R-11: the conservative seed for a target never yet measured — one
 // worst-case frame each way at the rate now in use, plus trunk §9's turnaround and inter-frame
 // gap. Deliberately pessimistic: it is what a target costs if it behaves as badly as trunk §4
@@ -205,6 +212,11 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     // trunk §7's one time-only transition (SUSPECT -> OFFLINE). Once per superframe, on the
     // tracker this engine owns; the engine itself never ages anything.
     health_.tick(now_us);
+    // trunk §7's one time-only MODULE transition (SUSPECT -> OFFLINE), the twin of the tracker
+    // call above one layer up (R-03). Once per superframe, from the injected time source only: a
+    // module that has stopped answering is issued no further request once its discovery and demand
+    // work are done, so no outcome of its own could ever notice that its dwell had run out.
+    tick_node_liveness(now_us);
     // spec FR-026: the one place a faulted node's hold is ENDED (and the fault therefore cleared)
     // — once per superframe, from the injected time source only. It has to be here rather than on
     // the drain path: a faulted node is not drained at all, so no drain of its own could ever
@@ -1306,6 +1318,69 @@ void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) 
     const size_t node_idx = node_index(tx_node_);
     if (node_idx != kNoNodeIndex) {
         nodes_[node_idx].last_measured_duration_us = duration_us;
+    }
+    // An OWN-BEHALF transaction of a backplane's — its status poll, its slot map or its enrolment
+    // probe — is the one whose L3 node id is the trunk address itself, so node_index() is
+    // kNoNodeIndex for exactly those (the module-liveness block below is keyed off the same test,
+    // the other way round). It is the second half of the bracket a deferred module silence waits
+    // on: see settle_bridged_silence() and the long note below.
+    if (bp_idx != kNoNodeIndex && node_idx == kNoNodeIndex) {
+        settle_bridged_silence(tx_addr_, backplanes_[bp_idx], answered, now_us);
+    }
+    // R-03 / spec FR-022: module liveness, DERIVED. node_index() is kNoNodeIndex for every
+    // backplane address, so this runs for exactly the transactions whose L3 node id names a module
+    // — a bridged IDENTIFY, READ_DESC, GET_EVENT or parameter operation (trunk §8) — and never for
+    // a status poll, a slot map or an enrolment probe, whose health is the tracker's own and is
+    // forwarded by on_notice() instead. A node whose slot emptied while its request was in flight
+    // is skipped: its record has already been reset (reconcile_slot_map()) and FR-010 released its
+    // id, so there is no module left to report on.
+    //
+    // DISCOVERED ONLY. spec US5 AS4 scopes the liveness transitions to "an enrolled module" and
+    // AS1 makes NodeDiscovered the FIRST thing an application hears about a node, so a slot that
+    // is reported occupied but whose IDENTIFY is never answered must not produce NodeSuspect /
+    // NodeOffline for a node id the application has never seen. The discovery retries of such a
+    // slot are unchanged (issue_demand() keeps offering it); they are simply not liveness
+    // evidence. This runs BEFORE the response is dispatched below, so the transaction that itself
+    // completes discovery is still judged against the state it was issued in.
+    //
+    // AN UNANSWERED one names no party YET, so it is Inconclusive here and DEFERRED — neither
+    // charged to the module on the spot nor thrown away. trunk §5 puts no module on the trunk: what
+    // failed to respond within T_resp, after trunk §7's retries, is the trunk ADDRESS, and
+    // `health_.on_result()` above has charged it there. But that charge only decides the matter
+    // while the backplane's own L2 run is RUNNING: the tracker declares on three CONSECUTIVE
+    // failures and any ok resets the run (link/health.cpp, trunk §7), so a backplane that keeps
+    // answering its own polls and answers nothing for its slot has the charge wiped every
+    // superframe. Charging the module instead, unconditionally, is the other error: it hands ONE
+    // failure to two parties and lets a backplane's own silence disqualify its modules from
+    // restore_nodes_behind()'s route back, leaving a module reported NodeOffline indefinitely
+    // (review round 3). Charging it to neither leaves a module that answers nothing undetectable:
+    // no NodeSuspect, no NodeOffline, no BackplaneSuspect, for ever (red team round 4).
+    //
+    // The reading that costs nothing on either side is BRACKETING. A silence belongs to the slot
+    // only when the backplane answered for ITSELF on both sides of it — before it
+    // (BackplaneRecord::own_transaction_answered, tested here) and after it (settled in
+    // settle_bridged_silence(), which the backplane's next own-behalf outcome runs). trunk §8 then
+    // leaves nothing else it can be: a backplane "MUST begin its response within T_turn ... with
+    // the module's reply if it is ready, otherwise ERR_BUSY ... or ERR_UNKNOWN_TARGET for a slot
+    // with no live module", and "MUST NOT stall the trunk" (CLAUDE.md rule 6) — so a bridge that
+    // demonstrably answers for itself and still produces nothing for its slot has a slot that
+    // produced nothing to bridge. A silence with a failure of the backplane's own on either side
+    // stays with the trunk address, where the tracker's run is in fact accumulating.
+    // Demonstrated by `US5 AS4: a backplane answering its OWN polls while never answering for its
+    // slot condemns the MODULE ...` (red team round 4) and, for the trunk-address side,
+    // `US5 AS5: module-addressed traffic that the BACKPLANE never answered is not evidence about
+    // the module ...` (review round 3). Recorded in docs/OPEN-QUESTIONS.md 2026-12-20.
+    if (node_idx != kNoNodeIndex && nodes_[node_idx].in_use &&
+        nodes_[node_idx].discovery == DiscoveryState::Discovered) {
+        const ModuleEvidence evidence =
+            answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
+                     : ModuleEvidence::Inconclusive;
+        note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
+        if (!answered && bp_idx != kNoNodeIndex && backplanes_[bp_idx].own_transaction_answered) {
+            // Half a bracket. The other half is the backplane's next own-behalf outcome.
+            nodes_[node_idx].silence_unattributed = true;
+            backplanes_[bp_idx].bridged_silence_outstanding = true;
+        }
     }
     if (kind == TxKind::EventDrain && node_idx != kNoNodeIndex) {
         // This node's outstanding GET_EVENT is over, whatever it answered: whether another is
@@ -2548,24 +2623,369 @@ uint32_t CoreEngine::dropped_deliveries() const {
     return dropped_deliveries_;
 }
 
+void CoreEngine::report(LifecycleKind kind, uint8_t node_id) {
+    LifecycleEvent ev{};
+    ev.kind = kind;
+    ev.node_id = node_id;
+    (void)enqueue_lifecycle(ev);
+}
+
 void CoreEngine::on_notice(link::Notice notice, uint8_t addr) {
-    // R-03 / trunk §6: the enrolment half only. data-model.md §4's BackplaneRecord::enrolled is
-    // "link::Notice::ENROLLED seen for this address", which is what gates this backplane's own
-    // status poll (spec FR-002) — so it is set here, at the one place the tracker announces it,
-    // rather than inferred from a transaction outcome this engine would have to re-classify.
-    // Forwarding the SUSPECT/OFFLINE/RECOVERED and bus notices as LifecycleEvents, and degrading
-    // every node behind `addr`, is still T042 (#713).
+    // R-03 / spec FR-022: a 1:1 forward. link::HealthTracker tracks TRUNK addresses only, so
+    // every notice reaching here is about a BACKPLANE (the four per-node kinds) or about the bus
+    // as a whole (the three bus-level kinds, which carry addr 0 — link/health.hpp:21-23).
     //
-    // link/health.hpp forbids re-entering the tracker from here, and nothing below does: this
-    // writes one bool in this engine's own table. In particular it does NOT call back — §8a's
+    // link/health.hpp:25-31 forbids re-entering the tracker from here, and nothing below does:
+    // this reads and writes only this engine's own tables. It does NOT call back either — §8a's
     // rings are the only delivery path and only drain_callbacks() reads them (spec FR-021).
+    //
+    // Where this path needs time it reads the injected Clock, inside degrade_nodes_behind()
+    // (CLAUDE.md rule 3): the notice carries none — HealthListener's signature has no now_us —
+    // and the cascade has to stamp NodeRecord::suspect_since_us so that the module's own
+    // SUSPECT -> OFFLINE dwell (tick_node_liveness()) is measured from when it became unreachable.
+    //
+    // The three bus-level notices first, because they name no node at all and so must never be
+    // looked up in the backplane table: addr is 0 there (trunk §5's host address), which is not a
+    // backplane and must not become one (link/health.cpp's own is_node_addr() guard, one layer
+    // down, exists for the same reason).
+    switch (notice) {
+    case link::Notice::BUS_FAULT:
+        // data-model.md §7: node_id 0, "distinct from any single node's own transition" (US5 AS6).
+        report(LifecycleKind::BusFault, kBusNodeId);
+        // R-03: with the whole trunk down, every module behind every backplane is unreachable.
+        degrade_nodes_behind(kBusNodeId, /*to_offline=*/false);
+        return;
+    case link::Notice::BUS_RECOVERED:
+        report(LifecycleKind::BusRecovered, kBusNodeId);
+        // Deliberately NO cascade back to reachable HERE, and this is not the gap it looks like.
+        // trunk §7 clears a declared bus fault on the first valid answer from ONE address, which
+        // says nothing about the other fourteen — so restoring every module would report modules
+        // behind a still-silent backplane live. The restore is per backplane instead, on that
+        // backplane's own RECOVERED notice below, which the tracker raises for exactly the
+        // addresses that really answered again (R-03: "both its backplane and its own polling").
+        return;
+    case link::Notice::ALERT:
+        // FORWARDED AS NOTHING, deliberately, and this case exists so that it is a decision and
+        // not a default. link/health.cpp:685-686 raises ALERT in the same breath as BUS_FAULT
+        // ("one system alert per episode"), and data-model.md §7 allocates no LifecycleKind for
+        // it — the one it could plausibly carry is BusFault, which has just been delivered for the
+        // same episode, and US5 AS6 plus SC-006 both require that to arrive exactly once. Adding
+        // an enumerator is a human ruling on the data model, not an implementation choice
+        // (recorded in docs/OPEN-QUESTIONS.md, 2026-12-19, with the recommendation).
+        return;
+    case link::Notice::ENROLLED:
+    case link::Notice::SUSPECT:
+    case link::Notice::OFFLINE:
+    case link::Notice::RECOVERED:
+        break;
+    }
+
+    // The four per-node notices. An address that is no backplane names no record and is ignored
+    // by BOUND rather than followed into a table write (CLAUDE.md rule 7), which is the same
+    // contract the two public introspection accessors keep for any uint8_t.
     const size_t idx = backplane_index(addr);
     if (idx == kNoNodeIndex) {
         return;
     }
-    if (notice == link::Notice::ENROLLED) {
+    switch (notice) {
+    case link::Notice::ENROLLED:
+        // data-model.md §4's BackplaneRecord::enrolled is "link::Notice::ENROLLED seen for this
+        // address", which is what gates this backplane's own status poll (spec FR-002) — so it is
+        // set here, at the one place the tracker announces it, rather than inferred from a
+        // transaction outcome this engine would have to re-classify. §7 allocates no kind for it:
+        // enrolment is observable through backplane_enrolled(), not as an event.
         backplanes_[idx].enrolled = true;
+        break;
+    case link::Notice::SUSPECT:
+        report(LifecycleKind::BackplaneSuspect, addr);
+        degrade_nodes_behind(addr, /*to_offline=*/false);
+        break;
+    case link::Notice::OFFLINE:
+        report(LifecycleKind::BackplaneOffline, addr);
+        degrade_nodes_behind(addr, /*to_offline=*/true);
+        break;
+    case link::Notice::RECOVERED:
+        report(LifecycleKind::BackplaneRecovered, addr);
+        // The INVERSE of the SUSPECT/OFFLINE cascade, and spec US5 AS5's only route back for a
+        // module that was never unreachable on its own account: this engine issues no
+        // module-addressed traffic of its own once a module's discovery and demand work are done
+        // (tick_node_liveness()'s note), so a module degraded purely by its backplane would
+        // otherwise stay reported OFFLINE for ever — until the APPLICATION happened to submit a
+        // parameter operation. Restores only the modules whose own counter never condemned them, in
+        // either order: one that reached TRUNK_suspect_after_failures on its own — before this
+        // outage or during it — answers for itself (restore_nodes_behind()).
+        restore_nodes_behind(addr);
+        break;
+    case link::Notice::BUS_FAULT:
+    case link::Notice::ALERT:
+    case link::Notice::BUS_RECOVERED:
+        // Returned above; listed so this switch stays exhaustive over link/link_types.hpp:99-107
+        // and a future enumerator is a compiler warning rather than a silent discard.
+        break;
     }
+}
+
+void CoreEngine::degrade_nodes_behind(uint8_t backplane_addr, bool to_offline) {
+    const uint64_t now_us = clock_.now_us();
+    // Over the ADDRESS range, not over the table's extent, so the sixteen headroom entries no
+    // module address reaches are never visited at all — the same loop tick_event_fault_holds()
+    // walks, for the same reason (core/core_types.hpp §3's note on the table's size).
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        NodeRecord& node = nodes_[node_index(id)];
+        // Discovered only, for complete_request()'s reason: AS1 makes NodeDiscovered the first
+        // thing the application hears about a node, so a slot still being identified is not
+        // reported suspect on its backplane's behalf either.
+        if (!node.in_use || node.discovery != DiscoveryState::Discovered) {
+            continue;
+        }
+        // kBusNodeId means "every module", and no module's backplane_addr is ever 0 — 0 is
+        // NodeRecord's own "no backplane" sentinel (core/core_types.hpp §3) — so the equality
+        // below cannot accidentally select an unowned node for a per-backplane notice.
+        if (backplane_addr != kBusNodeId && node.backplane_addr != backplane_addr) {
+            continue;
+        }
+        degrade_node(node, id, to_offline, now_us);
+    }
+}
+
+void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
+    // The mirror of degrade_nodes_behind(), over the same address range and with the same two
+    // skips. Takes no time: clearing a SUSPECT costs no new timestamp, and the one it clears is
+    // the dwell this module will no longer serve out.
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        NodeRecord& node = nodes_[node_index(id)];
+        if (!node.in_use || node.discovery != DiscoveryState::Discovered) {
+            continue;
+        }
+        if (node.backplane_addr != backplane_addr) {
+            continue;
+        }
+        if (!node.suspect_or_worse) {
+            continue; // nothing to close: no NodeSuspect was ever reported for it
+        }
+        // ONLY the modules the cascade degraded, and the counter is what says which those are:
+        // note_module_outcome() advances it on every Unreachable outcome whether or not the node is
+        // already degraded (see its comment), so a count at or past TRUNK_suspect_after_failures
+        // means this module's OWN polling condemned it — before the outage, during it, or both —
+        // and a count below means its own polling never said anything bad (R-03's "recovers only
+        // when both its backplane and its own polling say so"). The condemned one stays unreachable
+        // until it answers for itself (note_module_outcome()'s Alive path); its backplane answering
+        // is not evidence about the slot behind it, which is the same argument that makes a bridged
+        // ERR_BUSY inconclusive. What the counter holds is evidence about the module and nothing
+        // else: a module-addressed transaction the BACKPLANE left unanswered reaches the counter
+        // only when the backplane's own answers bracket it on both sides (complete_request() /
+        // settle_bridged_silence()), so a failure of the trunk address's never does.
+        if (node.consecutive_failures >= TRUNK_suspect_after_failures) {
+            continue;
+        }
+        node.suspect_or_worse = false;
+        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        node.offline = false;
+        node.suspect_since_us = 0;
+        // consecutive_failures is DELIBERATELY left alone, and this is the one line of the restore
+        // whose absence is load-bearing. The Alive path clears the run because the module ANSWERED;
+        // here it has answered nothing, so clearing it would record a success that never happened —
+        // and worse, trunk §7 makes a marginal backplane flap, so a cleared run can never complete
+        // again: a module answering §8's "no live module" for ever would be reported NodeRecovered
+        // once per flap and NodeOffline never, with AS4's "told of each transition" unmet.
+        // Demonstrated by `US5 AS4/AS5: a flapping backplane never launders a dead module ...` and
+        // `US5 AS5: a module the cascade restored keeps its OWN part-finished run ...` (red team
+        // round 3, ATK-8/ATK-2); recorded in docs/OPEN-QUESTIONS.md 2026-12-20.
+        report(LifecycleKind::NodeRecovered, id);
+    }
+}
+
+void CoreEngine::settle_bridged_silence(uint8_t backplane_addr, BackplaneRecord& backplane,
+                                        bool answered, uint64_t now_us) {
+    // The second half of complete_request()'s bracket, run on every own-behalf outcome of this
+    // backplane's. `answered` says which way each silence held open behind it settles:
+    //   answered  -> the bridge has now answered for itself on BOTH sides of that silence while
+    //                producing nothing for its slot, which trunk §8 forbids of a working bridge:
+    //                the slot is what was unreachable, so the module takes the failure.
+    //   !answered -> the trunk address itself has now failed, so the silence is plausibly the same
+    //                outage and link::HealthTracker is already accumulating it (trunk §7). Dropped
+    //                rather than charged — one failure, one party.
+    // Either way the flag is consumed, so a single unanswered transaction is settled at most once
+    // and can never be counted twice.
+    if (backplane.bridged_silence_outstanding) {
+        backplane.bridged_silence_outstanding = false;
+        // Over the ADDRESS range, like both cascade loops and for the same reason (the table's
+        // headroom entries no module address reaches are never visited).
+        for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+            NodeRecord& node = nodes_[node_index(id)];
+            if (!node.silence_unattributed || node.backplane_addr != backplane_addr) {
+                continue; // another backplane's module settles on ITS backplane's own outcome
+            }
+            node.silence_unattributed = false;
+            // Discovered only, for complete_request()'s reason: AS1 makes NodeDiscovered the first
+            // thing the application hears about a node. Re-tested here rather than assumed, since
+            // the flag was set on an earlier transaction and reconcile_slot_map() may have emptied
+            // the slot in between (which resets the record, flag included).
+            if (answered && node.in_use && node.discovery == DiscoveryState::Discovered) {
+                note_module_outcome(id, node, ModuleEvidence::Unreachable, now_us);
+            }
+        }
+    }
+    backplane.own_transaction_answered = answered;
+}
+
+void CoreEngine::degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us) {
+    // Monotone, in trunk §7's own order: a module is reported SUSPECT before it is reported
+    // OFFLINE, each at most once per episode, so the stream the application sees is well formed
+    // (a NodeRecovered later closes it — note_module_outcome()). A backplane reaches OFFLINE only
+    // from SUSPECT, so the first branch has normally already fired by then; it is kept
+    // unconditional so a module that was healthy at the moment of an OFFLINE notice is still never
+    // reported offline without having been reported suspect.
+    if (!node.suspect_or_worse) {
+        node.suspect_or_worse = true;
+        node.suspect_since_us = now_us;
+        report(LifecycleKind::NodeSuspect, node_id);
+    }
+    if (to_offline && !node.offline) {
+        node.offline = true;
+        report(LifecycleKind::NodeOffline, node_id);
+    }
+}
+
+void CoreEngine::note_module_outcome(uint8_t node_id, NodeRecord& node, ModuleEvidence evidence,
+                                     uint64_t now_us) {
+    if (evidence == ModuleEvidence::Inconclusive) {
+        // The transaction concluded but proved NOTHING about the module: neither advance nor
+        // clear. The counter is a run of evidence of absence, so an answer that is not evidence
+        // either way must leave it exactly where it was — advancing it would report a live module
+        // unreachable, and clearing it would report a module live on an answer it never gave.
+        return;
+    }
+    if (evidence == ModuleEvidence::Alive) {
+        // trunk §7's own rule, one layer up: any valid answer clears the run. A silence still
+        // awaiting its bracket goes with it: the module has since answered for itself, so settling
+        // that silence afterwards would re-open a run this answer closed.
+        node.consecutive_failures = 0;
+        node.silence_unattributed = false;
+        if (node.suspect_or_worse) {
+            node.suspect_or_worse = false;
+            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            node.offline = false;
+            node.suspect_since_us = 0;
+            report(LifecycleKind::NodeRecovered, node_id);
+        }
+        return;
+    }
+    // The count keeps running while the node is already unreachable, saturating rather than
+    // wrapping. It is the record of what this module's OWN polling has said, which
+    // restore_nodes_behind() reads to tell a module the cascade degraded from one that condemned
+    // itself — so it may not stop at the latch: the cascade sets suspect_or_worse WITHOUT touching
+    // the counter (degrade_node()), and a count frozen there cannot distinguish a module that
+    // answered trunk §8's "no live module" to every request of the outage from one that was never
+    // asked anything at all. What keeps NodeSuspect an EDGE is the latch below, not a stalled
+    // count: the transition is reported on the superframe the count CROSSES the threshold and
+    // never again until a NodeRecovered closes the episode.
+    if (node.consecutive_failures < UINT8_MAX) {
+        ++node.consecutive_failures;
+    }
+    // trunk §7: 3 consecutive failed transactions -> SUSPECT, by the generated symbol
+    // (CLAUDE.md rule 4). >= rather than ==, so a count that somehow passed the threshold still
+    // reports rather than running on silently. The dwell towards OFFLINE is tick_node_liveness()'s,
+    // measured from the suspect_since_us stamped here — later failures of the same episode do not
+    // re-stamp it, so a module failing steadily still reaches OFFLINE on time.
+    if (!node.suspect_or_worse && node.consecutive_failures >= TRUNK_suspect_after_failures) {
+        node.suspect_or_worse = true;
+        node.suspect_since_us = now_us;
+        report(LifecycleKind::NodeSuspect, node_id);
+    }
+}
+
+void CoreEngine::tick_node_liveness(uint64_t now_us) {
+    // trunk §7: 1 s in SUSPECT -> OFFLINE, as kModuleOfflineAfterSuspectUs (core/core_types.hpp,
+    // from TRUNK_offline_after_suspect_ms). The subtraction is written defensively for the same
+    // reason link/health.cpp:19 writes elapsed_us() that way: the Clock contract makes now_us
+    // monotonic, so it cannot wrap, but a caller that rewound it would otherwise turn one bad call
+    // into an elapsed time of ~2^64 us and age every suspect module at once.
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        NodeRecord& node = nodes_[node_index(id)];
+        if (!node.in_use || !node.suspect_or_worse || node.offline) {
+            continue;
+        }
+        const uint64_t elapsed_us =
+            now_us >= node.suspect_since_us ? now_us - node.suspect_since_us : 0u;
+        if (elapsed_us >= kModuleOfflineAfterSuspectUs) {
+            node.offline = true;
+            report(LifecycleKind::NodeOffline, id);
+        }
+    }
+}
+
+CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const uint8_t* resp,
+                                                              size_t len) const {
+    l3::Header hdr{};
+    l3::Bytes payload{};
+    if (l3::decode_message(resp, len, hdr, payload) != l3::Status::Ok) {
+        // An answer this host cannot read is evidence of NOTHING (CLAUDE.md rule 7). The frame was
+        // still answered at L2, so trunk §7's own view of the backplane is unaffected; about the
+        // module behind it this host learns neither that it answered nor that it did not.
+        return ModuleEvidence::Inconclusive;
+    }
+    if (hdr.opcode != OP_ERROR) {
+        // protocol-l3 §3.1: anything that is not an ERROR is the answer the request asked for, and
+        // only the module can produce it — a backplane bridges, it does not invent an
+        // IdentifyResp, a descriptor chunk, a status block or a parameter value.
+        return ModuleEvidence::Alive;
+    }
+    l3::ErrorResp err{};
+    if (l3::decode_error_resp(payload.data, payload.len, err) != l3::Status::Ok) {
+        return ModuleEvidence::Inconclusive; // an unreadable detail, as above
+    }
+    if (err.code == ERR_BUSY) {
+        // trunk §8 makes ERR_BUSY the answer a backplane gives INSTEAD of reaching the module
+        // ("otherwise ERR_BUSY ... MUST NOT stall the trunk", and "an ERR_BUSY answer is a valid
+        // response at L2 — the poll itself did not fail"). So the BRIDGE answered and the module
+        // did not: it is not a failed transaction, and it is not proof of life either. Counting it
+        // would report a healthy-but-loaded rig's modules unreachable (CLAUDE.md rule 6 makes
+        // ERR_BUSY the correct answer rather than a stall); clearing a delivered NodeOffline on it
+        // would tell the application a dead module is live again on an answer the module never
+        // gave. The unbounded-busy consequence — a bridge answering ERR_BUSY for ever keeps a
+        // module's count wherever it stood — is trunk §10.5 / #157 / the 2026-09-06 "#110 F1b"
+        // entry, and is not decided here.
+        return ModuleEvidence::Inconclusive;
+    }
+    if (err.code != ERR_UNKNOWN_TARGET) {
+        // Every other code is the MODULE refusing this request — ERR_UNKNOWN_OPCODE,
+        // ERR_BAD_PAYLOAD, ERR_NOT_PERMITTED, ERR_INTERNAL — which is evidence that it is alive.
+        return ModuleEvidence::Alive;
+    }
+    // ERR_UNKNOWN_TARGET is AMBIGUOUS, and which way depends on the opcode that was asked.
+    // protocol/omgp-protocol.yaml gives 0x03 as "unknown param/channel" (docs/protocol-l3.md §67's
+    // table says the same), so a module that declares no such parameter answers it ITSELF — proof
+    // of life. trunk §8 ALSO offers it as the error a backplane answers on a module's behalf, "e.g.
+    // ERR_UNKNOWN_TARGET for a slot with no live module". The two readings are distinguishable
+    // only by the request: an opcode that names no parameter and no channel has no "unknown
+    // param/channel" reading available to it, so for those the trunk §8 one is the only one left.
+    switch (kind) {
+    case TxKind::Identify:
+    case TxKind::ReadDesc:
+    case TxKind::EventDrain:
+        // IDENTIFY, READ_DESC and GET_EVENT name neither: the slot has no live module.
+        return ModuleEvidence::Unreachable;
+    case TxKind::ParamSet:
+    case TxKind::ParamGet:
+        // SET_PARAM/GET_PARAM name a parameter and a scope, and nothing here validates either
+        // against the module's descriptor, so 0x03 may be this module declining a parameter it
+        // never declared. Reporting that module unreachable — and, three such requests later,
+        // OFFLINE — for answering every single request is the false positive this case exists to
+        // prevent; the request itself still fails to the application through on_param_result
+        // (spec FR-023/FR-024), which is where an application learns it asked for the wrong thing.
+        return ModuleEvidence::Inconclusive;
+    case TxKind::None:
+    case TxKind::StatusPoll:
+    case TxKind::SlotMap:
+    case TxKind::Probe:
+        // Not module-addressed at all (trunk §5/§8): their health is link::HealthTracker's own and
+        // reaches this engine through on_notice(). complete_request() never routes them here —
+        // node_index() is kNoNodeIndex for a backplane address — and they are listed rather than
+        // defaulted so a new TxKind is a compiler warning instead of a silent classification.
+        return ModuleEvidence::Inconclusive;
+    }
+    return ModuleEvidence::Inconclusive;
 }
 
 } // namespace core

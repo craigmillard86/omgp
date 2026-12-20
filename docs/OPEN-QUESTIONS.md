@@ -7145,3 +7145,322 @@ re-opening, on a narrower path, the FR-023 silence round 3 closed. (a) is recomm
 and §7 (Spec Kit artefacts; agents do not edit them outside the Spec Kit workflow).
 **Related:** #701, `tasks.md` T030, spec FR-005/FR-010/FR-023/FR-028, User Story 1 AS3,
 `core/core_types.hpp` (`ParamOpItem`, `LifecycleEvent::slot`), `CoreEngine::drain_params()`.
+
+## 2026-12-19 — T042 (#713): `link::Notice::ALERT` has no `LifecycleKind`, so `core/` forwards it as nothing
+
+**Context:** raised while implementing `CoreEngine::on_notice()` (research.md R-03), the one edge
+through which every trunk node-health and bus-level transition reaches the host core.
+`link/link_types.hpp:99-107` has seven `Notice` values; `data-model.md` §7's `LifecycleKind` list
+allocates a kind for six of them — `Backplane{Suspect,Offline,Recovered}` for the per-node three
+and `BusFault`/`BusRecovered` for two of the bus-level three — and `ENROLLED` is deliberately not
+an event at all (it is `BackplaneRecord::enrolled`, §4, read through `backplane_enrolled()`).
+`ALERT` is the one left over.
+
+**The gap.** `link/health.cpp:685-686` raises `ALERT` in the same breath as `BUS_FAULT`, with the
+comment "FR-024: one system alert per episode" — F2's own FR-024, a system-level alert surfaced to
+the user, not spec 003's. There is no kind it can become. The only candidate, `BusFault`, has just
+been delivered for the same episode, and spec US5 AS6 ("told, distinct from any single node's own
+transition") together with SC-006's exactly-once rule both forbid delivering it twice.
+
+**What this change does.** `on_notice()` has an explicit `case link::Notice::ALERT:` that returns
+having reported nothing, with the reasoning at the call site, so the outcome is a decision and not
+a fall-through. Pinned by `R-03: every link::Notice reaches exactly one bounded core-side outcome`
+in `tests/unit/test_core_lifecycle.cpp`, which drives all seven values and asserts `BusFault` is
+delivered exactly once across a `BUS_FAULT` followed by an `ALERT`.
+
+**Recommendation:** leave it as is for v1, and record in `data-model.md` §7 that `ALERT` is
+intentionally not represented because it duplicates `BusFault`'s episode. Alternatives: (b) append
+a `BusAlert` kind and forward it — honest 1:1 forwarding, but it gives the application a second
+event per fault episode with no information the first lacked, and appending an enumerator to §7 is
+a human ruling on the data model; (c) surface it only when F5's CLI or a future UI story needs a
+user-facing alert channel distinct from the lifecycle stream, which is where the spec's own
+"system alert" actually belongs — the strongest option if `ALERT` is ever meant to reach a person
+rather than a program, and it can be taken later without changing anything landed here. (a) is
+recommended now; (c) is the one to revisit when a UI consumer exists.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/data-model.md` §7
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#713, `tasks.md` T042, spec US5 AS6 / FR-022 / SC-006, `link/link_types.hpp:99-107`,
+`link/health.cpp:685-686`, `link/health.hpp:21-23`.
+
+## 2026-12-19 — T043 (#714): which module-addressed answers count as a liveness failure
+
+**Context:** raised while implementing R-03's derived module liveness. R-03 says a module's
+liveness is derived from "consecutive failed or absent answers to a module-addressed request" and
+does not say which answers are failed. A module address never appears at L2 (trunk §5), so
+`link::HealthTracker` cannot answer this and the host must decide.
+
+**The gap, and why it is not free.** trunk §8 requires a backplane to answer within `T_turn`
+"with the module's reply if it is ready, otherwise `ERR_BUSY` ... or `ERR_UNKNOWN_TARGET` for a
+slot with no live module", and "MUST NOT stall the trunk" (CLAUDE.md rule 6). So a hung module
+behind a HEALTHY backplane normally produces an L3 `ERROR`, not an L2 timeout — which means
+counting only absent answers would leave the commonest shape of the AS4 scenario undetected,
+while counting every error code would report a loaded-but-healthy rig's modules unreachable on
+the `ERR_BUSY` trunk §8 mandates.
+
+**What this change does.** Exactly two outcomes count as a failure: a transaction that got no
+answer at all (`link::Master`'s own retry exhaustion, trunk §7), and an answered transaction whose
+response is `ERROR` carrying `ERR_UNKNOWN_TARGET` — the one code that is the backplane reporting
+on the MODULE's state rather than on its own or on the request's. Every other answer, `ERR_BUSY`
+included, resets the count and recovers a module that was unreachable. Pinned by `US5 AS4: a
+module-addressed ERR_BUSY is a valid answer, not a failed transaction (trunk §8)` and the two
+`NodeSuspect`/`NodeRecovered` cases in `tests/unit/test_core_lifecycle.cpp`.
+
+**The consequence this does NOT solve.** A backplane answering `ERR_BUSY` for ever keeps a dead
+module's liveness fresh, and nothing here bounds that: trunk §10.5 leaves persistent busy open at
+L2 and the host-side `ERR_BUSY` budget is #157 / the 2026-09-06 "#110 F1b" entry, neither of which
+this task may decide.
+
+**Recommendation:** amend `research.md` R-03 (or spec FR-022) to state the two-outcome rule above
+explicitly, so the next implementer does not re-derive it from trunk §8. Alternatives: (b) count
+every `ERROR` as a failure — simplest to state, but it reports modules unreachable for the answer
+trunk §8 mandates and for a module's own legitimate `ERR_NOT_PERMITTED`/`ERR_BAD_PAYLOAD`
+refusals, which are positive evidence of life; (c) count `ERR_BUSY` towards a SEPARATE budget with
+its own reported outcome, which is the right shape but is #157's story and needs a bound no
+document gives. (a) is recommended; (c) stays queued behind #157.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#714, `tasks.md` T043, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §7/§8/§10.5,
+CLAUDE.md golden rules 2 and 6, #157, the 2026-09-06 "#110 F1b" entry.
+
+## 2026-12-19 — T043 (#714), review round 1: `ERR_UNKNOWN_TARGET` is "unknown param/channel", so the two-outcome rule above is wrong for parameter operations
+
+**Supersedes** the 2026-12-19 "T043 (#714): which module-addressed answers count as a liveness
+failure" entry above (append-only: that entry stands as the record of what was first implemented;
+this one is what PR #1064's review round 1 replaced it with). It does not supersede its
+**Recommendation** that R-03 or FR-022 state the rule explicitly — that recommendation now applies
+to the three-outcome rule below.
+
+**The defect in the superseded rule.** It treated an answered `ERROR`/`ERR_UNKNOWN_TARGET` as the
+backplane disowning the slot *whatever opcode was asked*. But `protocol/omgp-protocol.yaml`'s
+`error_codes` table defines `ERR_UNKNOWN_TARGET: 0x03` as **"unknown param/channel"**, and
+`docs/protocol-l3.md` §3.1's table says the same — so for a `SET_PARAM`/`GET_PARAM` it is equally
+the answer a LIVE module gives for a parameter it never declared. `core/` validates neither
+`param_id` nor `scope` against the descriptor (`param_target_ready()` tests `in_use` and
+`DiscoveryState::Discovered` only), so an application calling `get_param(node, 99, 0)` three times
+on a healthy module reached `NodeSuspect` and then `NodeOffline` for a module that answered every
+single request. trunk §8 offers `ERR_UNKNOWN_TARGET` only as an **example** of what a bridge may
+answer on a module's behalf ("the answer set is not closed to two elements"), which does not make
+that its exclusive meaning.
+
+**A second defect of the same shape.** The rule also made every non-failure *positive evidence of
+life*, `ERR_BUSY` included, which **cleared a delivered `NodeOffline` and reported
+`NodeRecovered`** on an answer the module never gave: trunk §8 makes `ERR_BUSY` precisely the
+answer a backplane returns *instead of* reaching the module. The superseded entry disclosed only
+the other half of this (an unbounded `ERR_BUSY` keeping a count fresh); reversing an already
+delivered `NodeOffline` is separable from that open question and is a false positive on US5 AS5's
+own guarantee.
+
+**What this change does.** Three outcomes, not two (`CoreEngine::ModuleEvidence`):
+- **`Unreachable`** — no answer at all (`link::Master` retry exhaustion, trunk §7), or
+  `ERROR`/`ERR_UNKNOWN_TARGET` to a request that names **no parameter and no channel**
+  (`IDENTIFY`, `READ_DESC`, `GET_EVENT`), where trunk §8's "a slot with no live module" is the
+  only reading left.
+- **`Alive`** — any non-`ERROR` answer (only the module can produce an `IdentifyResp`, a
+  descriptor chunk or a parameter value), or an `ERROR` carrying any code other than `ERR_BUSY`
+  and `ERR_UNKNOWN_TARGET`, which is the module itself refusing the request.
+- **`Inconclusive`** — advances nothing and clears nothing: `ERR_BUSY`, an unreadable answer, and
+  `ERR_UNKNOWN_TARGET` to a `SET_PARAM`/`GET_PARAM`. The failing request still reaches the
+  application through `on_param_result` (FR-023/FR-024), which is where it learns it asked for
+  something the module does not have.
+
+**Recommendation:** (a) adopt the three-outcome rule and state it in `research.md` R-03 or spec
+FR-022. Alternatives: (b) resolve the parameter ambiguity at source instead — validate `param_id`
+and `scope` against the cached descriptor in `get_param()`/`set_param()` and refuse an undeclared
+pair before it reaches the wire, after which `0x03` to a parameter operation IS unambiguous; this
+is the stronger answer and is also a user-visible API change belonging to T027's story, not this
+one. (c) give the protocol a distinct "no live module in that slot" error code, which removes the
+ambiguity everywhere but is a YAML + `docs/protocol-l3.md` change and therefore a human ruling
+(CLAUDE.md golden rule 1). (a) now; (b) is the one to revisit when parameter validation lands,
+and it would let the `ParamSet`/`ParamGet` arm of `classify_module_answer()` become `Unreachable`.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#714, PR #1064 review round 1, `tasks.md` T043, spec US5 AS4/AS5 / FR-022 / FR-023 / FR-024,
+`protocol/omgp-protocol.yaml` `error_codes`, `docs/protocol-l3.md` §3.1,
+`docs/trunk-link-layer.md` §8/§10.5, CLAUDE.md golden rules 1/6/11, #157, the 2026-09-06
+"#110 F1b" entry, and the superseded entry above.
+
+## 2026-12-19 — T042/T043 (#713/#714), review round 1: how a module the CASCADE degraded gets back to live
+
+**Context:** raised by PR #1064's review round 1. R-03's cascade degrades every module behind a
+`SUSPECT`/`OFFLINE` backplane "immediately, independent of its own `consecutive_failures`". As
+first implemented, nothing cascaded back: recovery was produced only by `note_module_outcome()`,
+i.e. by a module-addressed transaction concluding — and `core/` issues none of its own once a
+module's discovery and demand work are done. A module whose backplane went quiet and then came
+back was therefore left reported `NodeOffline` **indefinitely**, until the application happened to
+submit a parameter operation. Spec US5 AS5 and the story's own title ("the application always
+knows which nodes are live") are not met by that.
+
+**The tension.** R-03 says a module "recovers only when both its backplane and its own polling say
+so", which reads as forbidding a cascade back — but for a module the cascade degraded, its own
+polling never said anything bad in the first place, so there is nothing for it to retract.
+
+**What this change does.** `link::Notice::RECOVERED` for a backplane restores (and reports
+`NodeRecovered` for) exactly those modules behind it whose own `consecutive_failures` never
+reached `TRUNK_suspect_after_failures` — read as "its backplane now says so, and its own polling
+never said otherwise". A module that condemned itself answers for itself, exactly as before.
+`BUS_RECOVERED` still restores nothing: trunk §7 clears a declared bus fault on one address
+answering, which says nothing about the other fourteen, and each backplane's own `RECOVERED`
+follows for the ones that really came back.
+
+**Recommendation:** (a) adopt the above and state it in R-03 beside the cascade sentence.
+Alternatives: (b) issue a liveness re-probe (a module-addressed `GET_STATUS` or `IDENTIFY`) for
+every module in `suspect_or_worse` and recover only on its answer — strictly more honest, since it
+asks the module rather than inferring, and strictly more expensive: it is new scheduled traffic in
+a superframe plan whose budget FR-004/FR-005 already bound, and it needs a rate no document gives.
+(c) leave the module unreachable until the application asks — rejected: it makes the lifecycle
+stream's accuracy depend on application traffic, which is the opposite of US5. (b) is the one to
+revisit if a module-addressed health poll is ever added; it would subsume this rule entirely.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#713, #714, PR #1064 review round 1, `tasks.md` T042/T043, spec US5 AS5 / FR-022,
+`docs/trunk-link-layer.md` §7, `CoreEngine::restore_nodes_behind()`.
+
+## 2026-12-19 — T043 (#714), review round 1: liveness events for a node no presence event ever announced
+
+**Context:** raised by PR #1064's review round 1 (both reviewers; one routed it blocking, one a
+follow-up). As first implemented, derived module liveness was applied to every `in_use` node,
+which includes the discovery `IDENTIFY`/`READ_DESC` issued **before** `NodeDiscovered` is ever
+delivered. A slot reported occupied whose module never answers — the shape
+`tests/unit/test_core_discovery.cpp`'s header note 1 scripts, a backplane answering
+`ERR_UNKNOWN_TARGET` for its slot for ever — therefore produced `NodeSuspect`, and after the
+dwell `NodeOffline`, for a node id the application had never been told existed.
+
+**The gap.** Spec US5 AS4 is scoped to "an **enrolled** module" and AS1 makes `NodeDiscovered` the
+first thing an application hears about a node, but `data-model.md` §7 does not state an ordering
+between the presence kinds and the health kinds, so neither reading is written down.
+
+**What this change does.** Both liveness paths — `note_module_outcome()` from a concluded
+transaction and `degrade_nodes_behind()` from a backplane notice — skip a node that is not
+`DiscoveryState::Discovered`. Discovery retries for such a slot are untouched; they are simply not
+liveness evidence. The effect is that no health event can precede the presence event for its node.
+
+**Recommendation:** (a) adopt it and state in `data-model.md` §7 that a health kind is delivered
+only for a node already announced by `NodeDiscovered`/`NodeRediscovered`. Alternatives: (b) report
+liveness for an undiscovered slot as well and state in §7 that health events may precede presence
+events — defensible (an application arguably wants to know a slot is occupied but dead), but it
+needs its own kind or its own presence event first, since `NodeSuspect` for an id the application
+cannot name is not actionable; (c) deliver a presence event at slot-occupancy time instead, which
+US5 AS1 explicitly rejects ("fully identified and described"). (a) now; (b) is the one to revisit
+if an operator-facing "occupied but never answered" signal is ever wanted, which is closer to F5's
+CLI story than to this one.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/data-model.md` §7
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#714, PR #1064 review round 1, `tasks.md` T043, spec US5 AS1/AS4 / FR-017 / FR-022,
+`tests/unit/test_core_discovery.cpp` header note 1.
+
+## 2026-12-20 — T042/T043 (#712), review round 3: what an UNANSWERED module-addressed transaction proves, and whether the cascade's restore clears the module's own run
+
+**Context:** raised by PR #1064's round-3 reviewers as two findings with one root. Both concern
+`NodeRecord::consecutive_failures` — the run of failed module-addressed transactions
+`restore_nodes_behind()` reads to tell a module the cascade degraded from one that condemned
+itself. Appended beside the 2026-12-19 T042/T043 entry above, whose ruling is still pending and
+which this entry does not reopen.
+
+**The two findings.** (1) An unanswered module-addressed transaction was classified
+`ModuleEvidence::Unreachable`, so a backplane's own L2 silence advanced the counters of the
+modules behind it; three parameter operations across one trunk outage therefore disqualified a
+module from the restore and left it reported `NodeOffline` indefinitely. (2) The restore cleared
+the run (`consecutive_failures = 0`), so a module answering trunk §8's "a slot with no live
+module" for ever was reported `NodeRecovered` once per backplane flap and `NodeOffline` never —
+trunk §7 makes a marginal backplane flap, and each flap wiped the evidence.
+
+**The gap.** `docs/trunk-link-layer.md` §8 says what a backplane MUST answer for a slot it cannot
+reach (`ERR_BUSY`, or `ERR_UNKNOWN_TARGET` for a slot with no live module) and §5 keeps modules
+off the trunk entirely, so a bridged transaction answered by nothing at all is the backplane
+failing. No document says so in those words, and none says whether a module the cascade reports
+live is owed a fresh run of §7's three failures.
+
+**What this change does.** (1) An unanswered module-addressed transaction is `Inconclusive`:
+`health_.on_result()` has already charged that failure to the trunk address, where it counts
+towards the backplane's own `SUSPECT`, and charging it again to the module makes one failure
+condemn two parties. The counter therefore holds the module's own polling and nothing else.
+(2) The restore leaves the counter alone. The module has answered nothing, so it has earned no
+reset; the part-finished run is the evidence the next episode needs. The cost is stated: a module
+whose run was part-finished when its backplane blipped is re-condemned after the remainder of §7's
+three failures rather than after a fresh three — the lesser error, since those remaining failures
+are its own and nothing has retracted them.
+
+**Recommendation:** (a) adopt both and state in R-03 that only an ANSWER bridged back from a slot
+is evidence about that slot, in either direction. Alternatives for (2): (b) clear the run on
+restore — rejected, demonstrated to make a permanently dead module unreportable; (c) keep the run
+but re-report `NodeSuspect` on restore when it is already part-finished — rejected as noise, since
+the module's own next failure reports it anyway. If the 2026-12-19 entry's alternative (b) (a
+module-addressed liveness re-probe) is ever ruled in it subsumes (2) entirely: the restore would
+then rest on an answer and the Alive path's reset would be the only one.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+(Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
+#713, #714, PR #1064 review round 3 and red team round 3 (ATK-2/ATK-8), the 2026-12-19
+T042/T043 entry above, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §5/§7/§8,
+`CoreEngine::complete_request()` and `CoreEngine::restore_nodes_behind()`.
+
+## 2026-12-20 — T042/T043 (#712), red team round 4: an unanswered bridged transaction belongs to the slot when the BRIDGE's own answers bracket it
+
+**Supersedes** part (1) of the 2026-12-20 "what an UNANSWERED module-addressed transaction proves"
+entry above (red team round 4 on PR #1064); part (2) of that entry — the restore leaving
+`consecutive_failures` alone — is unchanged and is not reopened here. Appended, never edited: the
+superseded reading stays as the record of what round 3 decided and why.
+
+**What round 3's reading cost, which round 3 did not state.** "An unanswered module-addressed
+transaction is `Inconclusive`, because `health_.on_result()` has already charged it to the trunk
+address" is true of the charge being MADE and false of it SURVIVING. `link::HealthTracker` declares
+on three CONSECUTIVE failures and any `ok` resets the run (`link/health.cpp`, trunk §7), so a
+backplane that keeps answering its own status polls and answers nothing at all for its slot has that
+charge wiped every superframe, while the module's own counter — after round 3 — never advanced at
+all. Measured on the production path: 4782 module-addressed transactions observed to go unanswered,
+across 20× the OFFLINE dwell, produced no `BackplaneSuspect`, no `NodeSuspect` and no `NodeOffline`,
+with `consecutive_failures` at 0 (red team round 4, ATK-A; the same through the application's own
+`GET_PARAM` traffic, ATK-B). The module is reported live for ever, which leaves spec US5 AS4 ("the
+application is told of each transition") unmet in a reachable configuration. Round 3 was right that
+charging one silence to two parties is wrong; charging it to neither is the opposite error.
+
+**The gap, restated.** `docs/trunk-link-layer.md` §8 fixes what a working bridge MUST answer for a
+slot it cannot reach and forbids it to stall the trunk; §5 keeps modules off the trunk. Neither
+section says which party owns a bridged transaction that nothing answered — and the host's own
+observation is that it depends on whether the bridge was answering for itself at the time, which no
+document discusses.
+
+**What this change does.** A module-addressed transaction that nothing answered is classified
+`Inconclusive` and DEFERRED, not discarded. It becomes that module's failure only when the
+backplane's own answers BRACKET it: its last own-behalf transaction (status poll, slot map or
+enrolment probe) had answered when the silence occurred, and its next own-behalf transaction answers
+too (`BackplaneRecord::own_transaction_answered`, `NodeRecord::silence_unattributed`,
+`CoreEngine::settle_bridged_silence()`). Inside that bracket trunk §8 leaves nothing else it can be:
+a bridge that demonstrably answers for itself and still produces nothing for its slot has a slot
+that produced nothing to bridge. A silence with a failure of the backplane's own on either side
+stays with the trunk address, where the tracker's run really is accumulating — so round 3's finding
+(a trunk outage's silence condemning the modules behind it and disqualifying them from the restore)
+stays closed.
+
+**The cost of THIS reading, stated.** (i) At most one silence is remembered per bracket window: a
+second unanswered transaction of the same module before its backplane's next own-behalf outcome is
+folded into the first. It under-charges, never over-charges, and on a rig polled once per superframe
+(FR-002) every silence gets a window of its own. (ii) The first unanswered bridged transaction of a
+trunk outage, if it concludes before any own-behalf transaction of that outage, does set the flag —
+and is then dropped by the failing poll that follows, which is why the round-3 case still asserts a
+counter of exactly 0 across the outage. (iii) A bridge that answers for itself but never for a
+healthy module is charged to the module rather than to itself; the host cannot distinguish those
+two, §8 makes it the bridge's obligation either way, and a module nothing can reach is unreachable
+to the application whichever party is at fault.
+
+**Recommendation:** (a) adopt, and amend R-03 to say that a bridged transaction NOTHING answered is
+evidence about the slot exactly when the backplane's own answers bracket it and about the trunk
+address otherwise — replacing the "only an ANSWER bridged back from a slot is evidence" wording the
+superseded entry proposed, which this round shows is too strong. Alternatives: (b) charge every
+unanswered bridged transaction to the module unconditionally — rejected, it is round 3's finding;
+(c) leave it charged to neither and add an engine-issued liveness re-probe for a module with no
+recent evidence (the 2026-12-19 T042/T043 entry's alternative (b)) — not rejected, and strictly
+better if ruled in, but it is new scheduled traffic and a spec question (FR-002 polls backplanes
+only), so it is not taken unattended here.
+
+**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03 and
+the matching §7 wording in `quickstart.md` (Spec Kit artefacts; agents do not edit them outside the
+Spec Kit workflow). **Related:** #712, #713, #714, PR #1064 red team round 4 (ATK-A/ATK-B), the
+superseded 2026-12-20 entry and the 2026-12-19 T042/T043 entry above, spec US5 AS4/AS5 / FR-022,
+`docs/trunk-link-layer.md` §5/§7/§8, `CoreEngine::complete_request()` and
+`CoreEngine::settle_bridged_silence()`.
