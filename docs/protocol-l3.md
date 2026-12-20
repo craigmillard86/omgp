@@ -138,7 +138,7 @@ Maximum descriptor size v1: 2048 bytes. Chunk size ≤ 28 bytes on the module bu
 **Host admission rules** *(Amended 2026-09-06, #110 F7(4) and F8)*:
 
 - **Referential integrity.** Before admitting a descriptor the host runs a second pass over it and rejects one in which a `PARAM_ENUM` names a `param_id` no `PARAM` declares, or a `PARAM` is scoped to a channel no `CHANNEL.index` declares. This pass is deliberately outside the streaming validator, which is single-pass with O(1) memory and cannot see a cross-record reference.
-- **Read budget.** The host has a fixed attempt budget per descriptor read. When it is exhausted the node enters a `descriptor-unreadable` state, is reported, and is not read again until it is physically re-attached: the host performs one full read per physical attach. A `desc_crc` that changes without a re-insertion is itself a fault signal, not a cue to re-read. The budget is a limit symbol still to be added to `protocol/omgp-protocol.yaml` (#1128); no value is implied here.
+- **Read budget.** The host has a fixed attempt budget per descriptor read. When it is exhausted the node enters a `descriptor-unreadable` state, is reported, and is not read again until it is physically re-attached: the host performs one full read per physical attach. A `desc_crc` that changes without a re-insertion is itself a fault signal, not a cue to re-read. The budget is `limits.desc_read_attempt_budget` (128 `READ_DESC` requests per read: a full 2048-byte descriptor needs 37 at the largest trunk chunk and 74 at the module-bus chunk size, so 128 leaves margin for retries) *(value ruled 2026-12-20, #1128)*.
 
 ### 4.1 Record types
 
