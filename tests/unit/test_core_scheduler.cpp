@@ -1982,6 +1982,13 @@ TEST_CASE("FR-005/FR-027/R-11: a descriptor chunk is admitted as a superframe's 
     // R-11's fixed bound, argued at :375 alone) leaves every other assertion in this file
     // satisfied. Raised as red-team finding 1 on #1076, round 3.
     //
+    // Not the only oracle for it, and that is recorded rather than glossed: the same one-ring
+    // mutant also fails `issue_demand: an item the budget cannot admit is held at the head and
+    // issued once it can be` (tests/unit/test_core_discovery.cpp:3200), which asserts the
+    // admission with `demand_issued_` already true against a STIPULATED `remaining_us`. What
+    // this case adds is the same property through a REAL superframe, at a cost the rig measured
+    // for itself, in the file whose T031 block above makes the claim.
+    //
     // The observation, as in the event case: under R-11's original fixed worst-case bound
     // `admit_demand()` collapses to `!demand_issued_` for every reachable `remaining_us` (see the
     // "WHAT A REFUSAL CASE CANNOT SHOW" note above), so NO superframe can carry a second demand
