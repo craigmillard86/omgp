@@ -159,6 +159,16 @@ uint64_t byte_us() {
     return omgp::link::byte_time_us(omgp::TRUNK_bit_rate);
 }
 
+// data-model.md §9 / R-11: the conservative seed `cost_estimate()` falls back to for a target
+// never yet measured, and R-11's ORIGINAL standing rule before FR-027 demoted it to a seed —
+// restated from the generated timing symbols (CLAUDE.md rule 4), never from a literal. This is
+// not an assertion about the engine's behaviour; it is the premise one case below needs in order
+// to discriminate anything at all, so that case asserts the comparison rather than assuming it.
+uint64_t worst_case_seed_us() {
+    const uint64_t frame_us = static_cast<uint64_t>(omgp::link::kMaxWire) * byte_us();
+    return 2u * frame_us + omgp::TRUNK_T_turn_min_us + omgp::TRUNK_T_gap_us;
+}
+
 // --- the transcript (T023): what the trunk was asked to carry, in order --------------------------
 
 struct Transcript {
@@ -1722,19 +1732,35 @@ TEST_CASE("AS3/FR-020: a concurrent event burst drains ahead of a parameter burs
 //     case) or asserts only the ORDER the three rings are served in (the R-07 case). An engine
 //     that costed a chunk item at zero, or skipped `admit_demand()` for the chunk ring alone,
 //     passes every one of them.
-//   * the event ring's admission against the TARGET'S OWN estimate. `FR-004/FR-005: one
-//     superframe admits ONE demand item...` already shows the event ring is metered at all — it
-//     fails if an event item costs nothing — but it is equally satisfied by a per-item constant,
-//     which research.md R-11 names as its explicitly rejected alternative.
+//   * the event ring's admission and carry-over against the TARGET'S OWN estimate, in the one
+//     direction a refusal case can see: an item whose own cost exceeds what is left is refused
+//     and keeps its place.
 //   * that the meter is ONE meter: reset once per superframe plan and only ever debited inside
 //     it, however many KINDS of demand traffic that superframe served.
+//   * that the estimate is per-target at all rather than R-11's original fixed worst-case bound
+//     — which, and this is the point of the fourth case, NO refusal case can show. See the
+//     "WHAT A REFUSAL CASE CANNOT SHOW" note below.
 //
-// The estimate used below is the target's own `last_measured_duration_us` (FR-027's correction to
-// R-11's worst-case seed), set directly through the seam. A measurement of several periods is not
-// reachable through MockL3Node — `set_answer_delay` is bounded by `TRUNK_T_resp_us` or the answer
-// stops ARRIVING — so the cost is stipulated and these are oracles for the ADMISSION RULE, not
-// for the measurement, which `SC-007/FR-027/FR-028: a backplane whose answers cost several times
-// an honest poll` owns.
+// The estimate used by the two refusal cases is the target's own `last_measured_duration_us`
+// (FR-027's correction to R-11's worst-case seed), set directly through the seam. A measurement of
+// several periods is not reachable through MockL3Node — `set_answer_delay` is bounded by
+// `TRUNK_T_resp_us` or the answer stops ARRIVING — so the cost is stipulated and those are oracles
+// for the ADMISSION RULE, not for the measurement, which `SC-007/FR-027/FR-028: a backplane whose
+// answers cost several times an honest poll` owns.
+//
+// WHAT A REFUSAL CASE CANNOT SHOW (red-team on #1076, finding 1 — CORRECTED HERE, and recorded
+// because the earlier wording of this block and of the event case claimed the opposite).
+// `cost_estimate(0)` — R-11's original fixed worst-case bound, which FR-027 demoted to a seed —
+// is `2 * kMaxWire * byte_time_us(TRUNK_bit_rate) + T_turn_min + T_gap` = 2910 µs at the reference
+// rate, which EXCEEDS `TRUNK_T_poll_us` (2000). `budget_.remaining_us` is only ever set to
+// `period_us` (core_engine.cpp:211) and decremented (:1304), so it never exceeds 2000, and under
+// that constant `admit_demand(estimate)` collapses to `!demand_issued_` for every reachable state.
+// An expensive target stipulated at several periods is refused identically under both costings:
+// 2910 and 8000 are on the SAME side of every value `remaining_us` can take, so no assertion in a
+// refusal case can tell them apart. The direction that CAN is the opposite one — a cheap target's
+// item admitted as a superframe's SECOND demand item, which the fixed constant forbids outright —
+// and `FR-027/R-11: a second demand item is admitted on its OWN measured cost` below is the case
+// that asserts it.
 
 TEST_CASE("FR-005/FR-027/R-11: a descriptor-chunk item whose target's own cost will not fit is "
           "carried over by identity, never issued alongside another demand item "
@@ -1789,10 +1815,11 @@ TEST_CASE("FR-005/FR-027/R-11: a descriptor-chunk item whose target's own cost w
     SECTION("and it is reconsidered in a later superframe, as that superframe's FIRST demand "
             "item") {
         // It IS eventually issued — the first-item exception exists so a target nothing can
-        // afford does not livelock the rig. The property the per-target estimate buys is the
-        // narrower one asserted here, and it is the one a per-item constant loses: such a chunk
-        // is never the SECOND demand item of a superframe, so it can never be issued alongside
-        // another.
+        // afford does not livelock the rig. The property asserted here is the narrower one the
+        // budget buys for an UNAFFORDABLE item: such a chunk is never the SECOND demand item of a
+        // superframe, so it can never be issued alongside another. This does NOT discriminate
+        // R-11's fixed worst-case constant, which forbids a second item of any cost — see the
+        // "WHAT A REFUSAL CASE CANNOT SHOW" note above.
         const size_t before = rig.transcript().count(omgp::OP_READ_DESC);
         rig.run_until([&] { return rig.transcript().count(omgp::OP_READ_DESC) > before; }, 20u);
         bool saw_ruinous = false;
@@ -1817,12 +1844,15 @@ TEST_CASE("FR-005/FR-027/R-11: a descriptor-chunk item whose target's own cost w
     }
 }
 
-TEST_CASE("FR-005/FR-027/R-11: an event-drain item is costed at its own target's estimate, not at "
-          "a per-item constant [scheduler][us2]") {
-    // The event ring's half of the case above, in the shape that discriminates R-11's rejected
-    // alternative: with a constant per-item cost the two items below are indistinguishable and
-    // both go out in whichever superframe the budget can take two; with the target's own
-    // estimate, the expensive one is never the second item of any superframe.
+TEST_CASE("FR-005/FR-027: an event-drain item whose target's own cost will not fit is refused for "
+          "that superframe and left at the HEAD of its ring [scheduler][us2]") {
+    // The event ring's half of the case above: the expensive item is refused while the cheap one
+    // in front of it goes out, is not dropped, and is not rotated behind items queued after it.
+    // It does NOT establish that the cost consulted is per-target rather than R-11's fixed
+    // worst-case constant — 2910 µs and the 8000 µs stipulated below are on the same side of
+    // every value `remaining_us` can take, so both costings refuse this item identically. That
+    // separation needs the opposite direction and is asserted by `FR-027/R-11: a second demand
+    // item is admitted on its OWN measured cost` below ("WHAT A REFUSAL CASE CANNOT SHOW").
     Rig rig;
     bring_up_rig(rig);
     const std::vector<uint8_t> ids = rig.discovered_ids();
@@ -1876,6 +1906,63 @@ TEST_CASE("FR-005/FR-027/R-11: an event-drain item is costed at its own target's
     }
 }
 
+TEST_CASE("FR-027/R-11: a second demand item is admitted on its OWN measured cost, which R-11's "
+          "original fixed worst-case bound can never be [scheduler][us2]") {
+    // The direction no refusal case in this file can see, and the only one that separates FR-027's
+    // per-target measurement from the fixed worst-case bound it replaced (red-team on #1076,
+    // finding 1). Premise, asserted and not assumed: that constant exceeds a whole period, and
+    // `remaining_us` never exceeds the period (set to `period_us` at core_engine.cpp:211,
+    // decremented at :1304, no other writer), so under constant costing `admit_demand()` is
+    // identically `!demand_issued_` and NO superframe can carry a second demand item — whatever
+    // that item costs. So a cheap item going out as a superframe's SECOND demand item is exactly
+    // the observation the constant forbids and the per-target measurement permits.
+    REQUIRE(worst_case_seed_us() > omgp::TRUNK_T_poll_us); // else this case discriminates nothing
+
+    Rig rig;
+    bring_up_rig(rig);
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    const uint8_t first_node = ids[0], second_node = ids[1];
+    // Both answered through bring-up, so each carries its OWN honest measurement — not a number
+    // stipulated through the seam — and each is well inside a period. Two items for two distinct
+    // nodes, so FR-025's K=1 is not what is being tested around.
+    const uint64_t second_cost = Bk::node(rig.engine(), second_node).last_measured_duration_us;
+    REQUIRE(Bk::node(rig.engine(), first_node).last_measured_duration_us > 0u);
+    REQUIRE(second_cost > 0u);
+    CHECK(second_cost < omgp::TRUNK_T_poll_us);
+    CHECK(second_cost < worst_case_seed_us()); // an honest cost IS cheaper than the seed
+
+    REQUIRE(Bk::push_event(rig.engine(), first_node));
+    REQUIRE(Bk::push_event(rig.engine(), second_node));
+    rig.run_until([&] { return Bk::event_queued(rig.engine()) == 0u; }, 20u);
+
+    // Some superframe carried BOTH nodes' GET_EVENT. Keyed to the two node ids and not to a count,
+    // so bring-up's own traffic (which contains no GET_EVENT at all) cannot satisfy it, and a
+    // second item served in the NEXT superframe cannot either.
+    bool both_in_one_superframe = false;
+    uint32_t shared = 0;
+    for (const TranscriptEntry& e : rig.transcript().lines) {
+        if (e.opcode != omgp::OP_GET_EVENT || e.node_id != first_node) {
+            continue;
+        }
+        for (const TranscriptEntry& d : rig.transcript().entries_in(e.superframe)) {
+            if (d.opcode == omgp::OP_GET_EVENT && d.node_id == second_node) {
+                both_in_one_superframe = true;
+                shared = e.superframe;
+            }
+        }
+    }
+    INFO("second target's own measured cost " << second_cost << " us, R-11's fixed bound "
+                                              << worst_case_seed_us() << " us, period "
+                                              << omgp::TRUNK_T_poll_us << " us");
+    CHECK(both_in_one_superframe);
+    // And that superframe stayed inside the period it was admitted against: admitting a second
+    // item on its own cost is not the same as admitting it for free (FR-005).
+    if (both_in_one_superframe) {
+        INFO("shared superframe " << shared);
+        CHECK(Bk::budget(rig.engine()).remaining_us <= omgp::TRUNK_T_poll_us);
+    }
+}
+
 TEST_CASE("data-model.md §9: the budget is ONE meter across all three demand kinds — reset once "
           "per superframe and only ever debited within it [scheduler][us2]") {
     // The "one shared meter" half of T031: a second reset point, or a per-kind meter, is exactly
@@ -1891,6 +1978,15 @@ TEST_CASE("data-model.md §9: the budget is ONE meter across all three demand ki
     Bk::node(rig.engine(), desc_node).discovery = DiscoveryState::ReadingDescriptor;
     REQUIRE(Bk::push_desc(rig.engine(), desc_node, 0));
     REQUIRE(Bk::push_event(rig.engine(), event_node));
+
+    // Where the walk's own traffic starts in the transcript. Everything before this index is
+    // bring_up_rig()'s — 12 modules reached Discovered, each through at least one READ_DESC — so
+    // a whole-transcript count of READ_DESC reads >= 1 whether or not THIS walk ever served the
+    // chunk pushed above, and would be satisfied by the drop path (core_engine.cpp:344-372 drops
+    // a chunk item whose node left ReadingDescriptor or stalled, issuing nothing). The three
+    // guards below are therefore taken over the walk's window AND keyed to the node whose item
+    // was pushed, which is the only form that means "this walk served this kind".
+    const size_t line_begin = rig.transcript().lines.size();
 
     uint32_t sf = Bk::superframe(rig.engine());
     uint64_t last_remaining = Bk::budget(rig.engine()).remaining_us;
@@ -1919,8 +2015,18 @@ TEST_CASE("data-model.md §9: the budget is ONE meter across all three demand ki
     CHECK(Bk::desc_queued(rig.engine()) == 0u);
     CHECK(Bk::param_queued(rig.engine()) == 0u);
     CHECK(samples > 0u); // and the within-superframe check was reached
-    CHECK(rig.transcript().count(omgp::OP_GET_EVENT) > 0u);
-    CHECK(rig.transcript().count(omgp::OP_READ_DESC) > 0u);
+    // Each kind was ISSUED inside the walk, for the node whose item was pushed — not merely
+    // absent from its ring by the time the walk stopped (see line_begin above).
+    bool served_event = false, served_desc = false, served_param = false;
+    for (size_t i = line_begin; i < rig.transcript().lines.size(); ++i) {
+        const TranscriptEntry& e = rig.transcript().lines[i];
+        served_event = served_event || (e.opcode == omgp::OP_GET_EVENT && e.node_id == event_node);
+        served_desc = served_desc || (e.opcode == omgp::OP_READ_DESC && e.node_id == desc_node);
+        served_param = served_param || (is_param_op(e.opcode) && e.node_id == param_node);
+    }
+    CHECK(served_event);
+    CHECK(served_desc);
+    CHECK(served_param);
 }
 
 TEST_CASE("FR-027/data-model.md §9: a descriptor chunk DEBITS the shared budget by its own "
