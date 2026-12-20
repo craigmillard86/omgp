@@ -123,6 +123,9 @@ omgp_add_catch_test(test_core_scheduler tests/unit/test_core_scheduler.cpp)
 omgp_add_catch_test(test_core_events tests/unit/test_core_events.cpp)
 # Presence, derived module liveness and forwarded backplane/bus health (spec 003 T041-T043).
 omgp_add_catch_test(test_core_lifecycle tests/unit/test_core_lifecycle.cpp)
+# Accept-then-settle SELECT_CHANNEL, the descriptor-declared settle timeout and CHANNEL_SETTLED
+# handling (spec 003 T033-T036, User Story 3).
+omgp_add_catch_test(test_core_channel tests/unit/test_core_channel.cpp)
 
 # --- host-only tools ---
 add_executable(crc_helper tools/crc_helper.cpp)
