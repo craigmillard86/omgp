@@ -252,6 +252,39 @@ unit_sources_plain() {
 # (test_link_interfaces, 6 checks) leaves 6831185, below the floor — demonstrated by that
 # arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
 # 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
+# 6831186 HELD, not raised, at the T040/#711 US4 checkpoint of feature 003 (2026-12-20): there
+# was nothing to raise it by. stage_unit printed `unit: executed 6831191 check(s) (ctest path)`
+# over `unit: verified 30 test binaries` — the same total, over the same 30 binaries, that the
+# T037 entry above records — so total-5 is the value already set, and the ratchet's "never
+# lowered" direction leaves it alone. This entry exists so the next reader does not conclude the
+# checkpoint skipped its measurement.
+# Why the delta is zero, and why that is not a measurement accident (rule 11): the ONLY change
+# between 87577cc (the commit that set 6831186) and this checkpoint's base is 46 lines of prose
+# in specs/003-host-core-engine/tasks.md — `git diff --name-status 87577cc..HEAD` names that one
+# file, and `git diff 87577cc..HEAD -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/`
+# is EMPTY. Every input to every binary is byte-identical, so the count is unchanged BY
+# CONSTRUCTION; the run above is confirmation, not the argument. Per binary it also closes
+# exactly: the 29 Catch2 binaries' "All tests passed (N assertions...)" lines sum to 6831183 and
+# test_smoke prints EXECUTED: 8 (demonstrated: this run's build/native/Testing/Temporary/
+# LastTest.log), and all 14 figures that any entry above records match byte-for-byte
+# (test_core_events 1847534, test_core_lifecycle 2424761, test_core_channel 213823,
+# test_core_discovery 1069734, test_core_scheduler 573884, test_core_params 84604,
+# test_core_callback_queue 2411, test_core_types 897, test_link_master 313287, test_mock_wire
+# 6372, test_link_loop 6145, test_link_busfault 833, test_mock_l3_node 3168,
+# test_link_interfaces 6).
+# What that means for the SC-009-style "sum of what this story added" reading: it fails here, as
+# it did at 002's T050/#68 and at T032/#703. US4's own suite (test_core_events, 1847534 checks,
+# 29 cases) was already inside 6617363 — it landed on main via PR #952 (T038/#709 write-first,
+# T039/#710 implementation) BEFORE the US2 checkpoint measured, which the T032 entry above
+# already states in as many words. So US4's checks were ratcheted in two checkpoints early and
+# this one has an empty delta. Recorded rather than smoothed, and raised as a question about the
+# criterion in docs/OPEN-QUESTIONS.md, 2026-12-20, "T040 (#711): a checkpoint's
+# `UNIT_TEST_FLOOR` clause can have nothing left to raise".
+# The gate is still live at this value, by the falsifier the working agreements ask for: at
+# UNIT_TEST_FLOOR=6831192, one above the total, stage_unit exits 1 with "executed check count
+# (6831191) below floor (6831192)" while all 30 binaries still report Passed (demonstrated — that
+# run was taken on this branch and the constant reverted in the same session, so the green run
+# certified for T040 is evidence about the NUMBER and not only about the tests).
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
 UNIT_TEST_FLOOR=6831186

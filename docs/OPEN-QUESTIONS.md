@@ -7692,6 +7692,67 @@ measured from the wire. **Supersedes:** none. **Related:** #705, #706, PR #1085 
 
 ---
 
+## 2026-12-20 — T040 (#711): a checkpoint's `UNIT_TEST_FLOOR` clause can have nothing left to raise
+
+**Context.** Every phase checkpoint in `specs/003-host-core-engine/tasks.md` (T024, T032, T037,
+T040, T044, T049) carries the clause "raise `UNIT_TEST_FLOOR`", and `docs/ADDING-AN-OPCODE.md` §6
+states the convention as "raise it to the new executed count minus slack, never lower it". At the
+T040/#711 US4 checkpoint that clause had an empty delta. `stage_unit` printed
+`unit: executed 6831191 check(s) (ctest path)` over 30 binaries — the same total over the same
+binaries that the T037/#708 raise already measured — so the floor is already at total − 5 and the
+only honest action was to leave it at `6831186`.
+
+**Cause, demonstrated.** Dispatch order, not a gap in US4's tests. `tests/unit/test_core_events.cpp`
+(1847534 checks, 29 cases) landed on `main` via PR #952 — T038/#709 write-first, T039/#710
+implementation — *before* the US2 checkpoint (T032/#703) took its measurement, so US4's checks were
+ratcheted in two checkpoints early; the T032 entry in `pipeline.sh` records exactly that
+("two of its four new binaries … are US4's and US5's write-first suites, which landed on main ahead
+of this checkpoint"). Between `87577cc`, the commit that set 6831186, and T040's base,
+`git diff --name-status 87577cc..HEAD` names one file — 46 lines of prose in this feature's
+`tasks.md` — and `git diff 87577cc..HEAD -- tests/ core/ link/ l3/ CMakeLists.txt protocol/ tools/`
+is empty, so the count is unchanged *by construction* and the measurement only confirms it.
+
+**Why this is the same shape as the 2026-09-12 mutation ruling.** That ruling held that a checkpoint
+"must not demand diff-scoped mutation evidence from a diff that contains no in-scope source, because
+the only run it can produce is vacuous", and located the defect in the criterion rather than in the
+PR. A floor-raise clause on a checkpoint whose base is byte-identical to the previous checkpoint's
+is the same vacuity in the other gate: there is no number to move, and an agent asked to "raise" it
+has exactly two outs — report the clause discharged with no change (what T040 did, with the
+evidence above and the one-above-total falsifier to show the gate is still live), or manufacture a
+raise, which means shaving the documented slack. The second is the hazard worth naming: `6831187`
+through `6831191` are all "raises" that pass today and are all a silent narrowing of the margin the
+slack rule exists to hold. Nothing in `pipeline.sh` or `ADDING-AN-OPCODE.md` currently forbids it.
+
+**Question.** Should a checkpoint whose executed-check total is unchanged record that as a
+*discharged* clause, and should the slack ever be narrowed to produce a nominal raise?
+
+**Options.** (a) Restate the clause in `ADDING-AN-OPCODE.md` §6 and in the checkpoint task lines as
+"**re-measure** `UNIT_TEST_FLOOR` and raise it to the new total minus slack **if the total moved**",
+making the no-op outcome a first-class pass and the slack explicitly not a source of raises — the
+slack's definition is unchanged, only the direction to the reader. (b) Leave the wording and rely on
+each checkpoint's note, as T040 did; costs the next agent the same re-derivation and leaves the
+shave-the-slack route unnamed. (c) Add a mechanical guard — `stage_unit` fails when
+`UNIT_TEST_FLOOR` is within 5 of the total but not equal to total − 5 — which catches the shave but
+is a new gate on an owner-gated constant and would need its own ruling. (d) Sequence the backlog so
+a story's write-first suite cannot merge before the preceding checkpoint measures; that is a
+dispatch-ordering change, far wider than this clause, and it does not help the five raises already
+taken.
+
+**Recommended:** (a), and explicitly not (b). (c) is defensible but is a second gate for a failure
+mode that (a) makes unattractive; (d) is out of proportion. No option here touches the floor's
+current value, the slack, or any test.
+
+**Ruling:** pending — human (`pipeline.sh` is a GOVERNANCE §3 T2 trigger and CODEOWNERS-owned under
+"Tier 2 — toolchain pinning & pipeline definition"; `docs/ADDING-AN-OPCODE.md` §6 is the convention
+this would reword, and an agent does not reword a convention it executes).
+
+**Amends:** none. **Supersedes:** none. **Related:** #711, #708, #703, #402 (a `mutate` stage), #146,
+the 2026-09-12 entry "T040's 'local mutation run': an empty diff scope discharges it, and the
+criterion is the defect" (the same shape in the mutation gate), `pipeline.sh`'s `UNIT_TEST_FLOOR`
+comment block, `docs/ADDING-AN-OPCODE.md` §6, `specs/003-host-core-engine/tasks.md` T040.
+
+---
+
 ## 2026-12-20 — #1098 split: the model pin is made falsifiable now; moving agent-dispatch to claude-opus-5-5 is human-push work
 
 **Context.** #1098 asks for one loop — the `implement` job of `.github/workflows/agent-dispatch.yml`,
