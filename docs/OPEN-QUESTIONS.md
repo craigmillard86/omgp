@@ -7689,3 +7689,61 @@ reading that a descriptor with no `SWITCHING` record reads as `settle_ms` 0 stil
 measured from the wire. **Supersedes:** none. **Related:** #705, #706, PR #1085 review round 2,
 `docs/protocol-l3.md` §3.2, spec FR-011/FR-012/FR-013, `CoreEngine::select_channel()`,
 `CoreEngine::drain_channel_switches()`, `CoreEngine::tick_switch_timeouts()`.
+
+## 2026-12-20 — T034 (#706), red team round 4 on PR #1085: the channel ring's position DOES starve the three rings behind it, and now carries FR-020's own floor
+
+**Context.** The 2026-12-20 "the shapes User Story 3 needed" entry above, item 3, said the channel
+ring is drained ahead of all three of R-07's rings and labelled the cannot-starve half **proved by
+construction** from "one item per node, nothing re-queues it, no re-issue policy". That label was
+**false**, and the entry is corrected here rather than edited.
+
+The engine does not re-queue the item; the **application** does. `select_channel()` becomes
+admissible again the moment the switch clears, and for a module declaring `settle_ms` 0
+(`protocol-l3` §3.2's "instant DSP module") or carrying no `SWITCHING` record — which the entry
+above reads as 0 — the switch is reported at the superframe after it reaches the wire, so one node
+is enough to keep one item in this ring for ever. Being drained first is a strict priority, so that
+one node then takes the demand slot of every superframe: **MEASURED at 600 of 600 superframes, with
+one IDENTIFY and no GET_EVENT in any of them, and discovery frozen at one of two modules**
+(`tests/unit/test_core_channel.cpp`, `US1 AS3/FR-020: an application re-requesting a switch EVERY
+superframe …`, red before the fix, with its own control reaching discovery in 14 superframes). That
+is User Story 1 AS3's criterion broken — "does not block the discovery of any other slot or
+backplane" — and it also stops the ring a `CHANNEL_SETTLED` must arrive on for a switch to complete
+at all (`on_event_drain()`, §3.2/§3.4).
+
+**Taken here: the FR-020 floor's own shape, for this ring.** `CoreEngine::switch_floor_defers()` —
+the superframe after one whose demand slot went to a `SELECT_CHANNEL` serves R-07's three rings and
+the discovery passes FIRST, and this ring is retried at the END of `issue_demand()`'s order instead.
+Work-conserving, exactly as the event floor is: a superframe that defers the ring and then finds
+nothing else to issue serves the switch in that same superframe. The bound is therefore every second
+superframe's demand phase, which is the bound FR-020's floor already gives the event ring, and the
+position argument from the entry above survives unchanged for every superframe the floor does not
+engage in.
+
+**Options.** (a) Count a pending switch in `non_event_demand_pending()`, as the red team suggested —
+rejected: that predicate feeds the FR-020 floor, whose job is to defer the EVENT ring in favour of
+what it starves, so counting a switch there defers *events* for a switch and makes the event-ring
+half worse, not better. (b) The floor taken here. (c) Move the drain behind the three rings
+entirely — it answers the starvation and discards the latency argument of the entry above with it,
+making every switch wait behind whatever the event ring is doing. (d) Cap the ring at one issued
+switch per node per N superframes — a new policy constant with no artefact behind it, and it rations
+the honest single switch as hard as the greedy loop.
+
+**Residue, stated rather than guarded:** the floor bounds this ring's share of the demand phase; it
+does not bound an application's switch LATENCY under contention, and no case measures one. On the
+two rigs that do measure, the floor cost the application nothing at all — 14 superframes to
+discovery with 14 `SELECT_CHANNEL`s issued, against the control's own 14; and 39 `SELECT_CHANNEL`s
+with 20 `GET_EVENT`s over a 40-superframe window — because deferral reorders WITHIN a superframe
+whenever the budget admits a second item. That is those rigs' arithmetic, not a guarantee.
+
+**Recommended:** (b), as taken. Worth a ruling because "ahead of the three rings, under a floor" is
+now a scheduling policy with two parts and `data-model.md` §6 / R-07 still describe three rings and
+no floor for a fourth.
+
+**Ruling:** pending — human.
+
+**Amends:** CORRECTS item 3 of the 2026-12-20 "T034-T036 (#704-#707): the shapes User Story 3
+needed" entry above — its "proved by construction" label is withdrawn; this ring can starve the
+three and is floored instead. The rest of that entry stands. **Supersedes:** none. **Related:**
+#706, PR #1085 red-team round 4, spec FR-011/FR-020, User Story 1 AS3, `research.md` R-07,
+`data-model.md` §6, `CoreEngine::issue_demand()`, `CoreEngine::switch_floor_defers()`,
+`CoreEngine::drain_channel_switches()`.

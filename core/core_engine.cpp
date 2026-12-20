@@ -306,16 +306,28 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // spec FR-011, AHEAD of all three of R-07's rings. The position is argued at
     // drain_channel_switches()' declaration (core_engine.hpp) rather than derived from FR-020,
     // which orders only the three; the short of it is that a switch is an application request whose
-    // own FR-012 window is already running, and that this ring — one item per node, no re-queue,
-    // no re-issue — cannot hold the demand phase the way the event ring can. Before the FR-020
-    // floor is even consulted, deliberately: the floor arbitrates between the event ring and the
-    // non-event work it can starve, and a switch competes with neither.
-    const Resume switch_outcome = drain_channel_switches(now_us);
-    if (switch_outcome == Resume::Issued) {
-        return true;
-    }
-    if (switch_outcome == Resume::Refused) {
-        return false; // FR-005: the budget is spent; every unsent item carries over
+    // own FR-012 window is already running, and whose latency a player hears.
+    //
+    // UNDER A FLOOR OF ITS OWN, for the reason the FR-020 floor below exists: being first is a
+    // strict priority, and this ring CAN hold the whole demand phase. The application re-queues
+    // what the engine does not — select_channel() is admissible again the moment the switch clears,
+    // which for a settle_ms of 0 is every superframe — so one node can keep one item here for ever
+    // (red-team round 4 on PR #1085: 600 of 600 superframes, no IDENTIFY, no GET_EVENT). So the
+    // superframe after one whose demand slot went to a SELECT_CHANNEL serves the other work first
+    // when there is any, and this ring is retried at the END of the order instead (below), which
+    // bounds it at every second superframe's demand slot — FR-020's own bound for the event ring.
+    // Demonstrated by `US1 AS3/FR-020: an application re-requesting a switch EVERY superframe does
+    // not starve the discovery behind this ring` and its control; the deferral keeps nothing from
+    // the application, which that case also asserts (more than one SELECT_CHANNEL goes out).
+    const bool switch_floor = switch_floor_defers();
+    if (!switch_floor) {
+        const Resume switch_outcome = drain_channel_switches(now_us);
+        if (switch_outcome == Resume::Issued) {
+            return true;
+        }
+        if (switch_outcome == Resume::Refused) {
+            return false; // FR-005: the budget is spent; every unsent item carries over
+        }
     }
     // R-07's fixed order is event drains, then descriptor chunks, then parameter operations.
     // FR-020 itself only requires events ahead of the other two and is silent on desc-vs-param,
@@ -476,7 +488,21 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     }
     if (floor) {
         // The floor deferred the event ring and nothing else could be issued: the slot goes to it.
-        return drain_events(now_us) == Resume::Issued;
+        const Resume ev_outcome = drain_events(now_us);
+        if (ev_outcome == Resume::Issued) {
+            return true;
+        }
+        if (ev_outcome == Resume::Refused) {
+            return false;
+        }
+    }
+    // The same for the channel ring, and AFTER the deferred event ring: when both floors defer,
+    // FR-020's priority between them is the one the spec does fix. Work-conserving, exactly as the
+    // event floor is — a superframe that deferred this ring and then found nothing else to issue
+    // serves it after all, so a deferral costs the switch a superframe only when something else
+    // actually used it.
+    if (switch_floor) {
+        return drain_channel_switches(now_us) == Resume::Issued;
     }
     return false;
 }
@@ -505,6 +531,23 @@ bool CoreEngine::non_event_demand_pending() const {
 bool CoreEngine::event_floor_defers() const {
     return event_issued_superframe_ != 0u && event_issued_superframe_ + 1u == superframe_ &&
            non_event_demand_pending();
+}
+
+bool CoreEngine::switch_floor_defers() const {
+    // The FR-020 floor's shape, for the channel ring: the superframe AFTER one whose demand slot
+    // went to a SELECT_CHANNEL serves the other rings first. One superframe of deferral and no
+    // more — the marker moves only when a switch is actually ISSUED, so a ring served every second
+    // superframe is never deferred twice running.
+    //
+    // No "and other work is pending" conjunct, where event_floor_defers() has one: it would change
+    // nothing. Deferring sends this ring to the END of issue_demand()'s order, not out of the
+    // superframe, and with no other work pending there is nothing between the two positions — every
+    // other pass answers Nothing (an empty ring, and no node owed an IDENTIFY or a descriptor read,
+    // which is what "nothing pending" means), so the tail serves the switch in the same superframe.
+    // A Refused in between would skip the tail, but a refusal needs a pass with work to refuse FOR,
+    // which is the case a conjunct would have deferred anyway. ARGUED from the passes, and
+    // demonstrated in one configuration by `FR-005/FR-011: the deferral is WORK-CONSERVING ...`.
+    return switch_issued_superframe_ != 0u && switch_issued_superframe_ + 1u == superframe_;
 }
 
 CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
@@ -1103,6 +1146,12 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             node.switch_deadline_us =
                 now_us + static_cast<uint64_t>(descriptor_settle_ms(node)) * kUsPerMs;
             demand_issued_ = true; // as in the other three drains: one demand item per budget
+            // This ring's own floor anchor (switch_floor_defers()), set exactly where the event
+            // ring sets event_issued_superframe_ and for the same reason: the next superframe
+            // serves the other work first, so the demand slot cannot be taken by this ring for
+            // ever. Reading it from superframe_ keeps the transcript a pure function of the plan
+            // (FR-019/SC-001) — no wall-clock, no call count.
+            switch_issued_superframe_ = superframe_;
             return Resume::Issued;
         }
         // link::Master refused a well-formed request: the item keeps its place at the head, never

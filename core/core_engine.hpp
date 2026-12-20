@@ -404,6 +404,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Whether any demand work other than an event drain is waiting: a descriptor chunk, a
     // parameter operation, or a node still owed IDENTIFY or a descriptor read.
     bool non_event_demand_pending() const;
+    // The SAME floor for the channel-switch ring, which issue_demand() serves ahead of all three of
+    // R-07's rings: whether this superframe's demand phase must serve those rings first. True when
+    // the previous superframe's demand slot went to a SELECT_CHANNEL — see drain_channel_switches()
+    // for why this ring needs a floor of its own, and the definition for why it carries no "and
+    // other work is pending" conjunct where event_floor_defers() does.
+    bool switch_floor_defers() const;
     // spec FR-026: records one drained event's answer against this node's run of consecutive
     // "more" answers (`more` = remaining_count > 0) and raises LifecycleKind::NodeEventFault on the
     // answer that makes the run kEventRunFaultThreshold long. An answer that is not "more" resets
@@ -651,14 +657,27 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // argued and not derived. A switch is a direct application request whose latency a player
     // hears (docs/omgp-spec-v0.7.md §7's mute/switch/settle/un-mute sequence runs with the path
     // muted) and whose window is already being spent by FR-012's deadline — every superframe it
-    // waits is a superframe of its own settle budget gone. It cannot starve the rings behind it
-    // the way those rings can starve each other: this one holds at most one item per node, an
-    // item leaves on issue and NOTHING re-queues it (there is no re-issue policy — §3.2), so the
-    // work it can hold is bounded by the application's own calls rather than self-generated,
-    // which is exactly the property the FR-020 floor exists to supply where it is absent.
-    // Consequently the floor is left untouched: a pending switch is not counted in
-    // non_event_demand_pending(), because it is served before the event ring regardless and
-    // counting it would defer events for work that is not competing with them.
+    // waits is a superframe of its own settle budget gone.
+    //
+    // IT CAN STARVE THE RINGS BEHIND IT, and is floored for that reason — switch_floor_defers(),
+    // applied by issue_demand(). The earlier claim here, that it could not because the engine
+    // never re-queues an item, was FALSE and is withdrawn (red-team round 4 on PR #1085): the
+    // APPLICATION re-queues it, and select_channel() becomes admissible again the moment the
+    // switch clears, which for a module declaring settle_ms 0 (protocol-l3 §3.2's instant DSP
+    // module) or carrying no SWITCHING record at all is every superframe. One node was then
+    // enough to take the demand slot of every superframe for ever — MEASURED at 600 of 600
+    // superframes, with no further IDENTIFY and no GET_EVENT issued in any of them
+    // (`US1 AS3/FR-020: an application re-requesting a switch EVERY superframe ...`, red at the
+    // commit before this floor, with its own control at 14 superframes).
+    //
+    // So this ring carries the SAME floor the event ring does, facing the other way: the
+    // superframe after one whose demand slot went to a SELECT_CHANNEL serves the other work
+    // first when there is any, and this ring is retried at the END of that superframe's order
+    // instead (work-conserving, as the FR-020 floor is — a deferral never idles the phase). That
+    // bounds it at every second superframe's demand slot, which is the same bound FR-020's floor
+    // gives the event ring. A pending switch is still NOT counted in non_event_demand_pending():
+    // that function feeds the FR-020 floor, which exists to defer the EVENT ring in favour of the
+    // work it starves, and deferring events for a switch is the opposite of what is wanted here.
     Resume drain_channel_switches(uint64_t now_us);
     // Rotates `ring` until its head is an item whose target is not demoted, at most one full
     // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
@@ -711,7 +730,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<DescChunkItem, LIMIT_max_nodes> desc_queue_;
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
     // The fourth demand ring (core_types.hpp's ChannelSwitchItem), drained AHEAD of those three —
-    // see drain_channel_switches() for why, and for why that cannot starve them. Sized like the
+    // see drain_channel_switches() for why, and for the floor that keeps that from starving them
+    // (switch_floor_defers(); it is NOT starvation-free by construction). Sized like the
     // others and for a stronger reason: the ring holds at most one item per node
     // (forget_queued_switch(), called by the only writer before it pushes), and there are fewer
     // module ids than LIMIT_max_nodes entries, so QueueFull is unreachable through this engine's
@@ -784,6 +804,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // after a quiet spell is never delayed — every backplane's GET_STATUS falls on one parity
     // (issue_next()), so parity alone would have cost every first drain a superframe or none.
     uint32_t event_issued_superframe_ = 0;
+    // The same marker for the channel-switch ring, anchoring its own floor (switch_floor_defers()):
+    // the superframe a SELECT_CHANNEL was last ISSUED in, 0 for never. Anchored to the issue and
+    // not to parity for the reason above — a switch arriving after a quiet spell is the latency a
+    // player hears, and must not wait for its parity to come round.
+    uint32_t switch_issued_superframe_ = 0;
     bool probe_issued_ = false;  // this superframe's one enrolment probe (FR-003)
     bool demand_issued_ = false; // whether the first-item exception has been spent
     // The head of the descriptor-chunk queue, popped but not yet admitted by the budget: held

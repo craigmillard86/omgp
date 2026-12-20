@@ -1279,26 +1279,27 @@ TEST_CASE("CLAUDE.md rule 5: select_channel() and the per-superframe timeout che
 
 namespace {
 
-// The horizon, in superframes, these two cases allow a second module's discovery. A HORIZON, not
-// an assertion about latency: each case asserts that discovery completes inside it, and the control
-// case is what shows the number is reachable at all.
-constexpr uint32_t kDiscoveryHorizon = 600;
+// The horizon, in superframes, the cases below allow the starved work to be served in. A HORIZON,
+// not an assertion about latency: each case asserts that the work completes inside it, and the
+// control case is what shows the number is reachable at all.
+constexpr uint32_t kStarvationHorizon = 600;
 
-// Runs until one more module is Discovered, calling `before_step` ahead of every step, and fails by
-// name at kDiscoveryHorizon superframes rather than leaving a later assertion to report the
-// absence. Returns how many superframes it took.
-template <typename Before>
-uint32_t run_until_one_more_discovered(Rig& rig, size_t before, Before before_step) {
+// Runs until `done()` holds, calling `before_step` ahead of every step — which is how the greedy
+// application is modelled — and failing BY NAME at kStarvationHorizon superframes, with the
+// transcript's own counts, rather than leaving a later assertion to report the absence. Returns how
+// many superframes it took. Not Rig::run_until(): that one has no hook for the application's call.
+template <typename Before, typename Done>
+uint32_t run_while_asking(Rig& rig, Before before_step, Done done) {
     const uint32_t sf0 = rig.transcript().last_superframe();
     for (;;) {
         before_step();
         rig.step();
-        if (rig.discovered_ids().size() > before) {
+        if (done()) {
             return rig.transcript().last_superframe() - sf0;
         }
-        if (rig.transcript().last_superframe() > sf0 + kDiscoveryHorizon) {
-            FAIL("no further module was discovered within "
-                 << kDiscoveryHorizon << " superframes: SELECT_CHANNELs "
+        if (rig.transcript().last_superframe() > sf0 + kStarvationHorizon) {
+            FAIL("the starved work was not served within "
+                 << kStarvationHorizon << " superframes: SELECT_CHANNELs "
                  << rig.transcript().count(omgp::OP_SELECT_CHANNEL) << ", IDENTIFYs "
                  << rig.transcript().count(omgp::OP_IDENTIFY) << ", GET_EVENTs "
                  << rig.transcript().count(omgp::OP_GET_EVENT));
@@ -1327,8 +1328,17 @@ TEST_CASE("US1 AS3/FR-020: an application re-requesting a switch EVERY superfram
     // issue_demand(), this ring took the demand slot of EVERY superframe: 269 SELECT_CHANNELs in
     // 269 superframes, 0 GET_EVENTs, 0 further IDENTIFYs, discovery frozen at 1 of 2 modules
     // (red-team round 4 on PR #1085, reproduced by this case).
+    //
+    // MEASURED with the floor, on this rig: discovery in 14 superframes with 14 SELECT_CHANNELs
+    // issued — the control's own 14, and the application served in every one of them. The floor
+    // costs it nothing HERE because deferral reorders within the superframe rather than across it:
+    // the discovery pass takes admit_demand()'s first-item exception and the switch, whose target
+    // has a MEASURED cost where an unidentified node has only the worst-case estimate, then fits in
+    // what is left. That is this rig's arithmetic, not a general guarantee — the guarantee the
+    // floor gives is the bound (every second superframe's demand slot), not this latency.
     const auto ask_again = [&] { (void)rig.engine().select_channel(id, kWanted); };
-    const uint32_t took = run_until_one_more_discovered(rig, before, ask_again);
+    const uint32_t took =
+        run_while_asking(rig, ask_again, [&] { return rig.discovered_ids().size() > before; });
     REQUIRE(rig.discovered_ids().size() == before + 1u);
     // Non-vacuous the other way too: the application was served throughout, so what the floor gives
     // the rings behind it is a SHARE of the demand phase and not this ring switched off.
@@ -1348,8 +1358,72 @@ TEST_CASE("US1 AS3/FR-020 control: the same rig and the same horizon, with no sw
     const size_t before = rig.discovered_ids().size();
     REQUIRE(before == 1u);
 
-    const uint32_t took = run_until_one_more_discovered(rig, before, [] {});
+    const uint32_t took =
+        run_while_asking(rig, [] {}, [&] { return rig.discovered_ids().size() > before; });
     REQUIRE(rig.discovered_ids().size() == before + 1u);
     REQUIRE(rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 0u);
     WARN("discovery with no switch requested took " << took << " superframes");
+}
+
+TEST_CASE("FR-020: the greedy application does not starve the EVENT ring either — the ring a "
+          "CHANNEL_SETTLED can only arrive on keeps its share") {
+    // The starvation that matters most to this feature's own completion path: a switch completes
+    // ONLY through a drained CHANNEL_SETTLED (on_event_drain(), protocol-l3 §3.2/§3.4), so a greedy
+    // application that starved the event ring would be starving the ring its own settles arrive on.
+    // The discovery case above covers the FR-020 floor's three kinds; this one covers the fourth.
+    Rig rig(0);
+    const uint8_t switcher = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t reporter = rig.bring_up_more(kBp2, kNeverSettles, 1);
+    const uint64_t ruinous = 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
+    // A measured cost no superframe's REMAINDER can afford (FR-005/FR-027's own device, built from
+    // TRUNK_T_poll_us rather than an inline number — CLAUDE.md rule 4) means this node's GET_EVENT
+    // can only ever be a superframe's FIRST demand item. RE-APPLIED on every step, because each
+    // completed drain replaces it with that transaction's own measurement: a ring that takes the
+    // first item of every superframe then starves this node completely rather than delaying it.
+    const auto ask_again = [&] {
+        Bk::node(rig.engine(), reporter).last_measured_duration_us = ruinous;
+        (void)rig.engine().select_channel(switcher, kWanted);
+    };
+    const uint32_t sf0 = rig.transcript().last_superframe();
+    const uint32_t window = 40;
+    const auto window_over = [&] { return rig.transcript().last_superframe() >= sf0 + window; };
+    (void)run_while_asking(rig, ask_again, window_over);
+
+    // Both served, repeatedly, over the same window — a SHARE, not an alternation this case can
+    // pin: the engine's own measurement decides what else fits each superframe. MEASURED here: 20
+    // GET_EVENTs for the reporter and 39 SELECT_CHANNELs over 40 superframes, which is the floor's
+    // own bound (every second superframe's first demand item) with the switch taking what is left.
+    const size_t drains = rig.transcript().count_for(omgp::OP_GET_EVENT, reporter);
+    const size_t switches = rig.transcript().count(omgp::OP_SELECT_CHANNEL);
+    REQUIRE(drains > 1u);
+    REQUIRE(switches > 1u);
+    WARN("over " << window << " superframes: " << drains << " GET_EVENTs for the reporter and "
+                 << switches << " SELECT_CHANNELs");
+}
+
+TEST_CASE("FR-005/FR-011: the deferral is WORK-CONSERVING — a superframe that defers this ring and "
+          "then finds nothing else to issue serves the switch after all") {
+    // The floor is a floor, not a cap: it sends this ring to the END of issue_demand()'s order for
+    // one superframe, never out of the superframe. That is what lets switch_floor_defers() carry no
+    // "and other work is pending" conjunct, and it is the latency half of the fix — a switch is in
+    // a player's signal path (protocol-l3 §3.2, omgp-spec-v0.7.md §7), so a deferral that cost a
+    // whole superframe on an otherwise idle rig would be paying for the starvation fix twice.
+    Rig rig(20);
+    const uint8_t cheap = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t ruinous = rig.bring_up_more(kBp2, kNeverSettles);
+    // The device FR-005/FR-027's own case uses, and the reason this rig separates the two
+    // positions: a measured cost no superframe's REMAINDER can afford forces the second switch into
+    // the NEXT superframe, where the floor is in force. Without it both go out in one superframe
+    // and the floor is never consulted at all.
+    Bk::node(rig.engine(), ruinous).last_measured_duration_us =
+        4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
+    REQUIRE(rig.engine().select_channel(cheap, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(ruinous, kWanted) == CoreStatus::Ok);
+
+    // THE NEXT superframe, exactly: the one after the cheap switch defers this ring, every other
+    // pass answers Nothing on this idle rig, and the tail of issue_demand() serves it in that same
+    // superframe. Drop the tail and this is `+ 2`.
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 2u; }, 40u);
+    REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, ruinous) ==
+            rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, cheap) + 1u);
 }
