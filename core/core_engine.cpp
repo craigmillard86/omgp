@@ -1070,9 +1070,15 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         if (l3::encode_select_channel(req, payload, sizeof payload, written) != l3::Status::Ok) {
             // Not a path this API can create: protocol/omgp-protocol.yaml puts no `max` on
             // SELECT_CHANNEL's u8 channel, so every value select_channel() accepts encodes.
-            // Dropped rather than retried for ever — re-encoding the same item would fail again —
-            // and the switch is left outstanding, so FR-013's deadline still answers the caller
-            // rather than leaving the request silent.
+            // Dropped rather than retried for ever — re-encoding the same item would fail again.
+            // The switch is left OUTSTANDING with its deadline still UNARMED, so were this branch
+            // ever reachable nothing would answer the caller at all: FR-013's timeout cannot fire
+            // on the unarmed sentinel (core_types.hpp's kSwitchDeadlineUnarmed — the window does
+            // not start until the request is on the wire), and select_channel() would answer
+            // SwitchOutstanding for that node for ever after. The only thing standing between this
+            // branch and that wedge is the unreachability argument above; the earlier claim here
+            // that "FR-013's deadline still answers the caller" was made false by round 2's move of
+            // the arming to issuance (review round 3 on PR #1085) and is withdrawn.
             ChannelSwitchItem dropped{};
             // mutant-ok(equivalent, cxx_replace_scalar_call): unreachable branch; see above.
             (void)channel_queue_.pop(dropped);
@@ -2811,11 +2817,18 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
 
 void CoreEngine::forget_queued_switch(uint8_t node_id) {
     // The ring's own length, read once: each pass pops the head and re-pushes it unless it is this
-    // node's, so one pass visits every item exactly once and the survivors keep their FIFO order
-    // (FR-005's carry-over by identity is about an item's PLACE, which a full rotation preserves).
-    // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
+    // node's, so EXACTLY one pass per item visits every item once and the survivors keep their FIFO
+    // order (FR-005's carry-over by identity is about an item's PLACE, which one full rotation
+    // preserves). Unlike the sibling drains' bounds, a LARGER bound here does not merely repeat
+    // spent passes: a pass taken after the rotation has completed pops the head and re-pushes it
+    // again, rotating the ring by one more item — which changes whose switch reaches the wire
+    // first. Killed by a test rather than labelled equivalent: `FR-005: a forget that finds nothing
+    // of its own leaves the OTHER queued switches in their FIFO order` (tests/unit/
+    // test_core_channel.cpp) reaches this function with FOUR survivors and reads the service order
+    // off the wire. The bounds are equivalent only for nought or one survivor, which is every other
+    // case in that file — the gap review round 3 on PR #1085 found behind the two
+    // `mutant-ok(equivalent)` labels that used to stand on these lines.
     const size_t passes = channel_queue_.size();
-    // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
         ChannelSwitchItem item{};
         if (!channel_queue_.pop(item)) {

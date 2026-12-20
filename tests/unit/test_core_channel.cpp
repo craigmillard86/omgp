@@ -619,6 +619,13 @@ constexpr uint8_t kBp = omgp::ADDR_backplane_min;
 // Discovered nodes with a switch each.
 constexpr uint8_t kBp2 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
 
+// Three more, for the one case whose subject is the ORDER the ring is left in by a forget: that
+// needs four survivors of one rotation plus the node doing the forgetting, so five modules and —
+// one module per backplane, for the reason the Rig comment gives — five backplanes.
+constexpr uint8_t kBp3 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 2u);
+constexpr uint8_t kBp4 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 3u);
+constexpr uint8_t kBp5 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 4u);
+
 // The channel these cases ask for: index 1, the descriptor's second CHANNEL record, so a request
 // that silently stayed at 0 is a different request.
 constexpr uint8_t kWanted = 1;
@@ -895,6 +902,55 @@ TEST_CASE("AS3/FR-011: a request whose switch was cleared while it waited cannot
     REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
     // One request on the wire, not two: the stale item was forgotten, not issued.
     REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
+}
+
+TEST_CASE("FR-005: a forget that finds nothing of its own leaves the OTHER queued switches in "
+          "their FIFO order — the rotation visits each survivor exactly once") {
+    // The ORDER the ring is left in by forget_queued_switch(), which no other case in this file is
+    // an oracle for. That function rotates: each pass pops the head and re-pushes it unless it is
+    // the forgotten node's, so exactly one pass per item visits every item once and puts the
+    // survivors back as they were — while any OTHER number of passes rotates the ring, and FR-005's
+    // carry-over by identity is about an item's PLACE. With nought or one survivor a rotation is
+    // indistinguishable from none (an empty ring's pop fails and returns; one item pops and
+    // re-pushes to the same place), and every other case here reaches the forget with at most one
+    // item queued. FOUR survivors is the smallest count that also separates a bound read from the
+    // ring's own length from a constant one (Mull's cxx_replace_scalar_call substitutes 42, and
+    // 42 rotations of a ring of 1, 2 or 3 land back where they started — of 4 they do not).
+    // FALSIFIERS, built and run on this head and reverted: `i <= passes` and `passes = 42` each put
+    // `third` on the wire first, failing the first assertion below with `18 == 16`; one case of 30
+    // binaries red in each run.
+    Rig rig(20);
+    const uint8_t first = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t second = rig.bring_up_more(kBp2, kNeverSettles);
+    const uint8_t third = rig.bring_up_more(kBp3, kNeverSettles);
+    const uint8_t fourth = rig.bring_up_more(kBp4, kNeverSettles);
+    const uint8_t forgetter = rig.bring_up_more(kBp5, kNeverSettles);
+
+    // Four items queued in this order, none of them the fifth node's. Nothing can leave the ring
+    // while they wait: a queued switch's deadline is unarmed until issuance, so the drain's own
+    // drop paths are out of reach here (core_types.hpp's kSwitchDeadlineUnarmed).
+    REQUIRE(rig.engine().select_channel(first, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(second, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(third, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(fourth, kWanted) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 4u);
+
+    // The forget itself, through the production path rather than through the seam: every
+    // select_channel() forgets its own node's items before pushing, and this node has none — so
+    // the four survivors must come back exactly as they were, with the fifth item behind them.
+    REQUIRE(rig.engine().select_channel(forgetter, kWanted) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 5u);
+
+    // Read off the WIRE and not off the ring: one demand item per superframe (admit_demand()), so
+    // the five requests go out in five different superframes and the transcript IS the service
+    // order. No node is demoted, so rotate_past_demoted() is a no-op and FIFO is the whole of it.
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 5u; }, 60u);
+    const uint8_t expected[5] = {first, second, third, fourth, forgetter};
+    REQUIRE(rig.transcript().first_node(omgp::OP_SELECT_CHANNEL) == expected[0]);
+    for (size_t i = 1; i < 5; ++i) {
+        REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, expected[i - 1]) <
+                rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, expected[i]));
+    }
 }
 
 TEST_CASE("FR-005/FR-027: a queued switch whose target's OWN measured cost will not fit is never a "

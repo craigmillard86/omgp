@@ -107,9 +107,11 @@ constexpr uint64_t kModuleOfflineAfterSuspectUs =
 // instant CoreEngine::tick_switch_timeouts() can never reach, so the exemption needs no second
 // flag and no second test — `now_us < switch_deadline_us` is true for every reading a uint64_t
 // microsecond clock can hold. Not a reachable armed deadline either: arming computes
-// `now_us + settle_ms * kUsPerMs` with settle_ms capped at LIMIT_switching_settle_ms_max, so
-// reaching it would need a clock within 65 s of UINT64_MAX — ~585,000 years of monotonic
-// microseconds (ARGUED from the arithmetic, not measured).
+// `now_us + settle_ms * kUsPerMs` with settle_ms capped at LIMIT_switching_settle_ms_max (5000 ms),
+// so reaching it would need a clock within 5 s of UINT64_MAX — ~585,000 years of monotonic
+// microseconds (ARGUED from the arithmetic, not measured). The figure was "65 s" until review
+// round 3 on PR #1085: that is uint16_t's own range in milliseconds, not the cap this sentence
+// names. Conservative in the safe direction either way — a narrower margin, same conclusion.
 constexpr uint64_t kSwitchDeadlineUnarmed = UINT64_MAX;
 
 // --- Event flood fault (spec FR-026, research.md R-07 correction) --------------------------
