@@ -85,6 +85,23 @@ static_assert(LIMIT_max_descriptor_bytes <= UINT16_MAX,
               "DescriptorCacheEntry::len is uint16_t: LIMIT_max_descriptor_bytes must fit it "
               "(data-model.md §5)");
 
+// --- Derived module liveness (spec FR-022, research.md R-03) -------------------------------
+// trunk §7 gives a node 3 consecutive failed transactions before SUSPECT and 1 s in SUSPECT before
+// OFFLINE. link::HealthTracker applies that to TRUNK addresses only — 15 backplanes and the host
+// (link/health.hpp's 16-entry table) — because a module address never appears at L2 at all
+// (trunk §5: "frames for modules are addressed to their backplane, which bridges by L3 node ID").
+// R-03 therefore derives module liveness in core/, counted per module in NodeRecord (§3), reusing
+// THESE SAME symbols "for consistency of meaning": the failure count is
+// TRUNK_suspect_after_failures, read where it is compared, and the dwell is the symbol below.
+//
+// Microseconds, because every clock reading in this engine is in microseconds and the YAML's own
+// symbol is in milliseconds — the identical conversion link/health.cpp:25 makes for
+// kOfflineThresholdUs one layer down, and the reason this is a named constant rather than an
+// expression repeated at each comparison (CLAUDE.md rule 4: the symbol, never the number).
+constexpr uint64_t kUsPerMs = 1000; // literal-ok: unit conversion, not a protocol value
+constexpr uint64_t kModuleOfflineAfterSuspectUs =
+    static_cast<uint64_t>(TRUNK_offline_after_suspect_ms) * kUsPerMs;
+
 // --- Event flood fault (spec FR-026, research.md R-07 correction) --------------------------
 // FR-026 says a node over "a configured budget" is faulted, and names neither a window nor a
 // count. Ruled 2026-11-24 (docs/OPEN-QUESTIONS.md "RATIFIED — FR-026's flood fault is a run of 256
@@ -198,6 +215,16 @@ struct NodeRecord {
     bool suspect_or_worse = false;    // true once SUSPECT; cleared by a valid answer
     bool offline = false;             // true once TRUNK_offline_after_suspect_ms elapses in
                                       // SUSPECT
+    // One module-addressed transaction of this node's went UNANSWERED while its backplane's own
+    // last own-behalf transaction (status poll, slot map or enrolment probe) had answered — a
+    // silence whose party is not yet decided. It becomes this module's failure only when the
+    // backplane answers for ITSELF again (trunk §8 leaves a working bridge no way to produce
+    // nothing for its slot while producing answers for itself), and is dropped if the backplane's
+    // own next transaction fails instead, because then the silence was plausibly the trunk
+    // address's and link::HealthTracker already holds it. NOT a data-model.md §3 field: §3 derives
+    // module liveness from "failed or absent answers" without saying which party an absent one
+    // belongs to, which is the question this flag defers (docs/OPEN-QUESTIONS.md 2026-12-20).
+    bool silence_unattributed = false;
     // The superframe in which this node's last READ_DESC made NO progress — an ERROR answer
     // (trunk §8's mandated ERR_BUSY, above all), an undecodable one, an answer for an offset that
     // does not continue the reassembly, or a trunk-level timeout. Non-zero means "stalled", and 0
@@ -317,6 +344,20 @@ struct BackplaneRecord {
     // and its modules' demand traffic are measured and demoted independently, since a slow
     // module bus does not necessarily mean a slow backplane-level poll itself.
     uint64_t last_measured_duration_us = 0;
+    // Whether this backplane's most recent OWN-BEHALF transaction answered — its status poll
+    // (FR-002), its slot map or its enrolment probe (FR-003), i.e. every transaction to this trunk
+    // address whose L3 node id is the address itself rather than one of its modules (trunk §5/§8).
+    // Read together with NodeRecord::silence_unattributed to decide whose failure an unanswered
+    // BRIDGED transaction was; false initially, so nothing is charged to a module behind a
+    // backplane that has never answered anything. NOT a data-model.md §4 field — added with the
+    // bracketing rule complete_request() states.
+    bool own_transaction_answered = false;
+    // At least one module behind this backplane holds a silence_unattributed flag, so this
+    // backplane's next own-behalf outcome has that silence to settle. Pure optimisation: it keeps
+    // the settle path O(1) on the polls of a healthy rig instead of walking the module table on
+    // every poll. May read true with nothing left to settle (a flag cleared by a module's own
+    // answer, or by its record being reset) — that costs one idle walk, never a wrong charge.
+    bool bridged_silence_outstanding = false;
     uint8_t consecutive_overrun_superframes = 0;
     bool demoted = false; // demotes only this backplane's MODULES' demand-item priority
                           // (R-07); the backplane's own status poll (FR-002) and the
