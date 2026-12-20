@@ -304,3 +304,4 @@
 {"issue":1024,"title":"(speculation","feature":"none","origin":"planned","opened_at":"2026-11-25T21:06:54Z","closed_at":"2026-12-20T22:40:37Z","lead_time_h":601.6,"active_time_h":0,"closing_pr":null,"assignee_type":"human"}
 {"issue":257,"title":"Continuous improvement 2026-09-07","feature":"none","origin":"audit","opened_at":"2026-09-07T07:26:01Z","closed_at":null,"lead_time_h":-496879.4,"active_time_h":0,"closing_pr":null,"assignee_type":"human"}
 {"issue":730,"title":"Continuous improvement 2026-09-21","feature":"none","origin":"audit","opened_at":"2026-09-21T07:27:44Z","closed_at":"2026-12-20T22:49:54Z","lead_time_h":2175.4,"active_time_h":0,"closing_pr":null,"assignee_type":"human"}
+{"issue":945,"title":"Continuous improvement 2026-11-09","feature":"none","origin":"audit","opened_at":"2026-11-09T07:15:30Z","closed_at":"2026-12-20T22:50:09Z","lead_time_h":999.6,"active_time_h":0,"closing_pr":null,"assignee_type":"human"}
