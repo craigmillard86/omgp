@@ -7464,3 +7464,58 @@ Spec Kit workflow). **Related:** #712, #713, #714, PR #1064 red team round 4 (AT
 superseded 2026-12-20 entry and the 2026-12-19 T042/T043 entry above, spec US5 AS4/AS5 / FR-022,
 `docs/trunk-link-layer.md` §5/§7/§8, `CoreEngine::complete_request()` and
 `CoreEngine::settle_bridged_silence()`.
+
+## 2026-12-20 — T032 (#703): `stage_refimpl` cannot pass on a host whose git sets `safe.bareRepository = explicit`
+
+**Context.** The first `./pipeline.sh` of the T032/#703 US2 checkpoint failed in `stage_refimpl`
+with `2 failed, 560 passed`: `tools/refimpl/test_metrics_ledger.py`'s
+`test_absent_branch_is_created_from_main_and_pushed` and `test_second_runner_appends_and_fast_forwards`.
+Both fail at the same shape — a `git -C <fixture bare repo> show|log` the test runs with
+`check=True` — and at no assertion about the ledger's behaviour.
+
+**Cause, demonstrated by execution.** Re-running that exact command by hand prints
+`fatal: cannot use bare repository '<tmp>/origin.git' (safe.bareRepository is 'explicit')` and
+exits 128. `git config --global --list` on this dispatch image prints exactly one line:
+`safe.barerepository=explicit`. The same command under `git -c safe.bareRepository=all` prints
+`two`, `one`, `seed` — the three commit subjects the second test asserts — so the ledger script
+is doing the right thing and it is only the fixture's *reads of* the bare repo that git refuses.
+Git's documented escape hatch for `explicit` is naming the repository with `--git-dir`, which the
+fixture does not use.
+
+**Not repo content (demonstrated).** Neither `tools/refimpl/test_metrics_ledger.py` nor
+`tools/metrics-ledger.sh` has changed since 2026-08-29 (`4347e96`), long before the T024
+checkpoint, and CI's runners carry no such global setting — which is why `main` is green there
+and red here. *Claim label:* that CI sets no such config is read from the absence of any
+`safe.bareRepository` in `.github/workflows/**` plus `main` being green, i.e. assumed, not
+demonstrated against a live runner's `git config --global --list`.
+
+**What was done on this branch.** Nothing to the tests and nothing to `pipeline.sh`'s stage
+definitions. The green full-pipeline run cited on PR for #703 was taken with this host's global
+setting temporarily flipped to `all` and flipped back to `explicit` afterwards; that is disclosed
+in the PR body rather than presented as a clean-host run.
+
+**Question.** Should the repo be immune to the host's `safe.bareRepository` policy, and if so
+where — in the fixture, in the stage, or nowhere?
+
+**Options.** (a) The fixture names the repository explicitly (`git --git-dir=<bare> …` in
+`test_metrics_ledger.py`'s three helper call sites) — behaviour-identical, asserts exactly what it
+asserts today, and is what git means by "explicit". It is still an edit to test content, so an
+agent should not make it unasked. (b) `stage_refimpl` exports
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0=safe.bareRepository`/`VALUE_0=all` for its subprocesses —
+pipeline definition, T2 — but that hides a host policy from the tests and would also mask a real
+misconfiguration in a contributor's own clone. (c) Treat it as environmental and record it in
+CLAUDE.md's "Build & test" section so the next agent does not re-diagnose it. (d) Nothing: every
+dispatch on this image keeps reporting a red `refimpl` it cannot fix.
+
+**Recommended:** (a), optionally with (c) alongside. Not recommended: (b), for the masking reason
+above, and (d), because the failure is indistinguishable at a glance from a real ledger
+regression — this entry exists so the next run does not have to find that out again.
+
+**Ruling:** pending — human (test content; GOVERNANCE §1's "Weakening/removing any test" row is
+not engaged by (a), which weakens nothing, but the file is an existing test an agent does not
+rewrite unasked).
+
+**Amends:** none. **Supersedes:** none. **Related:** #703, `tools/refimpl/test_metrics_ledger.py`,
+`tools/metrics-ledger.sh`, `pipeline.sh`'s `stage_refimpl`, and the 2026-09-15 "#62 (T044) AC2"
+entry — the same shape of finding, a dispatch host's own configuration rather than the repo
+deciding what a pipeline stage can prove.

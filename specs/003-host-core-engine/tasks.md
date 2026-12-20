@@ -299,6 +299,28 @@ failed `SET_PARAM`/`GET_PARAM` is reported, and `GetParam` is asynchronous and c
       every demand item)
 - [ ] T032 [US2] Full `./pipeline.sh` + `./pipeline.sh esp32`; raise `UNIT_TEST_FLOOR`; local
       mutation run
+  - Three of the four clauses are discharged on the T032/#703 checkpoint PR: `./pipeline.sh`
+    (all local stages, one chained invocation) is green at that head on the CMake path — 29
+    binaries, 6617368 executed checks, `tools/check_test_set.py` green inside `stage_unit`;
+    `./pipeline.sh esp32` is green on `espressif/idf:v5.3`, the tag in `IDF_VERSION`; and
+    `UNIT_TEST_FLOOR` is raised 1686409 → 6617363 (total − 5, contracts/tooling.md
+    "pipeline.sh") with its per-binary evidence comment in the same commit. The **local
+    mutation run** is not, for the same two reasons it was not on T024/#695 here or on 002's
+    T032/T040: the branch changes no source under `mutate.cfg`'s `scope_dirs` (`l3 link core`)
+    — its diff is `pipeline.sh` and this file — so `tools/mutate.sh --diff origin/main`
+    short-circuits on an empty scope and a pass there would attest nothing (2026-09-12 ruling,
+    "an empty diff scope discharges it, and the criterion is the defect"); and Mull is outside
+    the agent dispatch envelope — here the sandbox refused to execute `tools/mutate.sh` at all,
+    so not even the empty-scope line is an agent-run observation. That ruling's remedy is to
+    cite the gate where the scoped source changed: `core/core_engine.cpp` is under a
+    `scope_dir`, so each US2 implementation PR (T027-T031, #698-#702) carried CI
+    `deep-verify-mutate` (`ci.yml`'s `./tools/mutate.sh --diff origin/main --require`, a
+    required check inside `ci-gate` for T2/T3) — *assumed from `ci.yml`'s contents, not
+    re-verified run by run* — and 64 `mutant-ok(` labels are readable in that file today
+    (*demonstrated*: `grep -c` at this head). The bootstrap (no-`cmake`) half that left 002's
+    T044 box unticked is covered here by the standing `bootstrap` CI job (2026-09-16 ruling),
+    which exercises the second `UNIT_TEST_FLOOR` comparison site.
+  - Box left unticked on the mutation clause alone, mirroring T024/#695 and 002's T032/T040.
 
 **Checkpoint**: User Stories 1 and 2 both independently functional — discovery plus a
 scheduler that never starves status polling under load, with parameter operations fully
