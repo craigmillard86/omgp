@@ -448,11 +448,16 @@ class Rig {
     // R-10), so the caller knows exactly how many module-addressed transactions have concluded —
     // which is what the AS4 counting cases must know to assert "after EXACTLY
     // TRUNK_suspect_after_failures failures".
-    void module_transaction(uint8_t node_id) {
+    // `horizon` is the stall budget in superframes. The default is the one every case against a
+    // HEALTHY backplane needs; a case driving one that is silent at L2 passes a larger one,
+    // because there every transaction of the superframe — the mandatory status poll included —
+    // spends trunk §7's whole retry window before concluding, so one parameter operation takes
+    // many more superframes to reach its result than it does on an answering trunk.
+    void module_transaction(uint8_t node_id, uint32_t horizon = 80u) {
         ParamRequestId id = 0;
         REQUIRE(engine_->get_param(node_id, kParamId, kParamScope, id) == CoreStatus::Ok);
         const size_t before = recorder_.result_ids.size();
-        run_until([&] { return recorder_.result_ids.size() > before; }, 80u);
+        run_until([&] { return recorder_.result_ids.size() > before; }, horizon);
     }
 
     // ONE module-addressed GET_EVENT, driven to its conclusion — the request the FAILURE cases
@@ -973,31 +978,131 @@ TEST_CASE("US5 AS5: a module part-way through its own run when the cascade degra
     CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
 }
 
-TEST_CASE("US5 AS5: a module the cascade restored starts a FULL run again, not a part of one") {
-    // The other half of reporting NodeRecovered: having told the application this module is live,
-    // the engine owes it trunk §7's whole run of TRUNK_suspect_after_failures failed transactions
-    // before condemning it again — exactly what the Alive path does (note_module_outcome() clears
-    // the count on an answer). A restore that reports recovery but leaves a part-finished run
-    // behind would report NodeSuspect again after fewer failures than trunk §7 allows.
+TEST_CASE("US5 AS5: a module the cascade restored keeps its OWN part-finished run — a backplane "
+          "blip launders no module failure") {
+    // SUPERSEDES this case's round-2 form ("starts a FULL run again, not a part of one", commit
+    // 8675b7b), which asserted the opposite: that the restore clears the run. Red team round 3
+    // showed that assertion to be the defect — see the two cases below. The restore closes the
+    // BACKPLANE's episode, and a backplane answering is not an answer from the module (the same
+    // argument that makes a bridged ERR_BUSY inconclusive). A module that answered trunk §8's "no
+    // live module" to every request it was given has handed the host no reason to forget those
+    // failures, so the run survives the restore. What the Alive path's reset rests on —
+    // note_module_outcome() — is an answer the module ACTUALLY gave; this path has none.
+    // (docs/OPEN-QUESTIONS.md 2026-12-19 entry 4 and its 2026-12-20 follow-on.)
     Rig rig;
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t node = rig.bring_up(bp);
     rig.recorder().clear();
 
-    // One failure of its own — not enough to condemn it — then the cascade and the route back.
+    // Its own run, one failure short of condemning it, then the cascade and the route back. The
+    // slot stays just as empty across all of it: nothing below ever arms an answer.
     rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
-    rig.module_drain_transaction(node);
-    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 1u);
+    for (unsigned i = 0; i + 1u < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures ==
+            omgp::TRUNK_suspect_after_failures - 1u);
     rig.engine().on_notice(Notice::SUSPECT, bp);
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
 
-    // It answers for itself again, so its own polling never said otherwise about the episode.
-    rig.arm_answering(bp);
     rig.engine().on_notice(Notice::RECOVERED, bp);
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures ==
+          omgp::TRUNK_suspect_after_failures - 1u);
+    CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+
+    // So the run completes on the module's very next failure of its own, which is trunk §7's count
+    // read exactly once: neither spent twice nor thrown away.
+    rig.module_drain_transaction(node);
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures == omgp::TRUNK_suspect_after_failures);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 2u);
+}
+
+TEST_CASE("US5 AS4/AS5: a flapping backplane never launders a dead module — it is re-condemned "
+          "and reported NodeOffline, not reported live once per flap") {
+    // The consequence the case above exists to prevent, driven end to end (red team round 3,
+    // ATK-8). trunk §7 makes a marginal backplane flap: three consecutive L2 failures declare it
+    // SUSPECT, one valid answer clears it. If each RECOVERED wiped the module's own run, a module
+    // that answers trunk §8's "no live module" for ever could never complete a run again — the
+    // application would be told NodeRecovered once per flap and NodeOffline never, which is AS4's
+    // "told of each transition" and AS5's "answers a poll again" both unmet.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET); // the slot is dead for the whole case
+    for (unsigned round = 0; round < 5u; ++round) {
+        // One short of the threshold per round, so no round on its own condemns the module: only
+        // the accumulated run can, and only if the restore leaves it alone.
+        for (unsigned i = 0; i + 1u < omgp::TRUNK_suspect_after_failures; ++i) {
+            rig.module_drain_transaction(node);
+        }
+        rig.engine().on_notice(Notice::SUSPECT, bp);
+        rig.engine().on_notice(Notice::RECOVERED, bp);
+        rig.engine().drain_callbacks();
+    }
+    INFO("NodeRecovered: " << rig.recorder().count_for(LifecycleKind::NodeRecovered, node)
+                           << ", failures: "
+                           << static_cast<unsigned>(
+                                  Bk::node(rig.engine(), node).consecutive_failures));
+    CHECK(Bk::node(rig.engine(), node).consecutive_failures >= omgp::TRUNK_suspect_after_failures);
+    // Exactly one: the first flap's restore is earned (its own run was still short), every later
+    // one is refused because by then its own polling has condemned it.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+
+    // And the dwell it is now serving out reaches OFFLINE, so the application IS told (AS4).
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) >= 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+}
+
+TEST_CASE("US5 AS5: module-addressed traffic that the BACKPLANE never answered is not evidence "
+          "about the module, so the cascade's route back still reaches it") {
+    // The other side of the same confusion (review round 3). An unanswered module-addressed
+    // transaction is the TRUNK ADDRESS failing to respond within T_resp after trunk §7's retries
+    // — the backplane's own failure, which complete_request() has already charged to it through
+    // health_.on_result(). trunk §8 forbids the only reading that would make it the module's: a
+    // backplane "MUST begin its response within T_turn ... otherwise ERR_BUSY ... or
+    // ERR_UNKNOWN_TARGET for a slot with no live module", and "MUST NOT stall the trunk"
+    // (CLAUDE.md rule 6). So nothing about the slot behind it is observable here, and counting it
+    // against the module would let the backplane's own silence disqualify the module from
+    // restore_nodes_behind() — leaving it reported NodeOffline indefinitely, which is exactly the
+    // state the cascade's route back exists to remove (this file's note above, and the AS5 case
+    // on a silent backplane with no application traffic at all).
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    // A SECOND, healthy backplane, so that one backplane going quiet is not the whole trunk going
+    // quiet: with a bus fault declared, probes are the only traffic trunk §7 allows and the demand
+    // phase issues nothing at all (issue_demand()'s first guard), so no module-addressed request
+    // could be outstanding during the outage — which is the one shape this case is about.
+    const uint8_t healthy = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    const uint8_t node = rig.bring_up(bp);
+    rig.bring_up(healthy);
+    rig.recorder().clear();
+
+    // The trunk link to this backplane fails: its own polls AND every request bridged to its slot
+    // end in link::Master's retry exhaustion. The application keeps asking across the outage.
+    rig.go_silent(bp);
+    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_transaction(node, 400u);
+    }
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
     CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+
+    // The link returns. Its own polling never said anything bad about the slot, so R-03's "both
+    // its backplane and its own polling say so" is met and the module is told live again.
+    rig.arm_answering(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u; },
+                  400u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+    CHECK_FALSE(Bk::node(rig.engine(), node).offline);
 }
 
 TEST_CASE("US5 AS1/AS4: no liveness is reported for a module the application was never told was "
