@@ -228,6 +228,41 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // loop creates, and which tests/unit/test_core_params.cpp reaches through the seam.
     CoreStatus get_param(uint8_t node_id, uint8_t param_id, uint8_t scope, ParamRequestId& out_id);
 
+    // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2) --------------------
+
+    // Requests a channel switch on `node_id` and does NOTHING else: the request is queued as a
+    // demand item (data-model.md §6's ChannelSwitchItem) and goes out in a later superframe's
+    // demand phase, so no transport I/O happens here. `channel` is the ABSOLUTE channel index
+    // (CLAUDE.md rule 2; protocol/omgp-protocol.yaml puts no `max` on SELECT_CHANNEL's u8, and
+    // LIMIT_max_channels is 256, so every uint8_t is an expressible index — an index this module
+    // does not declare is refused by the MODULE, as ERR_UNKNOWN_TARGET, not here).
+    //
+    // ACCEPT-THEN-SETTLE (protocol-l3 §3.2, spec FR-011). The module's answer to the SELECT_CHANNEL
+    // is an empty payload meaning ACCEPTED, never completion; completion arrives later as a drained
+    // CHANNEL_SETTLED event and is reported as LifecycleKind::ChannelSettled. §3.2's own timeout —
+    // "the host uses the descriptor's declared switching time as its timeout" — is NOT applied from
+    // this call: the window is the MODULE's, so NodeRecord::switch_deadline_us stays
+    // kSwitchDeadlineUnarmed until the request reaches the wire, where
+    // drain_channel_switches() sets it to that superframe's own now_us plus this module's SWITCHING
+    // record's settle_ms (FR-012). A switch still outstanding when it elapses is reported as
+    // LifecycleKind::ChannelSwitchTimedOut (FR-013, run_superframe()). Consequently an accepted
+    // switch is never reported timed out before the module has been sent it.
+    // Neither outcome is a retry: §3.2 and docs/omgp-spec-v0.7.md §7 give the host no re-issue
+    // policy, and L2's own retry (trunk §7) is for transport failure, which a module that answered
+    // and then failed to settle is not.
+    //
+    // Refusals, each leaving the ring and the node's record exactly as they were: NotDiscovered
+    // (the id is outside ADDR_module_min..ADDR_module_max, or names a node that has not reached
+    // Discovered — a module's channels are what its descriptor declares, so there is nothing to
+    // switch before it is read), SwitchOutstanding (a switch is already outstanding for this node;
+    // the second request is refused, never queued behind the first), QueueFull (the §6 ring is at
+    // capacity).
+    //
+    // IDEMPOTENT (CLAUDE.md rule 2): the queued item carries the absolute index the caller passed
+    // and no path here reads the current channel to compute it, so the same selection twice — or an
+    // L2 replay of the identical request — leaves the same observable state as one.
+    CoreStatus select_channel(uint8_t node_id, uint8_t channel);
+
     // link::HealthListener (R-03). The ONE edge through which every trunk node-health and
     // bus-level transition reaches the host core, and a literal 1:1 forward of it: a per-node
     // notice for a backplane address becomes the matching LifecycleKind::Backplane*, and
@@ -293,6 +328,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // because their ANSWERS differ: a GET_PARAM response carries a value for FR-024's
     // on_param_result, where a SET_PARAM's success is empty and only its failure is reported
     // (FR-023, as a LifecycleKind::ParamSetFailed) — see report_param_outcome().
+    // SelectChannel is its own value for the same reason ParamSet and ParamGet are two: its ANSWER
+    // means something no other kind's does — §3.2's empty payload is ACCEPTANCE, not completion, so
+    // the transaction concluding reports nothing at all (see complete_request()).
     enum class TxKind : uint8_t {
         None,
         StatusPoll,
@@ -302,7 +340,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         ReadDesc,
         EventDrain,
         ParamSet,
-        ParamGet
+        ParamGet,
+        SelectChannel
     };
 
     void open_superframe(uint64_t now_us);
@@ -377,6 +416,55 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // node's recovery can be noticed: while faulted it is drained not at all, so no drain of its
     // own could ever end its hold.
     void tick_event_fault_holds(uint64_t now_us);
+
+    // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2/§3.4) ----------------
+
+    // spec FR-012: the switching time `node`'s own descriptor declares, in milliseconds — the
+    // SWITCHING record's `settle_ms` (protocol-l3 §4.1, record 0x11), read from the cached blob
+    // with an l3::RecordCursor exactly as on_desc_chunk() reads MODEL_ID. 0 for a node with no
+    // descriptor and for a descriptor carrying no SWITCHING record: §4 skips unknown records by
+    // length and a MISSING one is not a parse failure, and a module that declares no switching
+    // time is one this host waits no time for — never one it waits for ever (FR-013's own point).
+    // A STATED reading, recorded in docs/OPEN-QUESTIONS.md (2026-12-20): §4.1 makes the record
+    // required, so the validator would have refused such a descriptor, and this is the answer for
+    // a blob that reached the cache anyway.
+    uint16_t descriptor_settle_ms(const NodeRecord& node) const;
+    // Removes every channel_queue_ item for `node_id`, keeping the FIFO order of the rest, and
+    // leaves the ring untouched when it holds none. Called by select_channel() alone, immediately
+    // before it pushes: any item still queued for a node with nothing outstanding belongs to a
+    // switch that has already been answered, so issuing it would put a SUPERSEDED channel on the
+    // wire (core_types.hpp's ChannelSwitchItem block carries the full argument). One pass over the
+    // ring's own length, popping and re-pushing — no allocation, no middle-removal in Ring itself
+    // (CLAUDE.md rule 5), and safe here because this is an API call and no drain is mid-pass.
+    void forget_queued_switch(uint8_t node_id);
+    // spec FR-013: the per-superframe settle-deadline check. Visits every in-use node once from
+    // open_superframe() and, for each whose switch is still outstanding at or past its own
+    // deadline, clears the switch and enqueues LifecycleKind::ChannelSwitchTimedOut — once,
+    // because clearing the flag is what makes a second report unreachable.
+    //
+    // It has to be a TICK rather than a step of the transaction path, for the same reason
+    // tick_node_liveness() and tick_event_fault_holds() are: the module ANSWERED (§3.2's
+    // acceptance), so this node's own traffic has already concluded and no outcome of its own
+    // could ever notice that its window had run out. It issues no trunk transaction and reads no
+    // wall clock — `now_us` is the caller's injected reading (CLAUDE.md rule 3) — so the §6
+    // superframe budget it runs inside is untouched by it.
+    void tick_switch_timeouts(uint64_t now_us);
+    // protocol-l3 §3.4's host rule, applied to one drained event: whether this GET_EVENT answer is
+    // a CHANNEL_SETTLED this node has a switch outstanding on, FOR THE CHANNEL asked for. A settle
+    // for any other channel, or for a node with nothing outstanding, is false — "a stale or
+    // duplicated event for a channel the host is no longer waiting on MUST NOT be acted on" — and
+    // is delivered as the generic LifecycleKind::ModuleEvent instead, never dropped (rule 7).
+    //
+    // NOT the §3.3 cross-check against the module's own GET_STATUS `active_channel`: this feature
+    // gives a status poll to every enrolled BACKPLANE and to no module (FR-002, issue_next()), so
+    // no module status block reaches this engine and there is nothing here to cross-check against.
+    // §3.4 puts that check "before un-muting", which is L4's step and not this engine's — trunk §7
+    // leaves the audio-path consequences there. Recorded in docs/OPEN-QUESTIONS.md (2026-12-20).
+    //
+    // TOTAL for any bytes (rule 7): the detail tail is read only through the decoder's own
+    // l3::Bytes view and only after its length has been tested, so an event carrying no detail, or
+    // one byte, cannot over-read.
+    bool settle_matches(const NodeRecord& node, const l3::GetEventResp& resp) const;
 
     // --- derived module liveness (spec FR-022, research.md R-03) ----------------------------
 
@@ -556,6 +644,22 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // refusing — which ends the demand phase and carries every unsent item over.
     Resume drain_events(uint64_t now_us);
     Resume drain_params(uint64_t now_us);
+    // The channel-switch ring (data-model.md §6's fourth item kind, core_types.hpp), drained
+    // AHEAD of all three of R-07's rings. WHY FIRST, and what that does and does not rest on
+    // (CLAUDE.md rule 11): FR-020 orders event drains ahead of parameter sets and descriptor
+    // chunks and says nothing about a channel switch, so the position is this engine's choice,
+    // argued and not derived. A switch is a direct application request whose latency a player
+    // hears (docs/omgp-spec-v0.7.md §7's mute/switch/settle/un-mute sequence runs with the path
+    // muted) and whose window is already being spent by FR-012's deadline — every superframe it
+    // waits is a superframe of its own settle budget gone. It cannot starve the rings behind it
+    // the way those rings can starve each other: this one holds at most one item per node, an
+    // item leaves on issue and NOTHING re-queues it (there is no re-issue policy — §3.2), so the
+    // work it can hold is bounded by the application's own calls rather than self-generated,
+    // which is exactly the property the FR-020 floor exists to supply where it is absent.
+    // Consequently the floor is left untouched: a pending switch is not counted in
+    // non_event_demand_pending(), because it is served before the event ring regardless and
+    // counting it would defer events for work that is not competing with them.
+    Resume drain_channel_switches(uint64_t now_us);
     // Rotates `ring` until its head is an item whose target is not demoted, at most one full
     // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
     // every item is demoted makes one pass and keeps its original head, so the target is
@@ -606,6 +710,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<EventDrainItem, LIMIT_max_nodes> event_queue_;
     Ring<DescChunkItem, LIMIT_max_nodes> desc_queue_;
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
+    // The fourth demand ring (core_types.hpp's ChannelSwitchItem), drained AHEAD of those three —
+    // see drain_channel_switches() for why, and for why that cannot starve them. Sized like the
+    // others and for a stronger reason: the ring holds at most one item per node
+    // (forget_queued_switch(), called by the only writer before it pushes), and there are fewer
+    // module ids than LIMIT_max_nodes entries, so QueueFull is unreachable through this engine's
+    // own API — PROVED BY CONSTRUCTION from those two, not a control on the refusal. The status
+    // exists because the ring's contract has it.
+    Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
     // delivered. Sized by the ring's capacity, which is also the id space (core_types.hpp's

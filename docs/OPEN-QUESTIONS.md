@@ -7519,3 +7519,173 @@ rewrite unasked).
 `tools/metrics-ledger.sh`, `pipeline.sh`'s `stage_refimpl`, and the 2026-09-15 "#62 (T044) AC2"
 entry — the same shape of finding, a dispatch host's own configuration rather than the repo
 deciding what a pipeline stage can prove.
+
+## 2026-12-20 — T034-T036 (#704-#707): the shapes User Story 3 needed that `data-model.md` §6 and `contracts/core-cpp.md` do not give
+
+**Context.** `contracts/core-cpp.md` §Engine fixes `select_channel()`'s signature and its refusal
+contract ("refused (`CoreStatus`, nothing changes) if a switch is already outstanding for this
+node ... the second request is refused, not silently queued behind the first") and says the
+accepted request is "queued as a demand item". `data-model.md` §6 lists THREE demand item kinds
+(`EventDrainItem`, `DescChunkItem`, `ParamOpItem`, matching `research.md` R-07's three rings) and
+no channel-switch kind, and its `CoreStatus` block has no status meaning "a switch is already
+outstanding". So the contract requires a refusal the vocabulary cannot express and a queued item
+the data model does not declare. Four concrete gaps, all settled on this branch and all recorded
+here rather than presented as artefact-derived:
+
+1. **The refusal's status.** Added `CoreStatus::SwitchOutstanding`, appended after `InvalidValue`
+   so no enumerator's value moves — the same precedent, and the same recording, as `InvalidValue`
+   itself (2026-10-07 entry). `QueueFull` is about a FIFO with no room and this ring may well be
+   empty; `NotDiscovered` is about the target and this one IS Discovered. Either would tell the
+   caller to retry for the wrong reason.
+2. **A FOURTH demand ring.** `ChannelSwitchItem { node_id, channel }` in `core_types.hpp`, with its
+   own `Ring<…, LIMIT_max_nodes>`. The alternative was no ring: scanning
+   `NodeRecord::switch_outstanding` in `issue_demand()` the way the IDENTIFY scan and the
+   stalled-chunk retry are scanned. Rejected because those two carry rotating cursors precisely
+   because they can have work for ever, while a channel switch is a bounded application request that
+   FIFO order serves exactly — and a scan would need either a fourth cursor or an extra `NodeRecord`
+   flag to distinguish a switch already issued from one not yet issued, which is the state a ring
+   already carries.
+3. **Where it is drained.** AHEAD of all three of R-07's rings, before the FR-020 floor is
+   consulted. FR-020 orders only the three and is silent on a switch, so this is a choice, argued
+   rather than derived: a switch is a direct application request whose own FR-012 window is already
+   running (every superframe it waits is settle budget spent) and which runs with the path muted
+   (`docs/omgp-spec-v0.7.md` §7), and this ring cannot hold the demand phase the way the event ring
+   can — one item per node, nothing re-queues it, and there is no re-issue policy at all
+   (`protocol-l3` §3.2). A pending switch is therefore deliberately NOT counted in
+   `non_event_demand_pending()`: it is served before the event ring regardless, and counting it
+   would defer events for work that is not competing with them. *Claim label:* the cannot-starve
+   half is **proved by construction** from the no-re-queue property; the latency argument for
+   putting it first is **assumed**, with no case measuring a switch's latency against the
+   alternative orders.
+4. **A descriptor with no SWITCHING record.** `descriptor_settle_ms()` answers 0, so such a node's
+   switch times out at the next superframe rather than never. `protocol-l3` §4.1 makes the record
+   required and `l3::validate_descriptor` enforces that, so this is the answer for a blob that
+   reached the cache anyway; a module declaring no switching time is one this host waits no time
+   for, never one it waits for ever (FR-013's own point). Pinned by `FR-012: a descriptor with no
+   SWITCHING record …` in `tests/unit/test_core_channel.cpp`.
+
+**Options.** (a) Ratify all four as they stand and amend `data-model.md` §6, its `CoreStatus`
+block and `research.md` R-07's "three rings" in one human-authored edit. (b) Ratify 1 and 4 and
+rule differently on 2/3 — a scan instead of a ring, or the switch drained after the event ring —
+either of which is a `core/` change of about the same size as this one. (c) Rule that a channel
+switch is not a demand item at all and is issued from the status-poll phase, which FR-002's "every
+enrolled backplane's status poll precedes every other transaction" forbids as written.
+
+**Recommended:** (a). Nothing here changes a wire format, a timing symbol or a vector; all four are
+host-side scheduling and vocabulary, which `CLAUDE.md` rule 1 leaves to this layer. The one that
+most deserves a second opinion is 3, because it is the only one with no falsifier.
+
+**Ruling:** pending — human (Spec Kit artefacts; agents do not edit `specs/**` outside the Spec Kit
+workflow, and `data-model.md`/`research.md` are where three of these four belong).
+
+**Amends:** none. **Supersedes:** none. **Related:** #704, #705, #706, #707, the 2026-10-07
+`InvalidValue` entry (same precedent), the 2026-09-28 `NodeIdPoolExhausted` / `LifecycleEvent::slot`
+entry (same shape: a §7/§6 struct that could not carry an outcome the contract demanded),
+`specs/003-host-core-engine/contracts/core-cpp.md` §Engine, `data-model.md` §6, `research.md` R-07.
+
+## 2026-12-20 — T035/T036 (#706/#707): the parts of `protocol-l3` §3.2/§3.4's host rules this layer cannot keep, and what it does instead
+
+**Context.** §3.4's host rule for `CHANNEL_SETTLED` has two halves — "accept a CHANNEL_SETTLED
+event only for the channel currently outstanding a switch on that node, **and cross-check it
+against the node's own most recent GET_STATUS `active_channel` before un-muting**" (the 2026-09-06
+"#110 F9" ruling). §3.2 says the host times a switch out with the descriptor's declared switching
+time but says nothing about what the host does when the module ANSWERS the `SELECT_CHANNEL` with an
+`ERROR`. Three readings were needed:
+
+1. **The `active_channel` cross-check is not available here, and is not implemented.** This feature
+   gives a status poll to every enrolled BACKPLANE and to no module (FR-002, `issue_next()`), so no
+   module status block ever reaches `CoreEngine` and `NodeRecord` holds no `active_channel` to
+   cross-check against. §3.4 scopes the check to "before un-muting", which is L4's step: trunk §7
+   leaves the audio-path consequences there, and #706's own Out of scope says the same. So the
+   engine keeps the FIRST half (the settle must name the channel asked for) and reports
+   `ChannelSettled`; whoever un-mutes owes the second half. *Claim label:* that no module status
+   block reaches this engine is **proved by construction** from `issue_next()`'s poll phase, which
+   addresses `GET_STATUS` to backplane addresses only.
+2. **`CHANNEL_SETTLED`'s `seq` byte is not checked.** §3.4 defines the detail as `u8 channel,
+   u8 seq`, the `seq` echoing the causing request's own. `l3_seq_` is one counter shared by every
+   request this engine issues and has moved on by the time any settle is drained, and no per-node
+   record of the switch's `seq` exists. Checking the channel alone is sufficient *because* at most
+   one switch is outstanding per node (the refusal above): §3.4 gives the reason for `seq` as "a
+   host that issued several channel switches in quick succession", which this engine cannot do. The
+   residue, stated rather than guarded: a duplicated settle for the SAME channel, arriving while a
+   later switch to that same channel is outstanding, is accepted as that later switch's completion.
+3. **An `ERROR` answer to `SELECT_CHANNEL` leaves the switch OUTSTANDING.** The module refusing the
+   switch (`ERR_UNKNOWN_TARGET` for a channel it does not declare) or trunk §8's bridged `ERR_BUSY`
+   reports nothing at the transaction; FR-013's deadline is then the single route by which the
+   application learns the switch did not happen. One report per request on every path, rather than
+   two report shapes for one outcome — and `data-model.md` §7 has no "switch refused" kind to use as
+   the second. The cost, stated: the application waits out the declared window for an answer the
+   module already gave, and the node's one switch slot is held for that long.
+
+**Options.** For 1: (a) leave it with L4, as here; (b) have the engine poll a module's `GET_STATUS`
+after a settle, which costs a demand item per switch and contradicts FR-002's backplane-only poll
+plan; (c) add `active_channel` to the data model and fill it from a future per-module poll. For 2:
+(a) as here; (b) record the issuing `seq` in `NodeRecord` and match both bytes — one byte of state,
+and the only behaviour it changes is the residue above. For 3: (a) as here; (b) clear the switch and
+report `ChannelSwitchTimedOut` at once, which names a refusal a timeout at an instant that is not
+one; (c) add a `ChannelSwitchRefused` kind to `data-model.md` §7 and report the error code.
+
+**Recommended:** 1(a), 2(b), 3(c). 2(b) and 3(c) are both small and both close a stated residue;
+neither was taken here because 2 changes behaviour no case pins while needing no artefact change,
+and 3 needs a `data-model.md` §7 amendment, which is human-owned.
+
+**Ruling:** pending — human (`docs/protocol-l3.md` §3.2/§3.4 and `data-model.md` §7 are
+human-ruling artefacts; this entry proposes no edit to either).
+
+**Amends:** none. **Supersedes:** none. **Related:** #706, #707, the 2026-09-06 "#110 F9" ruling,
+`docs/protocol-l3.md` §3.2/§3.3/§3.4, `data-model.md` §7, `CoreEngine::settle_matches()`,
+`CoreEngine::tick_switch_timeouts()` and `complete_request()`'s `TxKind::SelectChannel` arm.
+
+## 2026-12-20 — T034/T035 (#705/#706), review round 2 on PR #1085: when FR-012's declared switching window STARTS
+
+**Context.** `protocol-l3` §3.2 and spec FR-012 fix the LENGTH of a channel switch's timeout — "the
+host uses the descriptor's declared switching time as its timeout" — and neither names the instant
+it starts from. Three instants are available to this engine: the `select_channel()` call that
+accepts the request, the superframe whose demand phase puts the `SELECT_CHANNEL` on the wire, and
+the module's own acceptance answer (§3.2's empty payload, which FR-011 calls the acceptance).
+
+T034 took the first. Review round 2 on PR #1085 showed what that costs: the sweep runs at
+`open_superframe()`, **ahead of** the demand phase, so a request still queued when its window
+elapses is reported `ChannelSwitchTimedOut` and then dropped unsent by
+`drain_channel_switches()` — an answer, but never a switch. For a module declaring `settle_ms` 0
+(§3.2's "instant DSP module") or carrying no `SWITCHING` record that is *every* switch: the feature
+cannot work for such a module at all. The same window also let the channel ring hold two items for
+one node, which is fixed separately and by construction (`CoreEngine::forget_queued_switch()`,
+`core_types.hpp`'s `ChannelSwitchItem` block).
+
+**Taken here: the second.** `select_channel()` arms nothing and leaves
+`NodeRecord::switch_deadline_us` at `kSwitchDeadlineUnarmed`, an instant the sweep's own comparison
+can never reach; `drain_channel_switches()` arms it from that superframe's injected `now_us` at the
+instant the request goes on the wire. Reading the clock in `select_channel()` was also the one place
+this engine read time outside a superframe's own `now_us` argument (CLAUDE.md rule 3).
+
+**Options.** (a) Arm at acceptance, as T034 did — rejected above. (b) Arm at issuance, as here: the
+module gets at least its whole declared window, and the only time charged to it that is not its own
+is the `SELECT_CHANNEL` transaction's wire time. (c) Arm at the module's acceptance ANSWER, which is
+FR-011's own word for acceptance and the strictest read of §3.2 — it needs a second arming site in
+`complete_request()`'s `TxKind::SelectChannel` arm *and* one in the `!answered` branch, because a
+switch whose transaction fails outright would otherwise stay outstanding with no deadline at all and
+never be answered. (d) Two deadlines — one for acceptance-to-issuance, one for the module's window —
+which is a second field and a second report shape for what FR-013 makes one answer.
+
+**Residue, stated rather than guarded:** an accepted switch whose request never reaches the wire is
+not answered at all. Reachable only while no demand traffic is issued (a declared bus fault, trunk
+§7) — the item keeps its place and goes out when the fault clears, the same disposition the other
+three rings have under one. The drain's other drop routes cannot leave a switch unanswered: a
+released record has `switch_outstanding` false (FR-010, with its own `NodeRemoved`), and nothing in
+this engine moves a node out of `Discovered` without resetting its record. That last is a **control
+on the current contents of `core/core_engine.cpp`** — every `discovery = Identifying` store there is
+on a node in `Undiscovered`, `Identifying` or `ReadingDescriptor` — not a guarantee.
+
+**Recommended:** (b), as taken — with (c) as the better answer if `complete_request()` is to own the
+switch's whole lifecycle, and worth a ruling because it is one transaction's wire time in the only
+direction that favours the module.
+
+**Ruling:** pending — human (`docs/protocol-l3.md` §3.2 and spec FR-012 are human-ruling artefacts;
+this entry proposes no edit to either).
+
+**Amends:** none — it REFINES, without superseding, the 2026-12-20 T034-T036 entry above, whose
+reading that a descriptor with no `SWITCHING` record reads as `settle_ms` 0 still holds, now
+measured from the wire. **Supersedes:** none. **Related:** #705, #706, PR #1085 review round 2,
+`docs/protocol-l3.md` §3.2, spec FR-011/FR-012/FR-013, `CoreEngine::select_channel()`,
+`CoreEngine::drain_channel_switches()`, `CoreEngine::tick_switch_timeouts()`.

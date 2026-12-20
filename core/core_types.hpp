@@ -102,6 +102,18 @@ constexpr uint64_t kUsPerMs = 1000; // literal-ok: unit conversion, not a protoc
 constexpr uint64_t kModuleOfflineAfterSuspectUs =
     static_cast<uint64_t>(TRUNK_offline_after_suspect_ms) * kUsPerMs;
 
+// NodeRecord::switch_deadline_us for a channel switch that has been ACCEPTED but not yet put on
+// the wire: FR-012's window is the module's own declared switching time and has not started. An
+// instant CoreEngine::tick_switch_timeouts() can never reach, so the exemption needs no second
+// flag and no second test — `now_us < switch_deadline_us` is true for every reading a uint64_t
+// microsecond clock can hold. Not a reachable armed deadline either: arming computes
+// `now_us + settle_ms * kUsPerMs` with settle_ms capped at LIMIT_switching_settle_ms_max (5000 ms),
+// so reaching it would need a clock within 5 s of UINT64_MAX — ~585,000 years of monotonic
+// microseconds (ARGUED from the arithmetic, not measured). The figure was "65 s" until review
+// round 3 on PR #1085: that is uint16_t's own range in milliseconds, not the cap this sentence
+// names. Conservative in the safe direction either way — a narrower margin, same conclusion.
+constexpr uint64_t kSwitchDeadlineUnarmed = UINT64_MAX;
+
 // --- Event flood fault (spec FR-026, research.md R-07 correction) --------------------------
 // FR-026 says a node over "a configured budget" is faulted, and names neither a window nor a
 // count. Ruled 2026-11-24 (docs/OPEN-QUESTIONS.md "RATIFIED — FR-026's flood fault is a run of 256
@@ -162,6 +174,16 @@ enum class CoreStatus : uint8_t {
     // contracts/core-cpp.md's CoreStatus block before 2026-10-07; added there in the same
     // change, with the reasoning in docs/OPEN-QUESTIONS.md (2026-10-07).
     InvalidValue,
+    // A channel switch asked for while one is already outstanding for that node.
+    // contracts/core-cpp.md §Engine requires select_channel() to refuse such a request —
+    // "refused (CoreStatus, nothing changes) if a switch is already outstanding for this node ...
+    // the second request is refused, not silently queued behind the first" — and the block above
+    // had no status that says so: QueueFull is about a FIFO with no room (this ring may well be
+    // empty), NotDiscovered is about the target (this one IS Discovered), and either would tell
+    // the caller to retry for the wrong reason. APPENDED after every existing member, so no
+    // enumerator's value moves. Added by T034 on the same precedent as InvalidValue above, and
+    // recorded the same way in docs/OPEN-QUESTIONS.md (2026-12-20).
+    SwitchOutstanding,
 };
 
 // --- §2 Discovery state (per module) -------------------------------------------------------
@@ -245,10 +267,28 @@ struct NodeRecord {
     // the node stays in ReadingDescriptor and is resumed at the bytes its cache entry already
     // holds. A stated divergence from R-07's ring order (docs/OPEN-QUESTIONS.md, 2026-09-28).
     uint32_t desc_stalled_superframe = 0;
-    // Channel-switch (spec User Story 3):
+    // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
+    // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the
+    // thing being tracked, and it is outstanding from the API call on. One per node, never a
+    // table: at most one switch is outstanding per node (contracts/core-cpp.md's refusal contract,
+    // CoreStatus::SwitchOutstanding above), so the record IS the pending state. Cleared by exactly
+    // two things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` (T036,
+    // protocol-l3 §3.4's host rule) and the deadline elapsing (T035, FR-013).
+    //
+    // `switch_deadline_us` is NOT armed at acceptance. FR-012's timeout is the module's own
+    // declared switching time (protocol-l3 §3.2, §4.1's SWITCHING record), which is the time the
+    // MODULE asked for — so it starts when the module has the request, not when the application
+    // made it. Until then the field holds kSwitchDeadlineUnarmed and
+    // CoreEngine::drain_channel_switches() arms it from the superframe's own now_us at the instant
+    // the request goes on the wire (CLAUDE.md rule 3: an injected reading, never a clock of this
+    // engine's own). Arming it at the API call instead spent the module's window on the demand
+    // ring: a module declaring settle_ms 0 (§3.2's "instant DSP module") had its switch reported
+    // timed out and then DROPPED UNSENT, because the sweep in open_superframe() runs ahead of the
+    // demand phase (review round 2 on PR #1085; pinned by `FR-012: settle_ms = 0 times out at the
+    // next superframe — never 'never', and never before the module has been SENT the switch`).
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
-    uint64_t switch_deadline_us = 0; // set from the descriptor's l3::SwitchingRec::settle_ms
+    uint64_t switch_deadline_us = kSwitchDeadlineUnarmed;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
@@ -456,6 +496,42 @@ static_assert(!is_l3_error_code(kParamFailureNoErrorCode),
 // drain per its own superframe turn (spec FR-025, R-07 correction).
 struct EventDrainItem {
     uint8_t node_id = 0;
+};
+
+// SELECT_CHANNEL to node_id (spec FR-011, protocol-l3 §3.1/§3.2), queued by
+// CoreEngine::select_channel() and issued as a demand item. An item leaves the ring only by being
+// issued or by being dropped — because its node went away under it, or because the switch it
+// belongs to is no longer outstanding.
+//
+// THIS RING NEVER HOLDS TWO ITEMS FOR THE SAME NODE, and that is true BY CONSTRUCTION rather than
+// by the refusal alone: select_channel() is the only writer, and it forgets any item still queued
+// for that node before pushing (CoreEngine::forget_queued_switch()). The refusal
+// (CoreStatus::SwitchOutstanding) is not sufficient on its own — a switch can stop being
+// outstanding while its request is still queued (a CHANNEL_SETTLED drained for it before its
+// demand slot came round, or its node released and re-enrolled), and the next request for that
+// node is then accepted while the stale item is still in the ring. Left there, the drain would
+// peek the STALE item, find the record outstanding for the NEW request and put a SUPERSEDED
+// channel on the wire — the module moved to a channel nobody asked for, while the live request is
+// answered by a settle that then fails settle_matches() (review round 2 on PR #1085; pinned by
+// `AS3/FR-011: a request whose switch was cleared while it waited cannot put a SUPERSEDED channel
+// on the wire`).
+//
+// A FOURTH demand ring, where data-model.md §6 and research.md R-07 name three. The alternative
+// considered was no ring at all, scanning NodeRecord::switch_outstanding in issue_demand() the way
+// the IDENTIFY scan and the stalled-chunk retry are scanned (core_engine.cpp) — rejected because
+// those two passes have a rotating cursor precisely because they can have work for ever, whereas a
+// channel switch is a bounded, application-initiated request that FIFO order serves exactly: a
+// scan would need either a fourth cursor or an extra NodeRecord flag to tell a switch that has been
+// issued from one that has not, which is the state a ring already carries. contracts/core-cpp.md
+// §Engine's own wording for select_channel() is "accepted immediately (queued as a demand item)",
+// which this satisfies literally. Recorded as a divergence from §6/R-07's count, for ruling, in
+// docs/OPEN-QUESTIONS.md (2026-12-20).
+struct ChannelSwitchItem {
+    uint8_t node_id = 0;
+    // The ABSOLUTE channel index asked for (CLAUDE.md rule 2: never a delta, never "the next
+    // one"), carried so the request encodes from the item rather than being recomputed from state
+    // that may have moved while it waited.
+    uint8_t channel = 0;
 };
 
 // Next READ_DESC chunk for node_id, starting at offset (R-09).
