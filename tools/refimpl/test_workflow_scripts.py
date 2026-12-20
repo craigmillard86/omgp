@@ -247,18 +247,19 @@ def _claude_steps(workflow):
 
 
 # The per-loop model pin, keyed by workflow file because that is the granularity the model-tier
-# rulings are written at. MODEL_BY_WORKFLOW is empty because no loop deviates today: the
-# 2026-09-11 ruling put all ten on claude-opus-5. A ruling that moves one loop adds one entry
-# here; it must not be expressed by weakening the comparison below.
+# rulings are written at. The 2026-09-11 ruling put all ten loops on claude-opus-5; the
+# 2026-12-20 ruling (#1101) moved agent-dispatch's `implement` loop alone to claude-opus-5-5 and
+# left the other nine. A ruling that moves one loop adds one entry here; it must not be
+# expressed by weakening the comparison below.
 MODEL_DEFAULT = "claude-opus-5"
-MODEL_BY_WORKFLOW = {}
+MODEL_BY_WORKFLOW = {"agent-dispatch.yml": "claude-opus-5-5"}
 
 
 def test_every_agent_loop_runs_on_opus():
-    """Ruling 2026-09-11 (docs/OPEN-QUESTIONS.md), superseding the 2026-08-31 split: every
-    Claude loop runs claude-opus-5, the implementation loops (dispatch, router auto-fix,
-    mentions, review-fix) as well as the judgement loops. No step may fall back to the action's
-    default model.
+    """Rulings 2026-09-11 and 2026-12-20 (docs/OPEN-QUESTIONS.md): every Claude loop runs
+    claude-opus-5 -- the implementation loops (router auto-fix, mentions, review-fix) as well as
+    the judgement loops -- EXCEPT agent-dispatch's `implement` loop, which runs claude-opus-5-5
+    (MODEL_BY_WORKFLOW). No step may fall back to the action's default model.
 
     The model id is matched as an EXACT token, not a substring. Until 2026-12-20 this asserted
     `"--model claude-opus-5" in args`, which `--model claude-opus-5-5` also satisfies -- so it
