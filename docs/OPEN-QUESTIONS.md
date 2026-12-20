@@ -7752,3 +7752,47 @@ too" entry stands exactly as made; #1101's own entry will amend its agent-dispat
 **Supersedes:** none. **Related:** #1098, #1099, #1101, #362 (the precedent, closed 2026-09-11),
 #365 (`.claude/settings.json`'s `"model": "sonnet"`, closed without action and out of scope),
 `docs/GOVERNANCE.md` §1/§3, `docs/DEFINITION-OF-READY.md`, `test_every_agent_loop_runs_on_opus`.
+
+---
+
+## 2026-12-20 — Model tiers: agent-dispatch's `implement` loop moves to claude-opus-5-5
+
+**Context.** The second half of the #1098 split (#1101). The 2026-12-20 "#1098 split" entry above
+records why the half is separate: the pinning test is made falsifiable first (#1099), and the
+workflow edit is human-push work because the agent App has no `workflows` permission.
+
+**Ruling:** the `implement` job of `.github/workflows/agent-dispatch.yml` — and only that loop —
+runs `claude-opus-5-5`. Both its `agent` step and its #361 retry twin `agent_retry` carry
+`--model claude-opus-5-5`; the two read the same prompt precisely so they cannot diverge
+(`agent-dispatch.yml:220-224`), so they cannot differ in model either. The other nine Claude loops —
+the other eleven `claude-code-action` steps — stay on `claude-opus-5`. Authorised by the maintainer
+direction recorded on #1098: "Approved" and then, after `ready-gate` refused T3 dispatch,
+"Split the story" (2026-12-20). The human push of this change is the second gate and is not
+enacted by this entry.
+
+**Enacted by:** `MODEL_BY_WORKFLOW = {"agent-dispatch.yml": "claude-opus-5-5"}` in
+`tools/refimpl/test_workflow_scripts.py` (one table entry; the comparison is unchanged), the two
+`--model` lines, and the `review-fix.yml` comment that read "like every agent loop" and would
+otherwise contradict the code. **Demonstrated, by `test_every_agent_loop_runs_on_opus`:** red
+against `main`'s workflows with the new expectation in place, naming the workflow and the id it
+found (`'agent-dispatch.yml', 'Claude Code — implement task', "model is 'claude-opus-5', expected
+'claude-opus-5-5'"`), green after the two lines. That test also fails if only one of the two steps
+moves, since each is compared to the same expectation.
+
+**Assumption, not a verified fact** (CLAUDE.md rule 11): that `claude-opus-5-5` is available to the
+`CLAUDE_CODE_OAUTH_TOKEN` subscription. Nothing in this repo demonstrates it; claude-opus-5, by
+contrast, has run in the judgement loops since 2026-08-31. **Falsified by** the post-merge check,
+which is not a merge blocker: the first `agent-dispatch` run after merge shows `claude-opus-5-5` in
+its `modelUsage`, and the next `claude-review` run still shows `claude-opus-5`. If the id is
+unavailable the failure lands in the `implement` loop, so that check is the revert trigger; the
+revert is the two lines plus the table entry.
+
+**Not decided here:** the other nine loops; `ci-failure-router` auto-fix and `review-fix`
+(implementation loops, but not `implement`); `.claude/settings.json`'s `"model": "sonnet"`
+(#365); any `claude_args` flag other than `--model`; any "latest model" indirection — pinned
+literals are what keep the split a reviewable diff (2026-08-31 entry).
+
+**Amends:** the 2026-09-11 "Model tiers: the implementation loops move to claude-opus-5 too" entry
+— its agent-dispatch half only; its other nine loops stand unchanged. **Supersedes:** none.
+**Related:** #1098, #1099, #1101, #362, `docs/GOVERNANCE.md` §1/§3,
+`test_every_agent_loop_runs_on_opus`.

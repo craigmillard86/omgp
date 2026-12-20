@@ -303,9 +303,11 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allowed_bots: claude,github-actions   # the triggering comment is claude[bot]'s verdict; a github-actions dispatch is the manual path
           prompt: ${{ steps.prompt.outputs.text }}
-          # claude-opus-5, like every agent loop (model-tier ruling 2026-09-11, superseding the
-          # 2026-08-31 split that left the implementation loops on the action default). Pinned
-          # by test_every_agent_loop_runs_on_opus.
+          # claude-opus-5 (model-tier ruling 2026-09-11, superseding the 2026-08-31 split that
+          # left the implementation loops on the action default). NOT "like every agent loop"
+          # since 2026-12-20: that ruling moved agent-dispatch's `implement` loop alone to
+          # claude-opus-5-5 and left this one and the other eight here. Pinned per loop by
+          # test_every_agent_loop_runs_on_opus.
           claude_args: |
             --model claude-opus-5
             --allowedTools "Bash(./pipeline.sh*),Bash(git*),Bash(gh pr view*),Bash(gh pr diff*),Bash(gh pr comment*),Bash(gh pr edit ${{ needs.gate.outputs.pr }} --body-file /tmp/pr-body.md),Edit,Read,Write,Grep,Glob"
