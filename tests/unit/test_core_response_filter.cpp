@@ -653,10 +653,20 @@ TEST_CASE("#158 receiver rule: a response naming an in-range module id assigned 
 // Scope: responses only; the transaction's own fate; health
 // =================================================================================================
 
-TEST_CASE("#158 receiver rule: only RESPONSES are screened — a header without FLAG_response is "
-          "not subject to the rule") {
-    // The wire cannot carry this to the engine (link::Master hands complete_request() only a frame
-    // it accepted as the answer), so it is handed to the rule's one entry point directly.
+TEST_CASE("#158 receiver rule: the L3 response flag does NOT exempt an answer from the rule — the "
+          "rule is applied against the ANSWERING FRAME, not against the sender's own direction "
+          "bit") {
+    // trunk §5 conditions the rule on the answering frame: "applied where the L3 header is read,
+    // against the L2 src the link layer reports for the answer". link::Master accepts an answer on
+    // L2 fields alone (link/master.cpp: f.response && f.src == dst_ && f.dst == host_addr_ &&
+    // f.seq == seq_) and copies the payload opaquely — L2 never interprets a payload (trunk §4).
+    // The L3 flags byte therefore sits INSIDE a payload the answering station chooses freely, so
+    // if bit0 clear meant "not this rule's to judge", one bit would turn the whole rule off for
+    // every forged node_id — the same shape as the payload_len hole above. Both sections differ in
+    // that one byte and in nothing else, and must reach the same verdict.
+    // Handed to the rule's one entry point directly because MockL3Node always sets bit0 in an
+    // answer; that the wire can carry a cleared one is link/master.cpp's acceptance test above,
+    // read, not driven here.
     Rig rig;
     rig.bring_up(kBp1);
     uint8_t msg[8] = {};
@@ -665,32 +675,46 @@ TEST_CASE("#158 receiver rule: only RESPONSES are screened — a header without 
     h.node_id = omgp::ADDR_module_max; // assigned to no slot: a response saying this IS discarded
     h.seq = 1;
     h.payload_len = 0;
+    const uint8_t flags = GENERATE(uint8_t{0}, static_cast<uint8_t>(omgp::FLAG_response));
+    INFO("L3 flags " << static_cast<unsigned>(flags));
+    h.flags = flags;
     size_t len = 0;
+    REQUIRE(omgp::l3::encode_header(h, msg, sizeof msg, len) == omgp::l3::Status::Ok);
+    omgp::link::FrameFields f{};
+    f.dst = omgp::ADDR_host;
+    f.src = kBp1;
+    f.response = true;
+    f.len = static_cast<uint8_t>(len);
+    f.payload = msg;
+    CHECK_FALSE(Bk::screen_response(rig.engine(), f));
+    CHECK(rig.engine().discarded_responses(kBp1) == 1u);
+    CHECK(total_discards(rig.engine()) == 1u);
+}
 
-    SECTION("without FLAG_response: let through, nothing counted") {
-        h.flags = 0;
-        REQUIRE(omgp::l3::encode_header(h, msg, sizeof msg, len) == omgp::l3::Status::Ok);
-        omgp::link::FrameFields f{};
-        f.dst = omgp::ADDR_host;
-        f.src = kBp1;
-        f.response = true;
-        f.len = static_cast<uint8_t>(len);
-        f.payload = msg;
-        CHECK(Bk::screen_response(rig.engine(), f));
-        CHECK(total_discards(rig.engine()) == 0u);
-    }
-    SECTION("with FLAG_response: the same node_id is discarded and counted") {
-        h.flags = omgp::FLAG_response;
-        REQUIRE(omgp::l3::encode_header(h, msg, sizeof msg, len) == omgp::l3::Status::Ok);
-        omgp::link::FrameFields f{};
-        f.dst = omgp::ADDR_host;
-        f.src = kBp1;
-        f.response = true;
-        f.len = static_cast<uint8_t>(len);
-        f.payload = msg;
-        CHECK_FALSE(Bk::screen_response(rig.engine(), f));
-        CHECK(rig.engine().discarded_responses(kBp1) == 1u);
-    }
+TEST_CASE("#158 receiver rule: clearing the L3 response flag does not exempt an ACCEPTABLE id "
+          "either — the verdict depends on the node_id and the answering src alone") {
+    // The control beside the case above: the same two flag bytes over an id the rule accepts, so
+    // that "the flag changes nothing" is shown on both verdicts and not only on the discard.
+    Rig rig;
+    const uint8_t mine = rig.bring_up(kBp1);
+    uint8_t msg[8] = {};
+    omgp::l3::Header h{};
+    h.opcode = omgp::OP_GET_STATUS;
+    h.node_id = mine;
+    h.seq = 1;
+    h.payload_len = 0;
+    h.flags = GENERATE(uint8_t{0}, static_cast<uint8_t>(omgp::FLAG_response));
+    INFO("L3 flags " << static_cast<unsigned>(h.flags));
+    size_t len = 0;
+    REQUIRE(omgp::l3::encode_header(h, msg, sizeof msg, len) == omgp::l3::Status::Ok);
+    omgp::link::FrameFields f{};
+    f.dst = omgp::ADDR_host;
+    f.src = kBp1;
+    f.response = true;
+    f.len = static_cast<uint8_t>(len);
+    f.payload = msg;
+    CHECK(Bk::screen_response(rig.engine(), f));
+    CHECK(total_discards(rig.engine()) == 0u);
 }
 
 TEST_CASE("#158 receiver rule: a payload_len past LIMIT_max_l3_payload does not exempt a response "

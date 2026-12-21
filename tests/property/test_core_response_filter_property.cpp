@@ -119,12 +119,14 @@ TEST_CASE("#158 property: screen_response() never crashes or over-reads on arbit
         f.len = static_cast<uint8_t>(len);
         f.payload = bytes.empty() ? nullptr : bytes.data();
         // The rule restated over RAW bytes: a buffer too short to hold a header carries no
-        // node_id to judge and is let through; so is a message without FLAG_response; anything
-        // else is judged on its node_id byte, whatever the remaining header bytes say. Written
-        // this way on purpose, so that a header defect that is not about node_id — an out-of-
-        // range payload_len, a reserved flag bit, an unknown opcode — cannot exempt a forged id.
+        // node_id to judge and is let through; ANYTHING ELSE is judged on its node_id byte,
+        // whatever every other header byte says. Written this way on purpose, so that no header
+        // byte that is not the node_id — an out-of-range payload_len, the flags byte's direction
+        // bit (which the answering station picks freely inside an opaque payload, trunk §4), a
+        // reserved flag bit, an unknown opcode — can exempt a forged id. Each of those bytes is
+        // arbitrary across the cases below, so the oracle asserts no exemption anywhere.
         bool want = true;
-        if (len >= omgp::l3::HEADER_LEN && (bytes[3] & omgp::FLAG_response) != 0u) {
+        if (len >= omgp::l3::HEADER_LEN) {
             want = oracle(unassigned, f.src, bytes[1]);
         }
         const bool got = Bk::screen(engine, f);
