@@ -80,12 +80,20 @@ protected: ~ByteWire() = default;
   keyed down at exactly that instant, as the Master does.)*
   - **What the yield costs, stated here rather than left to be rediscovered:** the Master accepts a
     response whose opening FLAG **starts** strictly before `request_end + TRUNK_T_resp_us`, so a
-    late response whose preceding traffic ends at `request_end + T_resp - T_gap - 1` now keys down
-    **on** that deadline instead of one microsecond before it — the host times the attempt out and
-    trunk §7 retries it with the same `seq` (idempotent, golden rule 2). One start instant out of
-    the late window is given up for the tie-break; demonstrated by `tests/unit/
-    test_link_responder.cpp` "the yield gives up exactly one late-response start instant …" and
-    recorded in `docs/OPEN-QUESTIONS.md` 2026-12-21 (red team on #527 @`0445d25`, finding 1).
+    late response that would have keyed down on the last instant inside that window now keys down
+    **on** the deadline instead — the host times the attempt out and trunk §7 retries it with the
+    same `seq` (idempotent, golden rule 2). What is given up is the *first poll instant at* `last
+    activity + T_gap`, not a fixed microsecond: the engine transmits at a `poll()` instant, so
+    wherever the node's poll grid contains that instant the key-down slips by **one poll
+    interval**, and the losing traffic-end instant is `deadline − T_gap − poll interval` (one
+    microsecond only on a one-microsecond grid). On a grid that misses `last activity + T_gap`
+    nothing is given up, because the pre-tie-break engine missed the deadline there too.
+    Demonstrated by `tests/unit/test_link_responder.cpp` "the yield gives up the last
+    late-response start instant the host's T_resp window accepts …" (one-microsecond grid) and "on
+    a coarser poll grid the yield costs one POLL INTERVAL …" (1, 2, 5 and 10 µs grids), and
+    recorded in `docs/OPEN-QUESTIONS.md` 2026-12-21 — the cost entry (red team on #527 @`0445d25`,
+    finding 1) and the appended correction to its reachable-set sentence (red team @`7790448`,
+    finding 1).
 - `receive()` is the only receive path: each engine drains it until it returns false,
   consuming every byte due in that same drain — for the Responder and for Master's own
   `poll(now)`, at the start of every call; for Master's `begin()`, which shares the same

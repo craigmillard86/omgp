@@ -8061,3 +8061,60 @@ scenario in `tests/scenarios/` places foreign traffic on a single chosen microse
 **Ruling:** PENDING — human (accept the cost, or re-shape the margin). **Amends:** the 2026-09-14
 entry "T_gap tie-break: ruled, the node yields" — it states the rule and the capped-path carve-out
 but not this cost. **Supersedes:** none. **Related:** #527, #528, PR #1150.
+
+---
+
+## 2026-12-21 — Correction: what the T_gap yield costs is one POLL INTERVAL, not one microsecond
+
+**Context:** the entry above ("What the T_gap yield costs", same date) offers a maintainer three
+reasons to accept the cost, one of which reads: "the window lost is one microsecond of a 200 µs
+window, **reachable only when another station's last byte ends on that one instant**". The red team
+on PR #1150 @`7790448` (finding 1) showed that clause is false, and it is corrected here rather than
+edited there (entries are append-only). The same clause appeared in
+`tests/unit/test_link_responder.cpp` and in the `specs/002-trunk-link-layer/contracts/`
+`byte-wire-and-clock.md` bullet; both are corrected in the same commit, and the test case the entry
+cites is renamed so its "exactly one" is scoped to the grid it polls on — "the yield gives up the
+last late-response start instant the host's T_resp window accepts (one-microsecond poll grid)".
+
+**What is actually true.** The Responder keys down at a `poll()` instant, not at a microsecond.
+Where the node's poll grid **contains** `last activity + T_gap` — the instant the pre-#527 engine
+keyed down on — the yield pushes the key-down to the *next* poll, so the delay is one poll interval
+and the losing traffic-end instant is `deadline − T_gap − poll interval`. The named microsecond
+(`request_end + T_resp − T_gap − 1`) is the special case of a one-microsecond grid, which only a
+per-microsecond test loop produces. Where the grid **misses** `last activity + T_gap` nothing is
+given up: the first poll at or past `last activity + T_gap` is then the same poll this engine picks,
+so both forms of the expression make, or both miss, the host's deadline. The reachable set is
+therefore "one poll interval of delay, on a grid containing that instant", bounded in traffic-end
+terms by `T_resp − T_gap − T_turn_max` (= 50 µs at the generated values), since outside that span
+the response is not on the late path at all.
+
+**Recommendation:** accept the cost as corrected, and state it in these terms wherever it is
+recorded. The reasons for accepting it are unchanged in kind but weaker in degree, and a maintainer
+should rule on the corrected figure rather than the original: one poll interval of delay, on one
+traffic-end arrangement per poll phase, recovered by a trunk §7 retry with the same `seq` (golden
+rule 2) at a cost of one `T_resp` timeout. The alternative the entry above rejects — shrinking the
+margin when `now + T_gap` would land inside the host's window — is rejected for the same reason (the
+node cannot see the host's `deadline_`), and this correction does not change that. What it does
+change is the weight of the "one microsecond of 200 µs" argument: on a 10 µs poll grid it is 10 µs
+of 200, and on a slower poll loop proportionally more.
+
+**Claim label (CLAUDE.md rule 11).** *Demonstrated:* `tests/unit/test_link_responder.cpp` "on a
+coarser poll grid the yield costs one POLL INTERVAL …" is green at this head for poll steps 1, 2, 5
+and 10 µs — in each the node keys down exactly on `deadline` (`request_end=1090`, `deadline=1290`;
+`noise_end` 1239, 1238, 1235 and 1230 respectively). *Measured A/B, not inferred:* with
+`link::kGapYieldStepUs` forced to 0 (the pre-#527 expression) and nothing else changed, the same
+case keys down at 1289, 1288, 1285 and 1280 — all strictly inside `deadline_` — so all four
+arrangements were delivered before #527 and are timed out now, which is what refutes the "one
+instant" clause. Both runs via `./pipeline.sh build unit` on the review-fix runner. *Proved by
+construction:* that a grid missing `last activity + T_gap` gives up nothing, from the engine's
+single expression (`want_us = last_activity + T_gap [+ step]`, `link/responder.cpp`) and the
+deferral's "transmit at the first poll at or past `want_us`". *Not examined:* poll grids coarser
+than `T_gap` itself, and whether any rig-level scenario reaches any of these arrangements
+(unchanged from the entry above — no scenario in `tests/scenarios/` places foreign traffic on a
+chosen instant).
+
+**Ruling:** PENDING — human (the entry above's ruling, taken on the corrected figure). **Amends:**
+none. **Supersedes:** the one quoted clause of the 2026-12-21 entry "What the T_gap yield costs" —
+its "reachable only when another station's last byte ends on that one instant"; the rest of that
+entry, including its arithmetic for the one-microsecond grid, stands. **Related:** #527, #528,
+PR #1150.

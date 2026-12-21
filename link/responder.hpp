@@ -41,9 +41,13 @@ struct RequestHandler {
 // down AT or before last activity + T_gap, so "strictly after" is the uncapped path's property
 // only -- the capped path is #528's, as the 2026-09-14 ruling says (proved by construction from
 // the clamp; the equality case is observed in the red team's experiment on #527 @0445d25, not by
-// a test here). (b) It costs the node one late-response start instant against the host's own
-// T_resp acceptance test, pinned by tests/unit/test_link_responder.cpp "the yield gives up
-// exactly one late-response start instant ..." and recorded in docs/OPEN-QUESTIONS.md 2026-12-21.
+// a test here). (b) It costs the node the last late-response start instant the host's own T_resp
+// window accepts: the engine keys down at a poll() instant, so the delay is one POLL INTERVAL
+// wherever the node's grid contains last activity + T_gap, and one microsecond only on a
+// one-microsecond grid. Pinned by tests/unit/test_link_responder.cpp "the yield gives up the last
+// late-response start instant the host's T_resp window accepts ..." and "on a coarser poll grid
+// the yield costs one POLL INTERVAL ...", and recorded in docs/OPEN-QUESTIONS.md 2026-12-21 (the
+// cost entry and the appended correction to its reachable-set sentence).
 inline constexpr uint64_t kGapYieldStepUs = 1;
 
 // Drives one node's side of a request/response transaction over a ByteWire (trunk §3):
