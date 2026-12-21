@@ -8622,3 +8622,36 @@ target is **by construction**: the assertion compares the list for equality.
 **Ruling:** human, 2026-12-21, in the session. **Amends:** none. **Supersedes:** the
 `Ruling: pending — human` line of the 2026-12-21 "#160: the node state ..." entry above; its text
 otherwise stands. **Related:** #160, #161, #110 F7(4), `docs/protocol-l3.md` §4.
+
+---
+
+## 2026-12-21 — T048 (#719): which mutation is quickstart 003 §4's SC-007 discriminating check?
+
+**Context.** Found while executing `specs/003-host-core-engine/quickstart.md` §4 for T048. The
+SC-007 discriminating check reads: "hardcode the worst-case-bound estimate instead of using
+`last_measured_duration_us` → the demotion never fires (or fires against the wrong target)". Two
+places in `core/core_engine.cpp` fit that wording, and they behave differently under the mutation:
+
+- (a) `cost_estimate()` (`:717`), the only function that chooses between `last_measured_duration_us`
+  and the worst-case bound. Hardcoding the bound there fails budget-admission and ring-order cases
+  in `test_core_discovery` and `test_core_scheduler`. **The SC-007 case
+  (`test_core_scheduler.cpp:817`) still passes**, because demotion never reads `cost_estimate()`.
+- (b) the backplane demotion comparison in `account_overrun()` (`:1333`, `over = duration_us >
+  share`). Replacing `duration_us` with the worst-case bound fails the SC-007 case (`:838`) and the
+  honest-rig case (`:952`), which is the "fires against the wrong target" outcome the text
+  predicts.
+
+**Recommendation:** (b). It is the only reading under which the quoted consequence happens. The
+§4 text should then name `account_overrun()` and the transaction's measured `duration_us`, not
+`last_measured_duration_us`.
+
+**Safe default taken:** none needed. T048 records the outcomes of both readings and changes no
+code and no quickstart text. The correction is tracked in #1293.
+
+**Claim label (CLAUDE.md rule 11).** **Demonstrated** in the T048 session at `977fde7` by
+`./pipeline.sh build unit` under each mutation, then a clean re-run (outputs are in the T048 PR
+body). That demotion does not read `cost_estimate()` is read off the current source, a control
+on today's code and not a guarantee.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #719, #1293,
+spec SC-007/FR-027/FR-028, research.md R-11.
