@@ -193,7 +193,16 @@ enum class CoreStatus : uint8_t {
 // ReadingDescriptor: cache miss; READ_DESC chunks (R-09) in flight, bytes_received < desc_len.
 // Discovered: descriptor known (fresh read or cache hit); channel/parameter operations and
 // status polling begin.
-enum class DiscoveryState : uint8_t { Undiscovered, Identifying, ReadingDescriptor, Discovered };
+// DescriptorUnreadable (#161; protocol-l3 §4 "Read budget", #110 F8): the node spent its READ_DESC
+// budget for this attach, or its desc_crc changed without a re-insertion. It is not read again
+// until it is physically re-attached. APPENDED, so no existing enumerator's value moves.
+enum class DiscoveryState : uint8_t {
+    Undiscovered,
+    Identifying,
+    ReadingDescriptor,
+    Discovered,
+    DescriptorUnreadable,
+};
 
 struct DescriptorCacheEntry; // §5, below — NodeRecord holds a pointer to one
 
@@ -609,6 +618,14 @@ enum class LifecycleKind : uint8_t {
     // BACKPLANE address and `slot` the slot that went unassigned: the slot has no node id, which
     // is the whole finding. Recorded in docs/OPEN-QUESTIONS.md (2026-09-28).
     NodeIdPoolExhausted,
+    // #161 (protocol-l3 §4 "Read budget", §3.1 READ_DESC response rule; #110 F8): a node entered
+    // DiscoveryState::DescriptorUnreadable, reported once per entry. Unreadable: its READ_DESC
+    // budget (LIMIT_desc_read_attempt_budget) ran out. Changed: an IDENTIFY answered a desc_crc
+    // different from the one recorded at this attach, with no re-insertion between ("itself a
+    // fault signal, not a cue to re-read"). Host-side faults in the 2026-12-20 sense (#1136):
+    // conditions host-core keeps and reports, not link-layer health states. APPENDED.
+    NodeDescriptorUnreadable,
+    NodeDescriptorChanged,
 };
 
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file

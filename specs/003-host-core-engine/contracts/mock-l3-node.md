@@ -45,6 +45,14 @@ so a corrupted-on-purpose scripted answer is still expressed as real wire bytes,
 shortcut that skips framing. Time is explicit (`advance_to(t)`, no sleeping), matching
 `research.md` R-11 and CLAUDE.md rule 3.
 
+## Answering a different READ_DESC offset *(Added 2026-12-21, #161)*
+
+`set_desc_offset_fault(node, honest, offset)`: the node's next `honest` `READ_DESC` answers echo the
+request's offset; every answer after them carries `offset` in its `offset` field instead. The
+bytes are still taken at the requested offset. It models a module breaking protocol-l3 §3.1's
+READ_DESC response rule (#110 F8). Off until called; the replay of a retried seq (trunk §7)
+re-sends the stored answer and consumes nothing, as for every other step.
+
 ## What this double is for, and what it is not
 
 Sufficient for `CoreEngine`'s own unit tests: discovery of one backplane with a handful of

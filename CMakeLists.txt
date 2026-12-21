@@ -126,6 +126,8 @@ omgp_add_catch_test(test_core_lifecycle tests/unit/test_core_lifecycle.cpp)
 # Accept-then-settle SELECT_CHANNEL, the descriptor-declared settle timeout and CHANNEL_SETTLED
 # handling (spec 003 T033-T036, User Story 3).
 omgp_add_catch_test(test_core_channel tests/unit/test_core_channel.cpp)
+# The READ_DESC response rule, the per-attach read budget and descriptor-unreadable (#161).
+omgp_add_catch_test(test_core_descriptor_read tests/unit/test_core_descriptor_read.cpp)
 
 # --- host-only tools ---
 add_executable(crc_helper tools/crc_helper.cpp)

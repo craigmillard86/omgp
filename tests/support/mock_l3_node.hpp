@@ -214,6 +214,12 @@ class MockL3Node : public omgp::link::ByteWire {
     // (docs/OPEN-QUESTIONS.md 2026-10-08). The measured cost is the same thing either way.
     void set_answer_delay(uint8_t node, uint64_t extra_us);
 
+    // Test helper (#161): after `honest` READ_DESC answers that echo the request's offset, every
+    // further READ_DESC answer from `node` carries `offset` in its `offset` field instead — a
+    // module breaking protocol-l3 §3.1's READ_DESC response rule. The bytes are still taken at
+    // the REQUESTED offset; only the echoed field lies. Off until called.
+    void set_desc_offset_fault(uint8_t node, size_t honest, uint16_t offset);
+
     // Test helper: how many L3 requests this double has processed (answered, errored or
     // deliberately left unanswered). A SilenceStep case asserts through this that the double
     // SAW the requests it did not answer, rather than never having been addressed.
@@ -253,6 +259,11 @@ class MockL3Node : public omgp::link::ByteWire {
 
     struct NodeState {
         uint64_t answer_delay_us = 0; // set_answer_delay(); 0 = trunk §9's turnaround alone
+        // set_desc_offset_fault(): READ_DESC answers still to echo honestly, then the offset to
+        // name instead. Unarmed by default.
+        bool desc_offset_fault = false;
+        size_t desc_honest_left = 0;
+        uint16_t desc_fault_offset = 0;
         const L3Step* steps = nullptr;
         size_t count = 0;
         bool consumed[kMaxScript] = {};
@@ -288,8 +299,9 @@ class MockL3Node : public omgp::link::ByteWire {
     // Payload builders, each returning an l3::Status so a script the codecs refuse (an
     // out-of-range param value, a slot_count over the wire cap, an ErrorStep code that is not
     // a protocol error code) becomes a named fault instead of a silently wrong frame.
-    omgp::l3::Status build_desc_chunk(const DescChunkStep& s, const omgp::l3::Bytes& req,
-                                      uint8_t* out, size_t& n, bool& bad_request);
+    omgp::l3::Status build_desc_chunk(NodeState& ns, const DescChunkStep& s,
+                                      const omgp::l3::Bytes& req, uint8_t* out, size_t& n,
+                                      bool& bad_request);
     omgp::l3::Status build_param(const ParamStep& s, const omgp::l3::Header& req,
                                  const omgp::l3::Bytes& payload, uint8_t* out, size_t& n,
                                  bool& is_error, bool& bad_request);
