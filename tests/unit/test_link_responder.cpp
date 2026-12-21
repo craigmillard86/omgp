@@ -1178,9 +1178,16 @@ TEST_CASE("a response already outside its window is not keyed down on top of ano
     wire.advance_to(other_end + omgp::TRUNK_T_gap_us - 1, responder);
     REQUIRE(wire.transcript_size() == 0);
 
+    // Trunk §3 tie-break (ruling 2026-09-14, #527): at exactly other_end + T_gap the HOST's
+    // gap expires too, and the host is the sole initiator, so the node yields that instant.
+    // Before #527 this case pinned the transmit AT other_end + T_gap; the node now moves one
+    // Clock step later, never earlier, so this is a tightening, not a weakening.
     wire.advance_to(other_end + omgp::TRUNK_T_gap_us, responder);
+    REQUIRE(wire.transcript_size() == 0);
+    wire.advance_to(other_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs, responder);
     REQUIRE(wire.transcript_size() == 1);
-    REQUIRE(wire.transcript(0).tx_start_us == other_end + omgp::TRUNK_T_gap_us);
+    REQUIRE(wire.transcript(0).tx_start_us ==
+            other_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs);
     REQUIRE(wire.transcript(0).dst == kPeer);
     REQUIRE(wire.transcript(0).seq == 1);
     // FR-014: transmitted, not dropped, and counted as outside its window.
@@ -1700,9 +1707,16 @@ TEST_CASE("a late response goes out T_gap after the last byte the engine saw whe
     for (uint64_t t = noise_end; t <= noise_end + 4 * omgp::TRUNK_T_gap_us; t += byte_us())
         wire.advance_to(t, responder);
 
+    // Trunk §3 tie-break (ruling 2026-09-14, #527): the node transmits strictly after
+    // noise_end + T_gap, at the first poll() at or past noise_end + T_gap + one Clock step.
+    // This loop polls once per byte time, so that is the first loop instant >= the yield
+    // instant -- computed, not restated, so the case pins the rule and not the cadence.
+    const uint64_t yield_at = noise_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs;
+    const uint64_t first_poll = noise_end + ((yield_at - noise_end + byte_us() - 1) / byte_us()) * byte_us();
     INFO("noise_len=" << noise_len << " noise_end=" << noise_end);
     REQUIRE(wire.transcript_size() == 1);
-    REQUIRE(wire.transcript(0).tx_start_us == noise_end + omgp::TRUNK_T_gap_us);
+    REQUIRE(wire.transcript(0).tx_start_us == first_poll);
+    REQUIRE(wire.transcript(0).tx_start_us > noise_end + omgp::TRUNK_T_gap_us);
     REQUIRE(responder.stats().late_responses == 1);
     // Nothing of the noise is held: only a request this node owes an answer to takes a hold
     // slot, so the drain always reached the end of the queue here.

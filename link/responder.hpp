@@ -28,6 +28,13 @@ struct RequestHandler {
     ~RequestHandler() = default;
 };
 
+// Trunk §3 gap tie-break (ruling 2026-09-14, "the node yields"; #527): where the host's T_gap
+// and a node's expire at the same instant, only the host may key down. A node cannot see the
+// host's pending gap, so the yield is a margin: the node's earliest transmission after other bus
+// activity is strictly after last activity + T_gap, by the smallest step the injected Clock can
+// represent (one microsecond). Not a timing value of its own: T_gap stays the spec symbol.
+inline constexpr uint64_t kGapYieldStepUs = 1;
+
 // Drives one node's side of a request/response transaction over a ByteWire (trunk §3):
 // schedules the response inside [T_turn_min, T_turn_max] of the request's end, and
 // replays an already-answered sequence byte-for-byte instead of re-invoking the
