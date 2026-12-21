@@ -8325,3 +8325,46 @@ PR #1168's `5e9c9ff` and locally on the merged tree.
 that entry's text otherwise stands as the record of the question. **Related:** #161, #1171, #157,
 #1132, #1136, #1128, #110 F8, PR #1168, `docs/protocol-l3.md` §4,
 `docs/trunk-link-layer.md` §7/§8.
+
+---
+
+## 2026-12-21 — #160: the node state after a descriptor fails the referential-integrity pass has no spec name
+
+**Context.** `docs/protocol-l3.md` §4 "Host admission rules" (amended 2026-09-06, #110 F7(4); text
+landed by #155) says that before admitting a descriptor the host "runs a second pass over it and
+**rejects** one in which a `PARAM_ENUM` names a `param_id` no `PARAM` declares, or a `PARAM` is
+scoped to a channel no `CHANNEL.index` declares". Its neighbour rule, "Read budget", names its
+end state (`descriptor-unreadable`). This one does not: §4 says the descriptor is rejected but not
+what state the node is in afterwards. #160's acceptance criterion says to take the name from #155's
+§4 amendment, or, if #155 does not name it, to file an entry here rather than invent one. CLAUDE.md
+forbids inventing synonyms for spec concepts. `docs/trunk-link-layer.md` §7's `SUSPECT`/`OFFLINE` are
+health states and do not apply (the 2026-12-20 #1136 ruling keeps host-side conditions out of them).
+
+**Options.**
+(a) `DescriptorRejected` / `descriptor-rejected`: §4's own verb ("rejects"), in the same shape as
+    §4's `descriptor-unreadable` and #161's `DiscoveryState::DescriptorUnreadable`.
+(b) Reuse `DescriptorUnreadable`, with a cause field. This conflates two different conditions. The
+    descriptor WAS read, completely and CRC-correct; its content was refused. An application could
+    then not tell a bridge that never delivered the bytes from a module that serves a malformed
+    descriptor.
+(c) A generic `Faulted` discovery state covering both. This is broader than anything §4 rules, and
+    it would rename #161's ruled state.
+
+**Recommendation:** (a). The node-side lifecycle mirrors `descriptor-unreadable` exactly: reported
+once per attach, no `SET_PARAM`/`SELECT_CHANNEL`/`READ_DESC` while in it, and cleared only by a
+physical re-attach, which permits exactly one further read-and-admit attempt. Only the cause differs.
+
+**Safe default taken (PR for #160, branch `task/160`).** Option (a) is used as the identifier:
+`DiscoveryState::DescriptorRejected`, `LifecycleKind::NodeDescriptorRejected` (carrying
+`LifecycleEvent::rejected_status`, which is `DanglingParamEnum` or `DanglingParamScope`). Each name
+is an APPENDED enumerator in `core/core_types.hpp`, so a ruling that picks another name is a
+rename with no wire, YAML or vector impact. The two verdict names (`AdmissionStatus::
+DanglingParamEnum`, `DanglingParamScope`) are the examples #160's own acceptance criteria give.
+They sit in a separate enum, distinct from `l3::Status` by construction.
+
+**Claim label (CLAUDE.md rule 11).** That the name is unruled is read off the text: `docs/protocol-l3.md`
+§4 at `ba39dcc` contains "rejects" and no state name. It is a question of vocabulary and implies no
+behaviour. The behaviour is **demonstrated by** `tests/unit/test_core_descriptor_admission.cpp`.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #160, #155,
+#161, #110 F7(4), #1136, `docs/protocol-l3.md` §4.
