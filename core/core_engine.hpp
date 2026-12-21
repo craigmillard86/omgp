@@ -295,19 +295,18 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
   private:
     friend struct CoreEngineTestSeam;
 
-    // R-10's id pool. One flag per id, indexed by the id itself; the id space IS the parameter
-    // ring's capacity (core_types.hpp's static_assert ties ParamRequestId's width to it), so a
-    // fixed array is the whole pool and claiming is a first-free scan — no counter that could
-    // hand out an id already outstanding, and no allocation (CLAUDE.md rule 5). An id is
-    // claimed by get_param() and released only when its result is DELIVERED, which is why
-    // drain_callbacks() starving the param ring would wedge the pool (the alternation there
-    // exists partly for this).
     // trunk §5 / protocol-l3 §2 receiver rule (#158). screen_response() is the one place an
     // answered transaction's response is checked: true lets it through to complete_request()'s
     // ordinary path, false means it was discarded and counted against response.src.
     // response_node_id_acceptable() is the rule alone, over this engine's slot table.
     bool screen_response(const link::FrameFields& response);
     bool response_node_id_acceptable(uint8_t src, uint8_t node_id) const;
+    // R-10's id pool. One flag per id, indexed by the id itself; the id space IS the parameter
+    // ring's capacity (core_types.hpp's static_assert ties ParamRequestId's width to it), so a
+    // fixed array is the whole pool and claiming is a first-free scan — no counter that could
+    // hand out an id already outstanding, and no allocation (CLAUDE.md rule 5). An id is
+    // claimed by get_param() and released when its result is DELIVERED or when that delivery
+    // is REFUSED by the full §8a ring (R-10 as ruled 2026-12-20, #1125).
     bool claim_request_id(ParamRequestId& out_id);
     void release_request_id(ParamRequestId id);
     // Shared admission check for both parameter calls: the node must be in use and Discovered.
@@ -735,8 +734,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
-    // delivered. Sized by the ring's capacity, which is also the id space (core_types.hpp's
-    // static_assert), so every id a first-free scan can return is addressable here.
+    // delivered or its delivery refused. Sized by the ring's capacity, which is also the id space
+    // (core_types.hpp's static_assert), so every id a first-free scan can return is addressable
+    // here.
     bool request_id_used_[LIMIT_max_nodes];
 
     // The receiver rule's discard counters (#158): one per trunk address 0x00..0x0F (trunk §5) and,

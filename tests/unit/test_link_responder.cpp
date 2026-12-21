@@ -1178,9 +1178,16 @@ TEST_CASE("a response already outside its window is not keyed down on top of ano
     wire.advance_to(other_end + omgp::TRUNK_T_gap_us - 1, responder);
     REQUIRE(wire.transcript_size() == 0);
 
+    // Trunk §3 tie-break (ruling 2026-09-14, #527): at exactly other_end + T_gap the HOST's
+    // gap expires too, and the host is the sole initiator, so the node yields that instant.
+    // Before #527 this case pinned the transmit AT other_end + T_gap; the node now moves one
+    // Clock step later, never earlier, so this is a tightening, not a weakening.
     wire.advance_to(other_end + omgp::TRUNK_T_gap_us, responder);
+    REQUIRE(wire.transcript_size() == 0);
+    wire.advance_to(other_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs, responder);
     REQUIRE(wire.transcript_size() == 1);
-    REQUIRE(wire.transcript(0).tx_start_us == other_end + omgp::TRUNK_T_gap_us);
+    REQUIRE(wire.transcript(0).tx_start_us ==
+            other_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs);
     REQUIRE(wire.transcript(0).dst == kPeer);
     REQUIRE(wire.transcript(0).seq == 1);
     // FR-014: transmitted, not dropped, and counted as outside its window.
@@ -1282,7 +1289,9 @@ TEST_CASE("a request that completes while a late response waits for the bus is h
     wire.advance_to(mid_b, responder); // A's answer deferred: B is in flight
     REQUIRE(wire.transcript_size() == 0);
 
-    wire.advance_to(end_b + omgp::TRUNK_T_gap_us, responder);
+    // #527: the node yields AT the T_gap instant (trunk §3 tie-break), so poll one Clock step past
+    // it.
+    wire.advance_to(end_b + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs, responder);
     REQUIRE(wire.transcript_size() == 1);
     REQUIRE(wire.transcript(0).seq == 1); // A's answer, sent once the bus was idle
     REQUIRE(wire.transcript(0).dst == kPeer);
@@ -1371,7 +1380,9 @@ TEST_CASE("a request addressed to this node arriving during the wait does not bl
     REQUIRE(wire.transcript_size() == 0); // nothing keyed down inside C
 
     // ...and it still goes out once C has ended and the bus has been idle for T_gap.
-    wire.advance_to(end_c + omgp::TRUNK_T_gap_us, responder);
+    // #527: the node yields AT the T_gap instant (trunk §3 tie-break), so poll one Clock step past
+    // it.
+    wire.advance_to(end_c + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs, responder);
     REQUIRE(wire.transcript_size() == 1);
     REQUIRE(wire.transcript(0).seq == 1); // A's answer, first
     REQUIRE(wire.transcript(0).tx_start_us >= end_c + omgp::TRUNK_T_gap_us);
@@ -1700,13 +1711,211 @@ TEST_CASE("a late response goes out T_gap after the last byte the engine saw whe
     for (uint64_t t = noise_end; t <= noise_end + 4 * omgp::TRUNK_T_gap_us; t += byte_us())
         wire.advance_to(t, responder);
 
+    // Trunk §3 tie-break (ruling 2026-09-14, #527): the node transmits strictly after
+    // noise_end + T_gap, at the first poll() at or past noise_end + T_gap + one Clock step.
+    // This loop polls once per byte time, so that is the first loop instant >= the yield
+    // instant -- computed, not restated, so the case pins the rule and not the cadence.
+    const uint64_t yield_at = noise_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs;
+    const uint64_t first_poll =
+        noise_end + ((yield_at - noise_end + byte_us() - 1) / byte_us()) * byte_us();
     INFO("noise_len=" << noise_len << " noise_end=" << noise_end);
     REQUIRE(wire.transcript_size() == 1);
-    REQUIRE(wire.transcript(0).tx_start_us == noise_end + omgp::TRUNK_T_gap_us);
+    REQUIRE(wire.transcript(0).tx_start_us == first_poll);
+    REQUIRE(wire.transcript(0).tx_start_us > noise_end + omgp::TRUNK_T_gap_us);
     REQUIRE(responder.stats().late_responses == 1);
     // Nothing of the noise is held: only a request this node owes an answer to takes a hold
     // slot, so the drain always reached the end of the queue here.
     REQUIRE(responder.stats().transactions == 1);
+}
+
+TEST_CASE("the yield gives up the last late-response start instant the host's T_resp window "
+          "accepts (one-microsecond poll grid)",
+          "[link][timing:T_gap]") {
+    // What the yield COSTS, pinned rather than left to be rediscovered (red team on #527
+    // @0445d25, finding 1 -- its substance, not its arithmetic: the host's acceptance test
+    // reads the opening FLAG's START instant, `resp_open_us_ < deadline_`
+    // (link/master.cpp:617; resp_open_us_ is assigned ByteWire's `start_us`, :441, and
+    // `start_us` is "the instant of its START bit", link/byte_wire.hpp), so the last start
+    // instant the host accepts is request_end + T_resp - 1, not one byte time earlier).
+    //
+    // A node whose last seen foreign byte ends at request_end + T_resp - T_gap - 1 keyed down
+    // at exactly that last admissible instant before #527; it now keys down one Clock step
+    // later, ON the host's deadline, where Master::poll() has already concluded Timeout.
+    // Trunk §7's retry then recovers the transaction with the same seq (golden rule 2). The
+    // cost is recorded in docs/OPEN-QUESTIONS.md 2026-12-21 and in the byte-wire-and-clock
+    // contract bullet; this case is what makes those entries a demonstration rather than an
+    // assertion.
+    //
+    // SCOPE of this case: it polls every microsecond, so the instant it names is the losing
+    // traffic-end instant for a ONE-MICROSECOND poll grid. The engine keys down at a poll()
+    // instant, not at a microsecond, so on a coarser grid the losing instant moves with the
+    // grid and the delay is one poll interval -- pinned by the case below (red team on #527
+    // @7790448, finding 1, whose correction the appended 2026-12-21 entry records).
+    FakeClock clock;
+    MockWire wire(clock);
+    RecordingHandler handler;
+    Responder responder(wire, clock, handler, kMyAddr);
+
+    const uint8_t p[] = {0x11};
+    const uint64_t request_end =
+        inject_request(wire, request_bytes(kMyAddr, kPeer, false, 1, p, sizeof p), 1000);
+
+    // One foreign byte, ending on the instant that puts the yielded transmission exactly on
+    // the host's deadline.
+    const uint64_t noise_end = request_end + omgp::TRUNK_T_resp_us - omgp::TRUNK_T_gap_us - 1;
+    const uint64_t noise_start = noise_end - byte_us();
+    REQUIRE(noise_start > request_end + omgp::TRUNK_T_turn_max_us); // FR-014's late path
+    const uint8_t noise = 0x5C;
+    REQUIRE(noise != omgp::TRUNK_flag_byte);
+    wire.inject_bytes(&noise, 1, noise_start);
+
+    // Polled every microsecond, so the transcript records the engine's own earliest instant
+    // and not this loop's cadence.
+    for (uint64_t t = noise_start + 1; t <= noise_end + 2 * omgp::TRUNK_T_gap_us; ++t) {
+        wire.advance_to(t, responder);
+        if (wire.transcript_size() > 0)
+            break;
+    }
+
+    REQUIRE(wire.transcript_size() == 1);
+    const uint64_t tx_start = wire.transcript(0).tx_start_us;
+    INFO("request_end=" << request_end << " noise_end=" << noise_end << " tx=" << tx_start);
+    REQUIRE(tx_start == noise_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs);
+    // ...which is the host's T_resp deadline exactly (Master::begin(): deadline_ = tx_end +
+    // T_resp, link/master.cpp:200): an opening FLAG AT deadline_ is not `< deadline_`, so the
+    // host times the attempt out at :627 while this frame is on the wire.
+    REQUIRE(tx_start == request_end + omgp::TRUNK_T_resp_us);
+    REQUIRE(responder.stats().late_responses == 1);
+}
+
+TEST_CASE("on a coarser poll grid the yield costs one POLL INTERVAL, so the traffic-end "
+          "instants that lose the host's T_resp window are as wide as the grid",
+          "[link][timing:T_gap]") {
+    // Red team on #527 @7790448, finding 1. The case above, and the records written with it,
+    // said the cost was reachable "only" when another station's last byte ends on one
+    // particular microsecond. That is the one-microsecond grid's special case: poll() is what
+    // transmits, so where the node's grid CONTAINS last activity + T_gap -- the instant the
+    // pre-#527 engine keyed down on -- the key-down slips to the NEXT poll, one whole poll
+    // interval later, and the losing traffic-end instant is deadline - T_gap - poll_step.
+    //
+    // This case builds exactly that arrangement for several grids and pins both halves: the
+    // instant the pre-#527 engine would have used is on the grid AND inside the host's window
+    // (so the transaction was delivered before #527), and this engine's key-down lands on the
+    // deadline (so it is not). Only poll steps that divide T_gap are generated, which is the
+    // bound and not a counter-example: on a grid that MISSES last activity + T_gap the first
+    // poll at or past that instant is already past it, so both forms of the expression pick
+    // the same poll and nothing is given up -- not because the pre-#527 engine missed the
+    // deadline there, which it routinely did not (red team @50b1270, finding 1). The case
+    // after this one pins that off-grid arrangement.
+    const uint64_t poll_step = GENERATE(uint64_t{1}, uint64_t{2}, uint64_t{5}, uint64_t{10});
+    REQUIRE(omgp::TRUNK_T_gap_us % poll_step == 0); // the grid contains last activity + T_gap
+    FakeClock clock;
+    MockWire wire(clock);
+    RecordingHandler handler;
+    Responder responder(wire, clock, handler, kMyAddr);
+
+    const uint8_t p[] = {0x11};
+    const uint64_t request_end =
+        inject_request(wire, request_bytes(kMyAddr, kPeer, false, 1, p, sizeof p), 1000);
+    // Master::begin(), link/master.cpp:200: deadline_ = tx_end + T_resp.
+    const uint64_t deadline = request_end + omgp::TRUNK_T_resp_us;
+
+    const uint64_t noise_end = deadline - omgp::TRUNK_T_gap_us - poll_step;
+    const uint64_t noise_start = noise_end - byte_us();
+    REQUIRE(noise_start > request_end + omgp::TRUNK_T_turn_max_us); // FR-014's late path
+    const uint8_t noise = 0x5C;
+    REQUIRE(noise != omgp::TRUNK_flag_byte);
+    wire.inject_bytes(&noise, 1, noise_start);
+
+    for (uint64_t t = noise_end; t <= noise_end + 4 * omgp::TRUNK_T_gap_us; t += poll_step) {
+        wire.advance_to(t, responder);
+        if (wire.transcript_size() > 0)
+            break;
+    }
+
+    REQUIRE(wire.transcript_size() == 1);
+    const uint64_t tx_start = wire.transcript(0).tx_start_us;
+    INFO("poll_step=" << poll_step << " noise_end=" << noise_end << " deadline=" << deadline
+                      << " tx=" << tx_start);
+    // The pre-#527 instant: on this grid, and strictly inside the host's acceptance test
+    // (`resp_open_us_ < deadline_`, link/master.cpp:617) -- so this arrangement was delivered.
+    REQUIRE(noise_end + omgp::TRUNK_T_gap_us < deadline);
+    // This head: the next poll, which is the deadline itself -- one poll interval of delay,
+    // and outside the strict `<`.
+    REQUIRE(tx_start == noise_end + omgp::TRUNK_T_gap_us + poll_step);
+    REQUIRE(tx_start == deadline);
+    REQUIRE(responder.stats().late_responses == 1);
+}
+
+TEST_CASE("on a grid that misses last activity + T_gap the yield costs nothing, because both "
+          "forms of the expression round up to the same poll -- not because the deadline was "
+          "already missed there",
+          "[link][timing:T_gap]") {
+    // Red team on #527 @50b1270, finding 1. The two cases above bound the cost to grids that
+    // CONTAIN last activity + T_gap; the records written with them justified that bound with a
+    // false reason -- that off-grid the pre-#527 engine missed the host's deadline anyway. It
+    // routinely did not. The true reason is arithmetic on the grid: when last activity + T_gap
+    // is not itself a poll instant, the first poll at or past it is already past it, so adding
+    // one Clock step cannot reach a later poll. Both expressions pick the SAME instant, and
+    // that instant can sit comfortably inside the host's T_resp window.
+    //
+    // This case pins both halves of that: the key-down is the first poll at or past the
+    // pre-#527 want_us (so the yield moved nothing), and it is strictly inside `resp_open_us_
+    // < deadline_` (link/master.cpp:617) (so "missed the deadline there too" was false). Being
+    // independent of kGapYieldStepUs is the POINT here, not a gap in the pin -- the two cases
+    // above are what pin the constant itself.
+    const uint64_t poll_step = GENERATE(uint64_t{3}, uint64_t{4}, uint64_t{6}, uint64_t{8});
+    FakeClock clock;
+    MockWire wire(clock);
+    RecordingHandler handler;
+    Responder responder(wire, clock, handler, kMyAddr);
+
+    const uint8_t p[] = {0x11};
+    const uint64_t request_end =
+        inject_request(wire, request_bytes(kMyAddr, kPeer, false, 1, p, sizeof p), 1000);
+    // Master::begin(), link/master.cpp:200: deadline_ = tx_end + T_resp.
+    const uint64_t deadline = request_end + omgp::TRUNK_T_resp_us;
+
+    // Slack between the pre-#527 instant and the deadline, so the shared poll both forms pick
+    // is inside the host's window by construction and not by luck: the first poll past
+    // want_pre is at most want_pre + poll_step, so slack > poll_step puts it before deadline.
+    // (Off-grid does NOT by itself mean inside — with slack 5 the shared poll lands ON the
+    // deadline for a 6 µs grid, which is why the bound is stated as "nothing is given up",
+    // not "the deadline is met".)
+    const uint64_t slack = 12;
+    REQUIRE(slack > poll_step);
+    const uint64_t noise_end = deadline - omgp::TRUNK_T_gap_us - slack;
+    const uint64_t noise_start = noise_end - byte_us();
+    REQUIRE(noise_start > request_end + omgp::TRUNK_T_turn_max_us); // FR-014's late path
+    const uint8_t noise = 0x5C;
+    REQUIRE(noise != omgp::TRUNK_flag_byte);
+    wire.inject_bytes(&noise, 1, noise_start);
+
+    const uint64_t grid0 = noise_end + 1;
+    const uint64_t want_pre = noise_end + omgp::TRUNK_T_gap_us; // the pre-#527 want_us
+    // The grid MISSES that instant -- this case's whole premise, so it is a guard and not a
+    // remark: a generator change that put want_pre back on the grid would fail here rather
+    // than silently re-test the case above.
+    REQUIRE((want_pre - grid0) % poll_step != 0);
+
+    for (uint64_t t = grid0; t <= noise_end + 4 * omgp::TRUNK_T_gap_us; t += poll_step) {
+        wire.advance_to(t, responder);
+        if (wire.transcript_size() > 0)
+            break;
+    }
+
+    REQUIRE(wire.transcript_size() == 1);
+    const uint64_t tx_start = wire.transcript(0).tx_start_us;
+    INFO("poll_step=" << poll_step << " noise_end=" << noise_end << " want_pre=" << want_pre
+                      << " deadline=" << deadline << " tx=" << tx_start);
+    // The first poll at or past want_pre: what the pre-#527 engine would have used, and what
+    // this engine uses too -- the yield gave up nothing on this grid.
+    const uint64_t first_poll_pre =
+        grid0 + ((want_pre - grid0 + poll_step - 1) / poll_step) * poll_step;
+    REQUIRE(tx_start == first_poll_pre);
+    REQUIRE(tx_start > want_pre); // strictly after the gap either way, so the rule still holds
+    REQUIRE(tx_start < deadline); // and inside the host's acceptance test, before AND after
+    REQUIRE(responder.stats().late_responses == 1);
 }
 
 TEST_CASE("a burst of back-to-back requests is fully accounted: the few the node can answer "

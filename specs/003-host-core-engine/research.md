@@ -355,8 +355,10 @@ would triple the chunk count for no correctness benefit.
 **Decision**: `GetParam(node_id, param_id, scope)` returns a caller-visible `ParamRequestId`
 (an opaque small integer, assigned by `core/` when the request is queued) immediately; the
 later `on_param_result` callback (R-04) carries that same id back. `ParamRequestId` is scoped
-to outstanding requests only — reused once its result has been delivered — not a
-monotonically increasing global counter, keeping it a `uint8_t` sized against the parameter
+to outstanding requests only — reused once its result has been delivered, or once that
+delivery has been refused by the full §8a ring *(Amended 2026-12-21, #1125: maintainer ruling
+2026-12-20, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on seven pending entries", item 3)* —
+not a monotonically increasing global counter, keeping it a `uint8_t` sized against the parameter
 FIFO's own fixed capacity (R-07) rather than an unbounded value.
 
 **Alternatives considered**: key by `(node_id, param_id)` instead of an opaque id — rejected:
