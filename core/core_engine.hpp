@@ -739,12 +739,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // static_assert), so every id a first-free scan can return is addressable here.
     bool request_id_used_[LIMIT_max_nodes];
 
-    // The receiver rule's discard counters (#158): fixed size, one per trunk address 0x00..0x0F
-    // (trunk §5), allocated with the engine and never resized (CLAUDE.md rule 5), plus one at
-    // bus level for a `src` outside that range.
+    // The receiver rule's discard counters (#158): one per trunk address 0x00..0x0F (trunk §5) and,
+    // as the LAST entry, the bus-level one for a src outside that range. Fixed size, allocated with
+    // the engine and never resized (CLAUDE.md rule 5). One array rather than a table plus a
+    // separate counter so the index that selects the bus-level entry IS the table's end: no
+    // comparison at that edge can then write past it.
     static constexpr size_t kTrunkAddrCount = static_cast<size_t>(ADDR_backplane_max) + 1u;
-    uint32_t discarded_responses_[kTrunkAddrCount] = {};
-    uint32_t discarded_responses_unattributed_ = 0;
+    uint32_t discarded_responses_[kTrunkAddrCount + 1u] = {};
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe()'s producers
     // enqueue, drain_callbacks() is the only reader.

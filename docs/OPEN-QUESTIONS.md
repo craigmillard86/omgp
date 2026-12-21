@@ -8010,3 +8010,40 @@ not as a design those stories must copy.
 **Amends:** the 2026-12-20 "#155: the 2026-09-06 #110 document amendments are enacted" entry — its
 trunk §7 text, to the extent stated. **Supersedes:** none. **Related:** #1132, #1136, #1130, #157,
 #161, #110 F1(b).
+
+---
+
+## 2026-12-21 — #158: a response discarded by the receiver rule cannot be retried at L2 with the same sequence
+
+**Context.** #158 implements the trunk §5 / protocol-l3 §2 receiver rule (#110 F5, ruled
+2026-09-06) in host-core. One of its acceptance criteria says a discarded response "does not complete
+the transaction (it proceeds to timeout per trunk §7, retry reusing the same L2 sequence)". Another
+says no file under `link/` changes. Both cannot hold. `link::Master` accepts an answer whose L2
+`src`, `dst` and `seq` match the open transaction and reports `MasterEvent::Answered`; by then the
+transaction is closed at L2. Only host-core can read the L3 `node_id`, so the discard happens after
+that, and there is no open L2 transaction left to retry with the same sequence.
+
+**What was done (safe default).** Host-core treats a discarded response exactly as a transaction
+that timed out. The health tracker records a failed transaction for the answering address, never a
+success, so three in a row reach `SUSPECT` on trunk §7's ordinary path. Nothing in the response is
+read or attributed to anyone, and the work it carried is handled as any failed transaction's is.
+The trunk §5 text that was ruled says only "discarded and counted", and this satisfies it.
+Demonstrated by `#158 receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT
+after TRUNK_suspect_after_failures discarded answers ...` in `tests/unit/test_core_response_filter.cpp`.
+
+**What is not done.** The same-sequence L2 retry. With it, a forged answer to a request the real node
+would have answered could still be followed, within the same transaction, by the real answer.
+Without it, that transaction fails and its work is re-issued as a new transaction with a new
+sequence. Every L3 operation is idempotent (CLAUDE.md rule 2), so re-issue is safe: it costs one
+transaction, not correctness.
+
+**Options.** (a) Accept the safe default: a discard is a failed transaction, with no L2 retry.
+(b) Give `link::Master` a way for its owner to reject an answer it has accepted, for example a
+"not this answer" call that resumes waiting until `T_resp` and then retries with the same sequence.
+That is a `link/` change with its own contract and tests.
+
+**Recommendation:** (a). The forged-answer case is a misbehaving backplane, which the threat model
+places inside the trust boundary (`docs/THREAT-MODEL.md`), and (b) adds a payload-dependent path to
+an L2 engine that is opaque to payloads by architecture invariant.
+
+**Ruling:** pending — human. **Amends:** none. **Related:** #158, #110 F5, trunk §5, §7.

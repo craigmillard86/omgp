@@ -748,10 +748,13 @@ TEST_CASE(
     h.flags = omgp::FLAG_response;
     size_t len = 0;
     REQUIRE(omgp::l3::encode_header(h, msg, sizeof msg, len) == omgp::l3::Status::Ok);
+    // Both sides of the table's edge: 0x10 is the first address past trunk §5's 0x00..0x0F, and
+    // 0x20 is well past it. No transaction of this engine's can be answered from either.
+    const uint8_t outside = GENERATE(uint8_t{0x10}, uint8_t{0x20});
+    INFO("src " << static_cast<unsigned>(outside));
     omgp::link::FrameFields f{};
     f.dst = omgp::ADDR_host;
-    f.src =
-        0x20; // outside trunk §5's 0x00..0x0F: no transaction of this engine's can answer from it
+    f.src = outside;
     f.response = true;
     f.len = static_cast<uint8_t>(len);
     f.payload = msg;

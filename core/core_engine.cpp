@@ -1444,11 +1444,27 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
     return true;
 }
 
-void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) {
+void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us) {
     const TxKind kind = tx_kind_;
     tx_kind_ = TxKind::None;
     if (kind == TxKind::None) {
         return; // a terminal event with nothing outstanding: not a path this engine creates
+    }
+    // trunk §5 / protocol-l3 §2 receiver rule (#110 F5, ruled 2026-09-06; #158): an answer whose
+    // L3 node_id is neither the answering src nor a module assigned to one of its slots is
+    // DISCARDED and counted, here, before anything below can read it. Everything below then sees
+    // exactly what a transaction that timed out shows it (trunk §7): a failed transaction for
+    // tx_addr_ in the health tracker, never a success, and no payload attributed to anyone. That
+    // is the whole of "a discarded response does not complete the transaction" this layer can
+    // keep: link::Master has already closed the transaction when it reports Answered, so its L2
+    // retry with the same sequence (#158's AC) is not available without a change to link/, which
+    // #158 excludes. Recorded in docs/OPEN-QUESTIONS.md 2026-12-21. Demonstrated by `#158
+    // receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT ...`.
+    link::MasterEvent ev = raw;
+    if (ev.kind == link::MasterEvent::Answered && !screen_response(ev.response)) {
+        ev.kind = link::MasterEvent::Failed;
+        ev.reason = link::MasterEvent::Timeout;
+        ev.response = link::FrameFields{};
     }
     const bool answered = ev.kind == link::MasterEvent::Answered;
     // spec FR-027: the ACTUAL elapsed time of the transaction, from the injected time source
@@ -2664,18 +2680,60 @@ uint32_t CoreEngine::discarded_responses(uint8_t src) const {
 }
 
 uint32_t CoreEngine::discarded_responses_unattributed() const {
-    return discarded_responses_unattributed_;
+    return discarded_responses_[kTrunkAddrCount];
 }
 
 bool CoreEngine::screen_response(const link::FrameFields& response) {
-    (void)response;
-    return true; // RED: #158's receiver rule is not implemented yet
+    // The L3 HEADER only, through the codec (R-02): the rule reads node_id and the response
+    // flag and nothing else, so a response whose payload is malformed is still screened by who
+    // it claims to be, and the per-opcode decoders below complete_request() keep refusing the
+    // payload exactly as before. decode_header() reads at most the header's own bytes and
+    // refuses a shorter buffer (CLAUDE.md rule 7); a null payload is refused before it is
+    // handed one. Demonstrated over arbitrary bytes under ASan/UBSan by `#158 property:
+    // screen_response() never crashes or over-reads on arbitrary bytes`.
+    l3::Header hdr{};
+    if (response.payload == nullptr ||
+        l3::decode_header(response.payload, response.len, hdr) != l3::Status::Ok) {
+        return true; // no node_id to read: not this rule's to judge
+    }
+    // Responses only (protocol-l3 §3: flags bit0). A message without it is not an answer at all,
+    // and the decoders below already refuse it as one (param_answer_payload()'s note).
+    if ((hdr.flags & FLAG_response) == 0u) {
+        return true;
+    }
+    if (response_node_id_acceptable(response.src, hdr.node_id)) {
+        return true;
+    }
+    // Counted against the answering src, which link::Master only reports for a transaction this
+    // engine addressed to it (link/master.cpp: an answer is accepted only from the request's own
+    // dst), so it is always a trunk address in practice. The bus-level counter is for any src
+    // outside the table, so that no discard is ever dropped uncounted.
+    // At src == kTrunkAddrCount `<` and `<=` select the same entry, the bus-level one, which is
+    // why that entry sits at the table's end (the member's note).
+    // mutant-ok(equivalent, cxx_lt_to_le): at src == kTrunkAddrCount both pick the bus-level entry.
+    const size_t slot = static_cast<size_t>(response.src) < kTrunkAddrCount
+                            ? static_cast<size_t>(response.src)
+                            : kTrunkAddrCount;
+    ++discarded_responses_[slot];
+    return false;
 }
 
 bool CoreEngine::response_node_id_acceptable(uint8_t src, uint8_t node_id) const {
-    (void)src;
-    (void)node_id;
-    return true; // RED: #158's receiver rule is not implemented yet
+    // trunk §5: "the answering frame's L2 src itself, or a module node ID the host assigned to a
+    // slot of that src". The assignment is this engine's own slot table (protocol-l3 §2: "the
+    // host maps (backplane, slot) to node ID"), read through node_index() so that the host's
+    // address, a backplane address and every reserved id name no record and are refused unless
+    // they ARE the src. Demonstrated exhaustively over all (src, node_id) pairs by `#158
+    // property: response_node_id_acceptable() agrees with the rule ...`.
+    if (node_id == src) {
+        return true;
+    }
+    const size_t idx = node_index(node_id);
+    if (idx == kNoNodeIndex) {
+        return false;
+    }
+    const NodeRecord& node = nodes_[idx];
+    return node.in_use && node.backplane_addr == src;
 }
 
 bool CoreEngine::claim_request_id(ParamRequestId& out_id) {
