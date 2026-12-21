@@ -285,50 +285,78 @@ unit_sources_plain() {
 # (6831191) below floor (6831192)" while all 30 binaries still report Passed (demonstrated — that
 # run was taken on this branch and the constant reverted in the same session, so the green run
 # certified for T040 is evidence about the NUMBER and not only about the tests).
-# 7079685 = 7079690 executed (32 binaries) minus 5 slack — raised 2026-12-21 at the T044/#715
+# 7599771 = 7599776 executed (33 binaries) minus 5 slack — raised 2026-12-21 at the T044/#715
 # US5 checkpoint of feature 003 (slack rule carried over exactly as the T037 entry above states).
-# Was 6831186. Measured on the ctest path with main merged in AT THE NAMED SHA 36592bb: stage_unit
-# printed `unit: executed 7079690 check(s) (ctest path)` over `unit: verified 32 test binaries`,
-# and the 32 EXECUTED lines in build/native/Testing/Temporary/LastTest.log sum to that total
-# exactly (summed by hand). Read that sha, not "this commit": the first version of this entry
-# recorded 6995276 = 6995281 over 30 binaries, measured on a base taken 59 seconds before PR #1156
-# put two new binaries (test_core_response_filter, test_core_response_filter_property) on main, so
-# it was false of the tree it would have merged into before it was written — see the review record
-# on PR #1201. Cross-check that the two measurements are the same measurement: CI's `native` job
-# at that stale base printed 7075438 over 32 binaries, and 7075438 + 4252 (test_core_lifecycle's
-# growth in 59dee32, the only test change main took after it) = 7079690 exactly.
-# Where the +248499 since the T040 entry's 6831191 comes from (rule 11), over the ANCHORED range
-# `git diff --name-status c1aa7f7..36592bb -- tests/unit tests/property tests/support
-# CMakeLists.txt protocol` (c1aa7f7 holds 6831186; the range ends at a named sha rather than a
-# floating HEAD, which is exactly what let the first version of this entry go stale) — ten M lines
-# and TWO A lines. The two A lines are new binaries, registered by the only CMakeLists.txt change
-# in the range, two additive omgp_add_catch_test lines (no flag, no preset, no removal):
-# test_core_response_filter 80041 and test_core_response_filter_property 116 = +80157. Four
-# binaries with a recorded T040-era figure grew: test_core_channel 213823 -> 322704 (+108881),
-# test_core_params 84604 -> 138930 (+54326), test_core_lifecycle 2424761 -> 2429013 (+4252),
-# test_mock_l3_node 3168 -> 3277 (+109) = +167568. The other ten recorded figures match
-# byte-for-byte (test_core_events 1847534, test_core_discovery 1069734, test_core_scheduler
-# 573884, test_core_callback_queue 2411, test_core_types 897, test_link_master 313287,
-# test_mock_wire 6372, test_link_loop 6145, test_link_busfault 833, test_link_interfaces 6).
-# 80157 + 167568 = 247725; the last +774 sits in the aggregate of the 16 binaries no entry records
-# per-binary; it is measured but NOT attributed to one binary. test_link_responder (83376 here;
-# its source is in the M list, via the #527 work) is the likely carrier, and that is an assumption
-# — the generated header also changed with the YAML.
+# Was 6831186. Measured on the ctest path with main merged in AT THE NAMED SHA 72fec1b (PR #1208,
+# task/1124): stage_unit printed `unit: executed 7599776 check(s) (ctest path)` over
+# `unit: verified 33 test binaries` and `100% tests passed out of 33`, and the 33 EXECUTED lines
+# in build/native/Testing/Temporary/LastTest.log sum to that total exactly (summed by hand).
+# Read that sha, not "this commit". This entry has now been restated TWICE on the same PR, both
+# times because main moved while the PR was open and the committed number was true only of a tree
+# the branch no longer merged into:
+#   (1) 6995276 = 6995281 over 30 binaries, on a base taken 59 seconds before PR #1156 put
+#       test_core_response_filter and test_core_response_filter_property on main;
+#   (2) 7079685 = 7079690 over 32 binaries at 36592bb, overtaken when PR #1168 (ba39dcc) added
+#       test_core_descriptor_read, making 33 — caught by the review of PR #1201, not by a gate.
+# Nothing mechanically ties this constant to the sha it was measured at; closing that gap is a
+# FOLLOW-UP issue off that review, not something this entry does. What the anchor does buy: a
+# base that later ADDS checks leaves the gate green with surplus slack, because the ratchet only
+# moves up — so a stale entry here is an under-ratchet, never a false red.
+# Where the +768585 since the T040 entry's 6831191 comes from (rule 11), in the three anchored
+# hops the base actually took.
+# Hop 1, c1aa7f7..36592bb, +248499 over 30 -> 32 binaries: `git diff --name-status
+# c1aa7f7..36592bb -- tests/unit tests/property tests/support CMakeLists.txt protocol` (c1aa7f7
+# holds 6831186) is ten M lines and TWO A lines. The two A lines are new binaries, registered by
+# the only CMakeLists.txt change in the range, two additive omgp_add_catch_test lines (no flag,
+# no preset, no removal): test_core_response_filter 80041 and test_core_response_filter_property
+# 116 = +80157. Four binaries with a recorded T040-era figure grew: test_core_channel
+# 213823 -> 322704 (+108881), test_core_params 84604 -> 138930 (+54326), test_core_lifecycle
+# 2424761 -> 2429013 (+4252), test_mock_l3_node 3168 -> 3277 (+109) = +167568. 80157 + 167568 =
+# 247725; the last +774 sits in the aggregate of the 16 binaries no entry records per-binary — it
+# is measured but NOT attributed to one binary. test_link_responder (83376 here; its source is in
+# the M list, via the #527 work) is the likely carrier, and that is an assumption — the generated
+# header also changed with the YAML in that range.
+# Hop 2, 36592bb..ba39dcc, +472831 over 32 -> 33 binaries, and this one closes EXACTLY with no
+# remainder: PR #1168 added tests/unit/test_core_descriptor_read.cpp (472748 checks, registered
+# by the single additive omgp_add_catch_test line at CMakeLists.txt:134) and modified
+# tests/unit/test_core_discovery.cpp, which went 1069734 -> 1069817 (+83). 472748 + 83 = 472831,
+# and 7079690 + 472831 = 7552521, the total stage_unit printed at that base on this host.
+# Hop 3, ba39dcc..72fec1b, +47255 over the same 33 binaries, also exact: PR #1208 modified
+# tests/unit/test_core_channel.cpp, which went 322704 -> 369959. No binary was added or removed
+# (`git diff --name-status ba39dcc..72fec1b` names four files, no CMakeLists.txt change). That
+# hop also modified core/core_engine.{cpp,hpp} and core/core_types.hpp, which are inputs to every
+# test_core_* binary, so THOSE counts are not unchanged by construction — they are unchanged by
+# MEASUREMENT: test_core_lifecycle 2429013, test_core_events 1847534, test_core_discovery
+# 1069817, test_core_scheduler 573884, test_core_params 138930, test_core_callback_queue 2411,
+# test_core_types 897, test_core_response_filter 80041, test_core_response_filter_property 116 and
+# test_core_descriptor_read 472748 are each byte-identical to the hop-2 run, so no compensating
+# pair is hiding inside the aggregate. The other 22 binaries (l3, link, smoke) have no changed
+# input of their own in that hop and are unchanged BY CONSTRUCTION; their figures match that run
+# too. All 33 per-binary EXECUTED lines are listed in the commit message.
 # So this raise is still NOT "the checks US5 added" in the SC-009 sense: US5's own suite
 # test_core_lifecycle (T041/#712, implementation T042/T043 in PR #1064, before c1aa7f7) had all
 # 2424761 of its original checks inside the floor since T032/#703, and contributes only the +4252
 # that #1126 added to it on main after T043. The rest is post-T040 growth in existing binaries
-# plus #1156's two new ones — the same "ratchet catching up" reading as T032 and T040.
-# At total-5 the gate still fires if ANY ONE of the 32 binaries stops reporting: the smallest
-# (test_link_interfaces, 6 checks) leaves 7079684, below the floor — demonstrated by that
+# plus the three binaries #1156 and #1168 added — the same "ratchet catching up" reading as T032
+# and T040.
+# At total-5 the gate still fires if ANY ONE of the 33 binaries stops reporting: the smallest
+# (test_link_interfaces, 6 checks) leaves 7599770, below the floor — demonstrated by that
 # arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
-# 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
-# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=7079691, one above the
-# total, `./pipeline.sh unit` printed "executed check count (7079690) below floor (7079691)"
-# while all 32 binaries passed (demonstrated on this branch; constant reverted before commit).
+# 5 checks or fewer, which is a property of the repo's current contents, not a guarantee. Hop 2
+# falsified exactly this sentence for the previous value: that tree executed 7552521 against a
+# floor of 7079685, so 472836 of surplus slack let the 25 smallest of its 33 binaries (384604
+# checks, summed by hand) stop reporting with the COUNT gate still green. (The PR #1201 review
+# put it at "28 of the 32"; that bound does not hold — keeping only the four largest leaves
+# 5920248, BELOW 7079685, so the gate would have fired. 25 is the figure; the finding stands.)
+# The SET gate, tools/check_test_set.py, would still have named any binary that vanished BY NAME;
+# the live exposure was checks disappearing from inside surviving binaries. So the sentence above
+# is re-derived at this total, not carried over.
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=7599777, one above the
+# total, `./pipeline.sh unit` printed "executed check count (7599776) below floor (7599777)"
+# while all 33 binaries passed (demonstrated on this branch; constant reverted before commit).
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
-UNIT_TEST_FLOOR=7079685
+UNIT_TEST_FLOOR=7599771
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
