@@ -87,13 +87,22 @@ protected: ~ByteWire() = default;
     wherever the node's poll grid contains that instant the key-down slips by **one poll
     interval**, and the losing traffic-end instant is `deadline − T_gap − poll interval` (one
     microsecond only on a one-microsecond grid). On a grid that misses `last activity + T_gap`
-    nothing is given up, because the pre-tie-break engine missed the deadline there too.
-    Demonstrated by `tests/unit/test_link_responder.cpp` "the yield gives up the last
-    late-response start instant the host's T_resp window accepts …" (one-microsecond grid) and "on
-    a coarser poll grid the yield costs one POLL INTERVAL …" (1, 2, 5 and 10 µs grids), and
+    nothing is given up, because the first poll at or past that instant is already past it: adding
+    one Clock step cannot reach a later poll, so both forms of the expression pick the same
+    instant — **not** because the pre-tie-break engine missed the host's deadline there, which it
+    routinely did not. (Off-grid does not *by itself* mean the deadline is met: the shared poll can
+    sit past it when the grid is coarse relative to the slack. The bound is "nothing is given up",
+    not "the deadline is met" — whatever that shared poll does, it did it before #527 too.)
+    Demonstrated by `tests/unit/test_link_responder.cpp` "the yield gives up the last late-response
+    start instant the host's T_resp window accepts …" (one-microsecond grid), "on a coarser poll
+    grid the yield costs one POLL INTERVAL …" (1, 2, 5 and 10 µs grids) and "on a grid that misses
+    last activity + T_gap the yield costs nothing …" (3, 4, 6 and 8 µs grids, each with more slack
+    than its poll step, where the key-down is the pre-tie-break instant *and* strictly inside
+    `deadline_`), and
     recorded in `docs/OPEN-QUESTIONS.md` 2026-12-21 — the cost entry (red team on #527 @`0445d25`,
     finding 1) and the appended correction to its reachable-set sentence (red team @`7790448`,
-    finding 1).
+    finding 1), whose statement of the off-grid reason this bullet now matches (red team
+    @`50b1270`, finding 1).
 - `receive()` is the only receive path: each engine drains it until it returns false,
   consuming every byte due in that same drain — for the Responder and for Master's own
   `poll(now)`, at the start of every call; for Master's `begin()`, which shares the same
