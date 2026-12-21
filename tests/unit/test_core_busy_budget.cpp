@@ -753,6 +753,127 @@ TEST_CASE("#157: one busy then one valid answer leaves the count at zero — a n
     CHECK_FALSE(bp_busy(b.rig).backoff);
 }
 
+// =================================================================================================
+// An answer is not evidence unless it DECODES (trunk §7/§8; red team round 1 on PR #1228)
+//
+// trunk §7 conditions every recovery on a "valid response": "Such a node recovers as any OFFLINE
+// node does, on its first valid response", and §6's enrolment rule says the same. An answer L2
+// accepted, whose L3 node id passes the §5 receiver rule (#158), but whose message or error body
+// the codecs reject is not one — so it resets no busy count, ends no back-off, and is not a failed
+// transaction either (trunk §7 lists those: a timeout, a CRC failure, an exhausted busy budget).
+// It is therefore scored as NEITHER, exactly as a busy past an exhaustion is (#1132).
+// =================================================================================================
+
+namespace {
+// A well-formed header naming the answering node whose PAYLOAD the codecs reject: an OP_ERROR
+// response with no error body at all. The shape a merely buggy module produces, not only a
+// hostile one.
+Msg undecodable_from(uint8_t node) {
+    return response(node, omgp::OP_ERROR, nullptr, 0);
+}
+} // namespace
+
+TEST_CASE("#157 (trunk §7): an answer whose payload does not decode is not a valid response — it "
+          "resets no busy count and the budget still exhausts") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    poll(b.rig, busy, t++); // the budget-th busy to the SAME request
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+}
+
+TEST_CASE("#157 (trunk §7): an answer too short to hold a header resets no busy count") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    static const uint8_t runt[2] = {0x00u, 0x00u};
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, nullptr, 0, runt,
+                 sizeof runt, t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    poll(b.rig, busy, t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+}
+
+TEST_CASE("#157 (trunk §7): an answer that does not decode does not end an active back-off and "
+          "reports no NodeBusyBackoffCleared") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(bp_busy(b.rig).backoff);
+    const uint32_t interval = bp_busy(b.rig).interval_us;
+    const uint64_t until = bp_busy(b.rig).until_us;
+    REQUIRE(Bk::backoff_holds(b.rig.engine(), kBp, t));
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(bp_busy(b.rig).interval_us == interval);
+    CHECK(bp_busy(b.rig).until_us == until);
+    CHECK(Bk::backoff_holds(b.rig.engine(), kBp, t));
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 0u);
+}
+
+TEST_CASE("#157 (trunk §7, ruling 2026-12-20 #1132): a node that interleaves an undecodable answer "
+          "with its busies still reaches SUSPECT, and then OFFLINE") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    // Rounds of (budget-1) busies and one undecodable answer — the evasion the red team found.
+    // The undecodable answer scores as neither, so the exhaustions are CONSECUTIVE failed
+    // transactions and the third of them declares SUSPECT; four rounds is the whole of it.
+    uint64_t suspect_at = 0;
+    for (uint32_t round = 0; round < 4u && suspect_at == 0u; ++round) {
+        for (uint32_t i = 0; i + 1u < kBudget && suspect_at == 0u; ++i) {
+            poll(b.rig, busy, t++);
+            if (bp_health(b.rig) == omgp::link::HealthState::SUSPECT) {
+                suspect_at = t - 1u;
+            }
+        }
+        if (suspect_at == 0u) {
+            poll(b.rig, undecodable_from(kBp), t++);
+        }
+    }
+    REQUIRE(suspect_at != 0u);
+    // Nor does it rescue the node from the SUSPECT dwell: §7's 1 s runs on a VALID response.
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t offline_at =
+        suspect_at + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at - 1u);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    Bk::health(b.rig.engine()).tick(offline_at);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#157 (CLAUDE.md rule 7): an answer carrying an UNKNOWN opcode still decodes, so it is a "
+          "valid non-busy answer and does reset the budget") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    // 0xFE is no opcode this build knows; decode_message() is opcode-agnostic by design, so a
+    // future response type is a valid answer here and not a reason to keep a node backed off.
+    const Msg future = response(kBp, 0xFEu, nullptr, 0);
+    poll(b.rig, future, t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+}
+
 TEST_CASE("#157 [timing:busy_backoff]: the back-off holds up to, and not at, the instant its "
           "interval ends") {
     BusyRig b;

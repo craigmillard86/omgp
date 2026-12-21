@@ -397,6 +397,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // 2026-12-20 #1132).
     enum class BusyVerdict : uint8_t {
         NotBusy,
+        // An answer L2 accepted whose L3 message, or whose ERROR body, the codecs reject. trunk
+        // §6/§7 key every recovery on a "valid response" and this is not one, so it resets no
+        // busy count and ends no back-off; nor is it one of §7's failed transactions (a timeout,
+        // a CRC failure, an exhausted budget), so it is scored as NEITHER.
+        Undecodable,
         Untracked,
         WithinBudget,
         Exhausted,

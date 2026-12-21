@@ -1581,11 +1581,26 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
     l3::Bytes payload{};
     // mutant-ok(equivalent, cxx_init_const): 42 stored in a bool reads false (assumed).
     bool is_busy = false;
-    if (l3::decode_message(response.payload, response.len, hdr, payload) == l3::Status::Ok &&
-        hdr.opcode == OP_ERROR) {
+    // Whether this answer is a VALID response at all, which trunk §6/§7 make the condition of
+    // every recovery ("recovers ... on its first valid response"). decode_message() is
+    // opcode-agnostic, so an answer carrying an opcode this build does not know still decodes and
+    // is valid — CLAUDE.md rule 7's forward compatibility is untouched; what fails here is bytes
+    // the codecs reject: a buffer shorter than a header, a payload_len that does not match, or an
+    // OP_ERROR whose error body does not decode. screen_response() cannot have filtered those: it
+    // reads node_id and nothing else, and exempts a buffer too short to hold a header (#158).
+    bool decoded =
+        l3::decode_message(response.payload, response.len, hdr, payload) == l3::Status::Ok;
+    if (decoded && hdr.opcode == OP_ERROR) {
         l3::ErrorResp err{};
-        is_busy = l3::decode_error_resp(payload.data, payload.len, err) == l3::Status::Ok &&
-                  err.code == ERR_BUSY;
+        decoded = l3::decode_error_resp(payload.data, payload.len, err) == l3::Status::Ok;
+        is_busy = decoded && err.code == ERR_BUSY;
+    }
+    if (!decoded) {
+        // Red team round 1 on #1228: taking the reset branch here wiped every count, the interval
+        // and the back-off, so one malformed or truncated frame per budget window made §7's
+        // persistent-busy bound unreachable — never backed off, never SUSPECT, never OFFLINE.
+        // Nothing is touched instead, and complete_request() scores it as neither.
+        return BusyVerdict::Undecodable;
     }
     BusyState* s = busy_state(tx_node_);
     if (s == nullptr) {
@@ -1722,11 +1737,21 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // answering correctly for a module it could not reach (trunk §8), so the backplane stays
     // answered and the module is charged below. trunk §7: an exhausted budget is ONE failed
     // transaction; a busy after an exhaustion is not a valid response (ruling 2026-12-20, #1132),
-    // so it is reported as neither — the SUSPECT dwell runs on.
+    // so it is reported as neither — the SUSPECT dwell runs on. An answer that does not DECODE is
+    // reported as neither for the same reason and by the same two clauses of §7: it is not one of
+    // the failed transactions §7 lists (a timeout, a CRC failure, an exhausted budget), and it is
+    // not the "valid response" §6 enrols on and §7's 1 s dwell waits for. Scoring it a success was
+    // the other half of the evasion the red team found on #1228 — it reset the tracker's failure
+    // run, so the exhaustions either side of it were never consecutive. Only for an OWN-BEHALF
+    // answer: a bridged one is the backplane answering for its slot, and what the slot's payload
+    // says about the backplane's own health is nothing (classify_module_answer() charges the
+    // module Inconclusive for it).
     const bool own_behalf = tx_node_ == tx_addr_;
+    const bool neither_way =
+        busy == BusyVerdict::AfterExhaustion || busy == BusyVerdict::Undecodable;
     if (own_behalf && busy == BusyVerdict::Exhausted) {
         health_.on_result(tx_addr_, false, now_us);
-    } else if (!(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
+    } else if (!(own_behalf && neither_way)) {
         health_.on_result(tx_addr_, answered, now_us);
     }
 
