@@ -8549,3 +8549,76 @@ construction**: this entry edits no code, test, YAML or `docs/` spec document.
 `Ruling: pending — human` lines of the two 2026-12-21 "#157, red team round 1/round 2 on PR #1228"
 entries above; their text otherwise stands as the record of the question. **Related:** #157,
 PR #1228, #1132, #1128, #110 F1(b), `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1.
+
+---
+
+## 2026-12-21 — #160: the node state after a descriptor fails the referential-integrity pass has no spec name
+
+**Context.** `docs/protocol-l3.md` §4 "Host admission rules" (amended 2026-09-06, #110 F7(4); text
+landed by #155) says that before admitting a descriptor the host "runs a second pass over it and
+**rejects** one in which a `PARAM_ENUM` names a `param_id` no `PARAM` declares, or a `PARAM` is
+scoped to a channel no `CHANNEL.index` declares". Its neighbour rule, "Read budget", names its
+end state (`descriptor-unreadable`). This one does not: §4 says the descriptor is rejected but not
+what state the node is in afterwards. #160's acceptance criterion says to take the name from #155's
+§4 amendment, or, if #155 does not name it, to file an entry here rather than invent one. CLAUDE.md
+forbids inventing synonyms for spec concepts. `docs/trunk-link-layer.md` §7's `SUSPECT`/`OFFLINE` are
+health states and do not apply (the 2026-12-20 #1136 ruling keeps host-side conditions out of them).
+
+**Options.**
+(a) `DescriptorRejected` / `descriptor-rejected`: §4's own verb ("rejects"), in the same shape as
+    §4's `descriptor-unreadable` and #161's `DiscoveryState::DescriptorUnreadable`.
+(b) Reuse `DescriptorUnreadable`, with a cause field. This conflates two different conditions. The
+    descriptor WAS read, completely and CRC-correct; its content was refused. An application could
+    then not tell a bridge that never delivered the bytes from a module that serves a malformed
+    descriptor.
+(c) A generic `Faulted` discovery state covering both. This is broader than anything §4 rules, and
+    it would rename #161's ruled state.
+
+**Recommendation:** (a). The node-side lifecycle mirrors `descriptor-unreadable` exactly: reported
+once per attach, no `SET_PARAM`/`SELECT_CHANNEL`/`READ_DESC` while in it, and cleared only by a
+physical re-attach, which permits exactly one further read-and-admit attempt. Only the cause differs.
+
+**Safe default taken (PR for #160, branch `task/160`).** Option (a) is used as the identifier:
+`DiscoveryState::DescriptorRejected`, `LifecycleKind::NodeDescriptorRejected` (carrying
+`LifecycleEvent::rejected_status`, which is `DanglingParamEnum` or `DanglingParamScope`). Each name
+is an APPENDED enumerator in `core/core_types.hpp`, so a ruling that picks another name is a
+rename with no wire, YAML or vector impact. The two verdict names (`AdmissionStatus::
+DanglingParamEnum`, `DanglingParamScope`) are the examples #160's own acceptance criteria give.
+They sit in a separate enum, distinct from `l3::Status` by construction.
+
+**Claim label (CLAUDE.md rule 11).** That the name is unruled is read off the text: `docs/protocol-l3.md`
+§4 at `ba39dcc` contains "rejects" and no state name. It is a question of vocabulary and implies no
+behaviour. The behaviour is **demonstrated by** `tests/unit/test_core_descriptor_admission.cpp`.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #160, #155,
+#161, #110 F7(4), #1136, `docs/protocol-l3.md` §4.
+
+---
+
+## 2026-12-21 — Maintainer ruling: the state after a descriptor fails the referential-integrity pass is `DescriptorRejected` (option (a))
+
+**Context.** Answers the 2026-12-21 entry above, "#160: the node state after a descriptor fails the
+referential-integrity pass has no spec name". That entry recorded options (a) `DescriptorRejected`,
+(b) reuse `DescriptorUnreadable` with a cause field, and (c) a generic `Faulted` state, recommended
+(a), and took (a) as the safe default.
+
+**Ruling: (a)**, the recommended option. Maintainer in the maintainer-directed Claude Code session,
+2026-12-21: "yes", answering "Should I keep `DescriptorRejected` as the state's name and record that
+ruling in the #160 PR?"
+
+**What follows.** Nothing in code: the branch already uses `DiscoveryState::DescriptorRejected` and
+`LifecycleKind::NodeDescriptorRejected`, so no rename is needed. Options (b) and (c) are declined.
+
+**Also ruled the same day, on #160** (recorded here because this entry is #160's): the tooling test
+`tools/refimpl/test_core_link_sets.py::test_only_catch_binaries_reach_core_today` becomes an exact
+allow-list of `fuzz_descriptor` (option (a) of the #160 comment of 2026-12-21). That is the human
+instruction naming the assertion that OPERATING-POLICY §2 requires.
+
+**Claim label (CLAUDE.md rule 11).** These are decisions, not demonstrations; each quoted answer is
+the maintainer's whole reply. That the code matches is **demonstrated by**
+`tests/unit/test_core_descriptor_admission.cpp`. That the allow-list still fails for any other
+target is **by construction**: the assertion compares the list for equality.
+
+**Ruling:** human, 2026-12-21, in the session. **Amends:** none. **Supersedes:** the
+`Ruling: pending — human` line of the 2026-12-21 "#160: the node state ..." entry above; its text
+otherwise stands. **Related:** #160, #161, #110 F7(4), `docs/protocol-l3.md` §4.
