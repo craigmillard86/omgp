@@ -15,9 +15,12 @@ const char* omgp_l3_smoke(void);
  * omitted from the link, and with it every omgp_link member it alone would have pulled in.
  * Dropping either call silently un-links that whole component again. */
 uint16_t omgp_link_smoke(void);
+/* core_smoke.cpp — same, for the portable host-core component (spec 003 T045): constructs a
+ * CoreEngine and drives it, so core_engine.cpp — every omgp_core member — links on Xtensa. */
+uint16_t omgp_core_smoke(void);
 
 void app_main(void) {
-    printf("OMGP host scaffold — protocol v1.0 pending host-core port (l3: %s, link: 0x%04x)\n",
-           omgp_l3_smoke(), omgp_link_smoke());
+    printf("OMGP host scaffold — protocol v1.0 pending host-core port (l3: %s, link: 0x%04x, core: 0x%04x)\n",
+           omgp_l3_smoke(), omgp_link_smoke(), omgp_core_smoke());
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
 }
