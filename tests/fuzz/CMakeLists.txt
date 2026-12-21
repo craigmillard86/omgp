@@ -14,6 +14,7 @@ endfunction()
 
 omgp_add_fuzz_target(fuzz_header omgp_l3)
 omgp_add_fuzz_target(fuzz_payload omgp_l3)
-omgp_add_fuzz_target(fuzz_descriptor omgp_l3)
+# omgp_core too since #160: every blob is also fed to core::admit_descriptor (protocol-l3 §4).
+omgp_add_fuzz_target(fuzz_descriptor omgp_l3 omgp_core)
 omgp_add_fuzz_target(fuzz_roundtrip omgp_canon)
 omgp_add_fuzz_target(fuzz_frame omgp_link)
