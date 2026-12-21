@@ -8325,3 +8325,59 @@ PR #1168's `5e9c9ff` and locally on the merged tree.
 that entry's text otherwise stands as the record of the question. **Related:** #161, #1171, #157,
 #1132, #1136, #1128, #110 F8, PR #1168, `docs/protocol-l3.md` §4,
 `docs/trunk-link-layer.md` §7/§8.
+
+---
+
+## 2026-12-21 — Maintainer rulings on #157: "the same request" for the trunk §7 ERR_BUSY budget, and what resets it
+
+**Context.** #157 (trunk §7's host-side `ERR_BUSY` budget, #110 F1b; values ruled 2026-12-20 in
+#1128) could not be implemented as written. Its enrichment comment on #157 showed that nothing
+defines "the same request" (every issue increments the L3 seq, so no two issues are byte-identical,
+and a status poll is rebuilt each superframe) and that the reset rule was open (#1148, folded into
+#157, as was #1149).
+
+**Rulings.** Maintainer on #157, 2026-12-21, quoted:
+
+> 2. **"The same request" (trunk §7, #1149):** an idempotent re-issue with the **same opcode and
+>    payload** to the same node is the same request, whatever its L2/L3 seq. A request with a
+>    different opcode or payload starts its own count (this issue's first criterion stands). So a
+>    bridge answering busy forever to a re-issued status poll or `READ_DESC` does reach
+>    `busy_budget`, and the 2026-12-20 "persistent busy reaches OFFLINE" ruling can fire.
+> 3. **Reset rule (#1148):** any valid non-`ERR_BUSY` answer from the node, to any request, resets
+>    the count to 0 and the interval to `busy_backoff_base_ms`, leaves back-off if entered, and
+>    emits the one "left" report (as this issue's criteria state).
+
+The same session also ruled a test-design question on PR #1228 (asked and answered in the session,
+not on GitHub): #1168's "READ_DESC refused ERR_BUSY for ever spends the same budget" case
+**pre-spends** the node's per-attach `READ_DESC` budget, so that its tail runs through the back-off
+within `tools/mutate.cfg`'s per-run timeout, rather than raising that timeout or changing either
+budget's behaviour.
+
+**Implementation choices NOT ruled (awaiting ratification).** The enrichment also asked what the
+back-off gates and how a busy maps onto `link::HealthTracker`. Neither was ruled. PR #1228 chose
+the following and says so in its body:
+
+- **What the back-off gates.** While backed off, the node gets no host-initiated request: status
+  poll, IDENTIFY, stalled-`READ_DESC` retry or event drain. Application parameter and channel
+  requests are not held; a busy answer to one is reported to the application at once.
+- **How a busy maps onto health.** No `link/` contract change: a busy inside the budget is reported
+  as a valid response, an exhaustion as one failure, and a busy after an exhaustion makes no call.
+  This is applied to the trunk address only for its own requests; a bridged busy charges the module
+  (`ModuleEvidence::Unreachable`), not the backplane.
+
+**Consequence, stated.** Under rulings 2/3 together with the 2026-12-21 ruling "the §4 descriptor
+read budget charges every READ_DESC request, mandated ERR_BUSY included" (above), a module that
+answers `READ_DESC` busy forever reaches DescriptorUnreadable after about two minutes (128 requests,
+~1 s apart at `TRUNK_busy_backoff_ceiling_ms`), not within a second.
+
+**Claim label (CLAUDE.md rule 11).** The rulings are decisions; the quotation is copied verbatim
+from the #157 comment of 2026-12-21. That the implementation matches them is **demonstrated by**
+`tests/unit/test_core_busy_budget.cpp` (15 cases, PR #1228), locally green; not yet on `main`. The
+two-minute figure is **measured** in the #1228 test rig (one request per ~1.01 s), not derived from
+a document. The unruled choices above are **assumed** acceptable until ratified.
+
+**Ruling:** human, 2026-12-21, rulings 2 and 3 in a #157 comment; the pre-spend choice in the
+maintainer-directed session. **Amends:** none. **Supersedes:** none (#157's question was raised in
+its enrichment comment, not in an entry here). **Related:** #157, #1148, #1149, #1128, #1132,
+#1168, PR #1228, #110 F1b, `docs/trunk-link-layer.md` §7/§8, `docs/protocol-l3.md` §4,
+`specs/003-host-core-engine/data-model.md` §3/§4/§7.
