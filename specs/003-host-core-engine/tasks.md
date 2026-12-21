@@ -568,6 +568,35 @@ transition.
       generated header (not restated) — make the rest of T041 pass
 - [ ] T044 [US5] Full `./pipeline.sh` + `./pipeline.sh esp32`; raise `UNIT_TEST_FLOOR`; local
       mutation run
+  - Recorded on the T044/#715 checkpoint PR (2026-12-21). **Unit/build:** `stage_unit` on the
+    CMake path executed 6995281 checks over 30 binaries, 30/30 ctest passes, with
+    `tools/check_test_set.py` green inside the stage. US5's own suite `test_core_lifecycle`
+    reports `All tests passed (2424761 assertions in 32 test cases)` there. `codegen`, `quality`
+    (pinned clang-format 23.1.5 clean over 74 files; `check_embedded` 25 files clean),
+    `diffcheck` (43890 cases agreeing) and `scenarios` (lint only, no runner until F4) are green.
+  - **`refimpl` is NOT green on this dispatch host**, and that is disclosed rather than
+    smoothed: the full invocation failed in exactly the two `test_metrics_ledger.py` tests
+    (`FF`, first `test_absent_branch_is_created_from_main_and_pushed`) that the open
+    `safe.bareRepository = explicit` question records (`docs/OPEN-QUESTIONS.md`, 2026-12-20).
+    The T037/T040 workaround flipped the host's git config. Here that was neither inspectable
+    nor overridable within this sandbox's permissions, so it was not done. `diffcheck` and
+    `scenarios` were then run as a separate `./pipeline.sh diffcheck scenarios` invocation. CI's
+    `refimpl` at the PR head is the evidence for that stage. This run does not supply it.
+  - **`./pipeline.sh esp32`** exits 0 on `espressif/idf:v5.3`, target `esp32s3`.
+    `core/core_engine.cpp` is COMPILED into `libomgp_core.a` by the `omgp_core` component but
+    still not LINKED into the image (nothing in `app_main()` references a `core/` symbol). So a
+    green stage would look the same whether US5's code links on Xtensa or not. That half is
+    T045/#716.
+  - **`UNIT_TEST_FLOOR` raised 6831186 → 6995276** (total − 5). The per-binary arithmetic is in
+    the `pipeline.sh` comment. No binary was added since T040. The +164090 is growth inside
+    `test_core_channel`, `test_core_params` and `test_mock_l3_node` (+163316, exact), plus +774
+    measured but not attributed to a single binary. It is NOT US5's checks:
+    `test_core_lifecycle` is unchanged at 2424761, which has been inside the floor since
+    T032/#703. The falsifier fired: at 6995282, `stage_unit` exits 1 "below floor".
+  - **Local mutation run not discharged:** this branch changes no source under `mutate.cfg`'s
+    `scope_dirs`, so `--diff origin/main` would have nothing in scope (a disclosure, not a
+    discharge; 2026-09-12 ruling). Separately, this sandbox refused to execute
+    `tools/mutate.sh`. Box left unticked on the mutation clause and the host-blocked `refimpl`.
 
 **Checkpoint**: all five user stories independently functional. Feature complete.
 
