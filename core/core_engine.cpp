@@ -3120,11 +3120,9 @@ void CoreEngine::degrade_nodes_behind(uint8_t backplane_addr, bool to_offline) {
 }
 
 void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
-    // The rule below is ratified, not just observed: maintainer ruling 2026-12-20
-    // (docs/OPEN-QUESTIONS.md "Maintainer rulings on seven pending entries", item 4), stated in
-    // research.md R-03 (#1126). The mirror of degrade_nodes_behind(), over the same address range
-    // and with the same two skips. Takes no time: clearing a SUSPECT costs no new timestamp, and
-    // the one it clears is the dwell this module will no longer serve out.
+    // The mirror of degrade_nodes_behind(), over the same address range and with the same two
+    // skips. Takes no time: clearing a SUSPECT costs no new timestamp, and the one it clears is
+    // the dwell this module will no longer serve out.
     for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
         NodeRecord& node = nodes_[node_index(id)];
         if (!node.in_use || node.discovery != DiscoveryState::Discovered) {
