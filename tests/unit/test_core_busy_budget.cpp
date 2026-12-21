@@ -15,6 +15,8 @@
 // The rig, the recorder and the descriptor helper are tests/unit/test_core_lifecycle.cpp's, copied,
 // as every test_core_*.cpp file carries its own.
 
+#include <algorithm>
+
 #include "core/core_engine.hpp"
 
 #include "catch_amalgamated.hpp"
@@ -70,6 +72,10 @@ struct CoreEngineTestSeam {
     }
     static BackplaneRecord& backplane(CoreEngine& engine, uint8_t addr) {
         return engine.backplanes_[CoreEngine::backplane_index(addr)];
+    }
+    // #157: whether the scheduler would hold `node` off at `now_us`.
+    static bool backoff_holds(const CoreEngine& engine, uint8_t node, uint64_t now_us) {
+        return engine.busy_backoff_holds(node, now_us);
     }
     // #157: the health tracker the busy budget's hint reaches.
     static omgp::link::HealthTracker& health(CoreEngine& engine) {
@@ -737,6 +743,29 @@ TEST_CASE("#157 [timing:busy_backoff]: the back-off interval doubles per further
     CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u); // one report for the whole episode
 }
 
+TEST_CASE("#157: one busy then one valid answer leaves the count at zero — a non-ERROR answer is "
+          "never counted as busy") {
+    BusyRig b;
+    poll(b.rig, busy_from(kBp), b.t0);
+    REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 1u);
+    poll(b.rig, status_from(kBp), b.t0 + 1u);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+}
+
+TEST_CASE("#157 [timing:busy_backoff]: the back-off holds up to, and not at, the instant its "
+          "interval ends") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, b.t0 + i);
+    }
+    const uint64_t until = bp_busy(b.rig).until_us;
+    REQUIRE(until == b.t0 + kBudget - 1u + kBaseUs);
+    CHECK(Bk::backoff_holds(b.rig.engine(), kBp, until - 1u));
+    CHECK_FALSE(Bk::backoff_holds(b.rig.engine(), kBp, until));
+}
+
 // =================================================================================================
 // Health: one failed transaction per exhaustion; persistent busy reaches OFFLINE
 // =================================================================================================
@@ -836,6 +865,148 @@ TEST_CASE("#157: a backplane answering ERR_BUSY to everything is backed off and 
     CHECK(bp2_polls == static_cast<size_t>(to - from + 1u));
     // bp1 was polled far less often: the back-off held it off.
     CHECK(bp1_polls < bp2_polls / 2u);
+}
+
+TEST_CASE("#157 (ruling 2026-12-21): the same opcode with a different PAYLOAD is a different "
+          "request; the same payload is the same request") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    const uint8_t p1 = 1, p2 = 2;
+    auto ask = [&](const uint8_t* p, uint64_t t) {
+        Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, p, 1u,
+                     busy.bytes, busy.len, t);
+    };
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        ask(&p1, b.t0 + i);
+    }
+    ask(&p2, b.t0 + 100u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    ask(&p1, b.t0 + 200u); // p1's budget-th
+    CHECK(bp_busy(b.rig).backoff);
+}
+
+TEST_CASE("#157: when every request slot is in use, the LOWEST count gives way") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    // kBusyRequestSlots + 1 distinct requests; request i is refused (slots - i) times, so request 0
+    // has the highest count and the last slot-holder the lowest.
+    const size_t slots = omgp::core::kBusyRequestSlots;
+    uint64_t t = b.t0;
+    uint8_t payload[omgp::core::kBusyRequestSlots + 1] = {};
+    for (size_t i = 0; i <= slots; ++i) {
+        payload[i] = static_cast<uint8_t>(i + 1u);
+    }
+    for (size_t i = 0; i < slots; ++i) {
+        for (size_t n = 0; n < slots - i; ++n) {
+            Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS,
+                         &payload[i], 1u, busy.bytes, busy.len, t++);
+        }
+    }
+    Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, &payload[slots],
+                 1u, busy.bytes, busy.len, t++);
+    uint8_t counts[omgp::core::kBusyRequestSlots] = {};
+    size_t i = 0;
+    for (const omgp::core::BusyRequestCount& r : bp_busy(b.rig).requests) {
+        REQUIRE(r.used);
+        counts[i++] = r.count;
+    }
+    std::sort(counts, counts + slots);
+    // The count-1 holder was replaced by the new request's 1; the highest counts all survive.
+    for (size_t k = 0; k < slots; ++k) {
+        CHECK(counts[k] == (k == 0 ? 1u : static_cast<uint8_t>(k + 1u)));
+    }
+    size_t highest = 0;
+    for (const omgp::core::BusyRequestCount& r : bp_busy(b.rig).requests) {
+        if (r.count == slots) {
+            ++highest;
+        }
+    }
+    CHECK(highest == 1u); // request 0, the most refused, kept its count
+}
+
+// =================================================================================================
+// The scheduler, module side: IDENTIFY, READ_DESC retry and event drain are each held off
+// =================================================================================================
+
+namespace {
+// Requests of `opcode` addressed to `node` in superframes [from, to].
+size_t requests_in(Rig& rig, uint8_t opcode, uint8_t node, uint32_t from, uint32_t to) {
+    size_t n = 0;
+    for (const TranscriptEntry& e : rig.transcript().lines) {
+        if (e.opcode == opcode && e.node_id == node && e.superframe >= from && e.superframe <= to) {
+            ++n;
+        }
+    }
+    return n;
+}
+// After the back-off has saturated, a window of this many superframes holds at most a handful of
+// requests to a node answering busy for ever; without the back-off it would hold one every one or
+// two superframes.
+constexpr uint32_t kWindow = 600;
+constexpr size_t kHeldOff = 20;
+} // namespace
+
+TEST_CASE("#157: a module answering IDENTIFY busy for ever is backed off: IDENTIFY is held off") {
+    Rig rig;
+    const uint8_t module = omgp::ADDR_module_min;
+    omgp::l3::StatusBlock st{};
+    st.state = omgp::STATE_READY;
+    st.uptime_s = 1;
+    rig.install(kBp, {L3Step::of(SlotMapStep{1, 0x01u, 0x01u}), L3Step::of(StatusStep{st}),
+                      L3Step::of(ErrorStep{omgp::ERR_BUSY})});
+    rig.run_superframes(kWindow);
+    rig.engine().drain_callbacks(64);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeBusyBackoff) >= 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeBusyBackoff).ev.node_id == module);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_superframes(kWindow);
+    const size_t n = requests_in(rig, omgp::OP_IDENTIFY, module, from, from + kWindow);
+    CHECK(n >= 1u); // still retried, never abandoned (AS3)
+    CHECK(n <= kHeldOff);
+}
+
+TEST_CASE(
+    "#157: a module answering READ_DESC busy for ever is backed off: the stalled read's retry "
+    "is held off") {
+    Rig rig;
+    const uint8_t module = omgp::ADDR_module_min;
+    const Descriptor d = make_descriptor();
+    omgp::l3::StatusBlock st{};
+    st.state = omgp::STATE_READY;
+    st.uptime_s = 1;
+    omgp::l3::IdentifyResp id{};
+    id.major = 1;
+    id.module_type = omgp::MODULE_TYPE_CODES[0];
+    id.desc_len = static_cast<uint16_t>(d.bytes.size());
+    id.desc_crc = d.crc;
+    rig.install(kBp, {L3Step::of(SlotMapStep{1, 0x01u, 0x01u}), L3Step::of(StatusStep{st}),
+                      L3Step::of(IdentifyStep{id}), L3Step::of(ErrorStep{omgp::ERR_BUSY})});
+    rig.run_superframes(kWindow);
+    rig.engine().drain_callbacks(64);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeBusyBackoff) >= 1u);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_superframes(kWindow);
+    const size_t n = requests_in(rig, omgp::OP_READ_DESC, module, from, from + kWindow);
+    CHECK(n >= 1u);
+    CHECK(n <= kHeldOff);
+}
+
+TEST_CASE(
+    "#157: a discovered module whose GET_EVENT is answered busy for ever is backed off: event "
+    "drains to it are held off") {
+    Rig rig;
+    const uint8_t module = rig.bring_up(kBp);
+    rig.engine().drain_callbacks(64);
+    rig.recorder().clear();
+    rig.arm_bridged_error(kBp, omgp::ERR_BUSY); // status reports an event pending, for ever
+    rig.run_superframes(kWindow);
+    rig.engine().drain_callbacks(64);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeBusyBackoff) >= 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeBusyBackoff).ev.node_id == module);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_superframes(kWindow);
+    const size_t n = requests_in(rig, omgp::OP_GET_EVENT, module, from, from + kWindow);
+    CHECK(n <= kHeldOff);
 }
 
 // =================================================================================================

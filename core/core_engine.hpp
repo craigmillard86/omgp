@@ -384,6 +384,22 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     bool begin_desc_chunk(uint8_t node_id, uint16_t offset, uint64_t now_us);
     // Records the outstanding request's identity for the ERR_BUSY budget (#157).
     void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
+    // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:
+    // NotBusy (not an ERR_BUSY answer), Untracked (no record for that node id), WithinBudget,
+    // Exhausted (this busy completed a budget: one failed transaction), AfterExhaustion (a busy
+    // since an exhaustion with no valid answer between: not a valid response, ruling
+    // 2026-12-20 #1132).
+    enum class BusyVerdict : uint8_t {
+        NotBusy,
+        Untracked,
+        WithinBudget,
+        Exhausted,
+        AfterExhaustion
+    };
+    BusyVerdict account_busy(const link::FrameFields& response, uint64_t now_us);
+    BusyState* busy_state(uint8_t node_id);
+    // True while `node_id` is backed off: no host-initiated request is issued to it.
+    bool busy_backoff_holds(uint8_t node_id, uint64_t now_us) const;
     // Encodes one L3 request (protocol-l3 §3) into request_buf_ and hands it to
     // link::Master::begin() addressed to `dst` (trunk §5). Records the transcript line and the
     // outstanding-transaction state on success; returns false, having changed neither, when the
