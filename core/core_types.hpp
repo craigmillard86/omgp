@@ -193,7 +193,16 @@ enum class CoreStatus : uint8_t {
 // ReadingDescriptor: cache miss; READ_DESC chunks (R-09) in flight, bytes_received < desc_len.
 // Discovered: descriptor known (fresh read or cache hit); channel/parameter operations and
 // status polling begin.
-enum class DiscoveryState : uint8_t { Undiscovered, Identifying, ReadingDescriptor, Discovered };
+// DescriptorUnreadable (#161; protocol-l3 §4 "Read budget", #110 F8): the node spent its READ_DESC
+// budget for this attach, or its desc_crc changed without a re-insertion. It is not read again
+// until it is physically re-attached. APPENDED, so no existing enumerator's value moves.
+enum class DiscoveryState : uint8_t {
+    Undiscovered,
+    Identifying,
+    ReadingDescriptor,
+    Discovered,
+    DescriptorUnreadable,
+};
 
 struct DescriptorCacheEntry; // §5, below — NodeRecord holds a pointer to one
 
@@ -294,14 +303,24 @@ struct NodeRecord {
     // the node stays in ReadingDescriptor and is resumed at the bytes its cache entry already
     // holds. A stated divergence from R-07's ring order (docs/OPEN-QUESTIONS.md, 2026-09-28).
     uint32_t desc_stalled_superframe = 0;
+    // protocol-l3 §4 "Read budget" (#161, #110 F8): READ_DESC requests this engine has begun for
+    // this node since it was attached, against LIMIT_desc_read_attempt_budget. One per
+    // begin_request(), so an L2 retry of the same seq (trunk §7, below begin_request()) is never
+    // counted. Reset only with the record itself, i.e. on a physical attach or detach (R-06).
+    uint16_t desc_requests = 0;
+    // protocol-l3 §4: the desc_crc the first IDENTIFY answer of this attach carried. A later
+    // IDENTIFY with a different one, and no re-insertion between, is a fault signal.
+    bool attach_crc_known = false;
+    uint16_t attach_crc = 0;
     BusyState busy{}; // trunk §7 ERR_BUSY budget for this module's node id (#157)
     // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
     // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the
     // thing being tracked, and it is outstanding from the API call on. One per node, never a
     // table: at most one switch is outstanding per node (contracts/core-cpp.md's refusal contract,
     // CoreStatus::SwitchOutstanding above), so the record IS the pending state. Cleared by exactly
-    // three things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` (T036,
-    // protocol-l3 §3.4's host rule), an ERROR answer to the SELECT_CHANNEL itself (issue #1123,
+    // three things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` carrying
+    // `switch_seq`, once the request is issued (T036, protocol-l3 §3.4's host rule, #1124), an
+    // ERROR answer to the SELECT_CHANNEL itself (issue #1123,
     // ruling 2026-12-20 item 1: reported as LifecycleKind::ChannelSwitchRefused), and the deadline
     // elapsing (T035, FR-013).
     //
@@ -319,6 +338,13 @@ struct NodeRecord {
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
     uint64_t switch_deadline_us = kSwitchDeadlineUnarmed;
+    // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2, option (b) of reading 2):
+    // whether the outstanding switch's SELECT_CHANNEL has reached the wire, and the L3 `seq` it
+    // carried when it did. protocol-l3 §3.4's CHANNEL_SETTLED echoes that `seq` as its second
+    // detail byte, and CoreEngine::settle_matches() accepts a settle only when the switch is
+    // issued AND both the channel and the `seq` byte match. Fixed storage in the record (rule 5).
+    bool switch_issued = false;
+    uint8_t switch_seq = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
@@ -541,8 +567,9 @@ struct EventDrainItem {
 // by the refusal alone: select_channel() is the only writer, and it forgets any item still queued
 // for that node before pushing (CoreEngine::forget_queued_switch()). The refusal
 // (CoreStatus::SwitchOutstanding) is not sufficient on its own — a switch can stop being
-// outstanding while its request is still queued (a CHANNEL_SETTLED drained for it before its
-// demand slot came round, or its node released and re-enrolled), and the next request for that
+// outstanding while its request is still queued (its node released and re-enrolled; before #1124
+// also a CHANNEL_SETTLED drained before its demand slot came round, which settle_matches() now
+// refuses for an unissued switch), and the next request for that
 // node is then accepted while the stale item is still in the ring. Left there, the drain would
 // peek the STALE item, find the record outstanding for the NEW request and put a SUPERSEDED
 // channel on the wire — the module moved to a channel nobody asked for, while the live request is
@@ -651,6 +678,14 @@ enum class LifecycleKind : uint8_t {
     // `refused_channel` the channel asked for and `refused_error` the ERROR's own code. APPENDED
     // after every existing member, as NodeIdPoolExhausted was, so no enumerator's value moves.
     ChannelSwitchRefused,
+    // #161 (protocol-l3 §4 "Read budget", §3.1 READ_DESC response rule; #110 F8): a node entered
+    // DiscoveryState::DescriptorUnreadable, reported once per entry. Unreadable: its READ_DESC
+    // budget (LIMIT_desc_read_attempt_budget) ran out. Changed: an IDENTIFY answered a desc_crc
+    // different from the one recorded at this attach, with no re-insertion between ("itself a
+    // fault signal, not a cue to re-read"). Host-side faults in the 2026-12-20 sense (#1136):
+    // conditions host-core keeps and reports, not link-layer health states. APPENDED.
+    NodeDescriptorUnreadable,
+    NodeDescriptorChanged,
     // trunk §7 (#157, #110 F1b): a node's ERR_BUSY budget for one request was exhausted and the
     // host backed it off / the node gave a valid non-busy answer and the back-off ended. Each is
     // reported once per episode. `node_id` is the module id or the backplane's trunk address.

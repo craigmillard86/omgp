@@ -382,6 +382,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Resume retry_stalled_desc(uint64_t now_us); // nodes whose last chunk made no progress
     // One READ_DESC for `node_id` at `offset`, at the R-09 chunk size (protocol-l3 §3.1).
     bool begin_desc_chunk(uint8_t node_id, uint16_t offset, uint64_t now_us);
+    // protocol-l3 §4 (#161): true, having moved the node to DescriptorUnreadable and reported it,
+    // when its READ_DESC budget for this attach is spent; false (no change) otherwise.
+    bool desc_budget_spent(uint8_t node_id, NodeRecord& node);
+    // Enters DescriptorUnreadable and reports `why` once. Frees an incomplete cache entry this
+    // node keyed, as every other abandoned read does.
+    void enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why);
     // Records the outstanding request's identity for the ERR_BUSY budget (#157).
     void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
     // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:
@@ -494,10 +500,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // superframe budget it runs inside is untouched by it.
     void tick_switch_timeouts(uint64_t now_us);
     // protocol-l3 §3.4's host rule, applied to one drained event: whether this GET_EVENT answer is
-    // a CHANNEL_SETTLED this node has a switch outstanding on, FOR THE CHANNEL asked for. A settle
-    // for any other channel, or for a node with nothing outstanding, is false — "a stale or
-    // duplicated event for a channel the host is no longer waiting on MUST NOT be acted on" — and
-    // is delivered as the generic LifecycleKind::ModuleEvent instead, never dropped (rule 7).
+    // a CHANNEL_SETTLED this node has a switch outstanding on, FOR THE CHANNEL asked for AND THE L3
+    // SEQ ITS SELECT_CHANNEL CARRIED ON THE WIRE (issue #1124; ruling 2026-12-20, item 2). A settle
+    // for any other channel or seq, for a switch whose request has not been issued, or for a node
+    // with nothing outstanding, is false — "a stale or duplicated event for a channel the host is
+    // no longer waiting on MUST NOT be acted on" — and is delivered as the generic
+    // LifecycleKind::ModuleEvent instead, never dropped (rule 7).
     //
     // NOT the §3.3 cross-check against the module's own GET_STATUS `active_channel`: this feature
     // gives a status poll to every enrolled BACKPLANE and to no module (FR-002, issue_next()), so
@@ -507,7 +515,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     //
     // TOTAL for any bytes (rule 7): the detail tail is read only through the decoder's own
     // l3::Bytes view and only after its length has been tested, so an event carrying no detail, or
-    // one byte, cannot over-read.
+    // one byte, cannot over-read (and, carrying no seq, matches nothing).
     bool settle_matches(const NodeRecord& node, const l3::GetEventResp& resp) const;
 
     // --- derived module liveness (spec FR-022, research.md R-03) ----------------------------

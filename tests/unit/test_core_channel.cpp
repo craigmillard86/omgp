@@ -75,8 +75,9 @@ using omgp_test::StatusStep;
 
 // The private state these cases read. CoreEngineTestSeam is forward-declared and friended by
 // core_engine.hpp so a test can name it without a public setter existing; each test binary defines
-// the accessors it needs. NOTHING here writes engine state: this file's subject is the production
-// path from select_channel() to a delivered outcome.
+// the accessors it needs. Only set_l3_seq() writes engine state, and only the request counter
+// (see its note): this file's subject is the production path from select_channel() to a
+// delivered outcome.
 namespace omgp::core {
 struct CoreEngineTestSeam {
     static void set_transcript(CoreEngine& engine, TranscriptFn fn, void* ctx) {
@@ -110,6 +111,16 @@ struct CoreEngineTestSeam {
             }
         }
         return n;
+    }
+    // The engine's L3 request counter (protocol-l3 §3's `seq`), read and — for the one case whose
+    // subject is the counter WRAPPING between a switch and its settle — pinned. Pinning it changes
+    // no behaviour the engine checks: the counter is a correlation tag the engine never compares
+    // against an answer's header, and the module double echoes whatever it was sent.
+    static uint8_t l3_seq(CoreEngine& engine) {
+        return engine.l3_seq_;
+    }
+    static void set_l3_seq(CoreEngine& engine, uint8_t seq) {
+        engine.l3_seq_ = seq;
     }
 };
 } // namespace omgp::core
@@ -792,25 +803,204 @@ TEST_CASE("FR-013: a late CHANNEL_SETTLED does not resurrect a switch that has a
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 1u);
 }
 
-TEST_CASE("protocol-l3 §3.4: a CHANNEL_SETTLED naming only the channel — no `seq` byte — is still "
-          "that switch's completion") {
-    // §3.4's detail is `u8 channel, u8 seq`, and its HOST RULE is about the channel alone: the
-    // seq byte exists so "a host that issued several channel switches in quick succession" can
-    // match an event to its request, which this engine cannot do (select_channel() refuses a
-    // second switch while one is outstanding), and settle_matches() therefore never reads it. So
-    // a one-byte detail still NAMES the outstanding channel and completes the switch; only a
-    // detail with no bytes at all names nothing. Stated as the engine's reading of §3.4, not as
-    // a claim about what a conformant module sends — a conformant module sends both bytes.
-    const std::vector<uint8_t> channel_only{kWanted};
+// --- #1124: the settle must carry the ISSUED request's `seq` (ruling 2026-12-20, item 2) --------
+//
+// docs/OPEN-QUESTIONS.md, 2026-12-20 "Maintainer rulings ...", item 2 (option (b) of reading 2):
+// the engine records the L3 `seq` its SELECT_CHANNEL carried when it went on the wire, and accepts
+// a CHANNEL_SETTLED only when BOTH detail bytes (protocol-l3 §3.4: `u8 channel, u8 seq`) match.
+//
+// The independent oracle for WHAT seq the engine records is MockL3Node, which echoes the request's
+// own header seq as the settle's second byte (tests/support/mock_l3_node.cpp, build_channel()):
+// every case above that waits on a module-synthesised ChannelSettled (`AS1/FR-011: ...` first
+// among them) fails if the recorded seq is not the one that reached the wire. The cases below that
+// script a settle read the recorded seq through the seam to build a settle that matches it, or
+// one that does not — so their subject is the COMPARISON, and they lean on AS1 for the recording.
+
+// Runs `rig` until `id`'s SELECT_CHANNEL has gone out `nth` times in all, returning the simulated
+// instant the last one did — FR-012's window starts there (core_engine.cpp's arming at issue).
+static uint64_t run_until_switch_issued(Rig& rig, uint8_t id, size_t nth) {
+    rig.run_until([&] { return rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == nth; },
+                  20u);
+    return rig.now_us();
+}
+
+TEST_CASE("#1124/protocol-l3 §3.4: a scripted CHANNEL_SETTLED carrying the issued request's own "
+          "channel AND seq is that switch's completion") {
+    // AUTHORISED UPDATE (issue #1124, OPERATING-POLICY §2). This case used to be `a
+    // CHANNEL_SETTLED naming only the channel — no seq byte — is still that switch's completion`,
+    // which pinned acceptance on the channel byte alone; the ruling supersedes that, and the
+    // issue authorises updating such a case to carry the matching seq. Its one-byte half is now
+    // asserted the other way round by the case after this one.
     Rig rig(20);
-    const uint8_t id = rig.bring_up(kBp, kNeverSettles, 1, {settled_event(channel_only)});
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    (void)run_until_switch_issued(rig, id, 1u);
+    const std::vector<uint8_t> matching{kWanted, Bk::node(rig.engine(), id).switch_seq};
+    rig.install(kBp, kNeverSettles, 1, {settled_event(matching)});
 
     (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
     REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
     REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
     REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
+}
+
+TEST_CASE("#1124: a CHANNEL_SETTLED naming only the channel — no seq byte — does NOT complete the "
+          "switch; it is delivered as a ModuleEvent and the deadline still decides") {
+    // A one-byte detail carries no seq, so it cannot match the issued request's (ruling 2026-12-20
+    // item 2: "only when both the channel and the seq byte match"). Handled as any settle for a
+    // channel the host is not waiting on: delivered verbatim, never acted on (§3.4, rule 7).
+    const std::vector<uint8_t> channel_only{kWanted};
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    const uint64_t issued_at = run_until_switch_issued(rig, id, 1u);
+    rig.install(kBp, kNeverSettles, 1, {settled_event(channel_only)});
+
+    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent, transaction_budget_us());
+    const Delivery d = rig.recorder().first(LifecycleKind::ModuleEvent);
+    REQUIRE(d.ev.module_event_type == omgp::EVT_CHANNEL_SETTLED);
+    REQUIRE(d.detail_len == 1u);
+    REQUIRE(d.detail[0] == kWanted);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+    REQUIRE(Bk::node(rig.engine(), id).switch_outstanding);
+
+    const uint64_t fired = rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
+                                                   rig.timeout_budget(issued_at));
+    REQUIRE(fired >= rig.deadline_for(issued_at));
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+}
+
+TEST_CASE("#1124: a CHANNEL_SETTLED for the outstanding channel with a DIFFERENT seq does not "
+          "complete the switch — handled exactly as a settle for a channel not outstanding") {
+    // Three wrong seqs: the next one up (an off-by-one recording), the far half of the u8 range,
+    // and the one below (0xFF when the issued seq is 0 — the wrap seen from the other side).
+    const uint8_t offset = GENERATE(as<uint8_t>{}, 1u, 0x80u, 0xFFu);
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    const uint64_t issued_at = run_until_switch_issued(rig, id, 1u);
+    const uint8_t wrong_seq = static_cast<uint8_t>(Bk::node(rig.engine(), id).switch_seq + offset);
+    const std::vector<uint8_t> wrong{kWanted, wrong_seq};
+    rig.install(kBp, kNeverSettles, 1, {settled_event(wrong)});
+
+    // Delivered verbatim as a ModuleEvent (FR-016), as `protocol-l3 §3.4: a CHANNEL_SETTLED for a
+    // channel this node has no switch outstanding on ...` has it delivered ...
+    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent, transaction_budget_us());
+    const Delivery d = rig.recorder().first(LifecycleKind::ModuleEvent);
+    REQUIRE(d.ev.module_event_type == omgp::EVT_CHANNEL_SETTLED);
+    REQUIRE(d.detail_len == 2u);
+    REQUIRE(d.detail[0] == kWanted);
+    REQUIRE(d.detail[1] == wrong_seq);
+    // ... and nothing about the outstanding switch changed.
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+    REQUIRE(Bk::node(rig.engine(), id).switch_outstanding);
+    REQUIRE(Bk::node(rig.engine(), id).switch_channel == kWanted);
+
+    // So the deadline still decides it, never before the window the module declared.
+    const uint64_t fired = rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
+                                                   rig.timeout_budget(issued_at));
+    REQUIRE(fired >= rig.deadline_for(issued_at));
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+}
+
+TEST_CASE("#1124: a CHANNEL_SETTLED drained while the switch's SELECT_CHANNEL is still QUEUED does "
+          "not complete it, whatever seq it carries — the request still reaches the wire") {
+    // The settle arrives on a GET_EVENT that is already on the wire when select_channel() is
+    // called, so it is drained before the switch's own request can go out (one transaction at a
+    // time, trunk §3). On `main` it completed the switch and the queued request was then dropped
+    // UNSENT: a switch reported settled that the module was never asked to make.
+    //
+    // 0x00 is the record's initial switch_seq, so it is what an implementation that compared the
+    // seq without asking whether the request had been issued would wrongly match on a fresh node;
+    // 0x7F and 0xFF stand for "any other byte".
+    const uint8_t seq = GENERATE(as<uint8_t>{}, 0x00u, 0x7Fu, 0xFFu);
+    const std::vector<uint8_t> detail{kWanted, seq};
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
+    rig.install(kBp, kNeverSettles, 1, {settled_event(detail)});
+    const size_t drains_before = rig.transcript().count_for(omgp::OP_GET_EVENT, id);
+    rig.run_until(
+        [&] { return rig.transcript().count_for(omgp::OP_GET_EVENT, id) > drains_before; }, 20u);
+    // The GET_EVENT carrying the settle is on the wire and its answer is not yet in.
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 1u);
+
+    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent, transaction_budget_us());
+    const Delivery d = rig.recorder().first(LifecycleKind::ModuleEvent);
+    REQUIRE(d.ev.module_event_type == omgp::EVT_CHANNEL_SETTLED);
+    REQUIRE(d.detail_len == 2u);
+    REQUIRE(d.detail[1] == seq);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+    REQUIRE(Bk::node(rig.engine(), id).switch_outstanding);
+
+    // The switch was never answered, so its request is not dropped: it goes on the wire, once,
+    // and — the module never settling — FR-013's deadline answers it from THAT instant.
+    const uint64_t issued_at = run_until_switch_issued(rig, id, 1u);
+    const uint64_t fired = rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
+                                                   rig.timeout_budget(issued_at));
+    REQUIRE(fired >= rig.deadline_for(issued_at));
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
+}
+
+TEST_CASE("#1124: a DUPLICATE of an earlier switch's settle does not complete a later switch to "
+          "the SAME channel — it stays outstanding until its own deadline") {
+    // The residue the ruled entry states (docs/OPEN-QUESTIONS.md 2026-12-20, reading 2): switch to
+    // channel N completes; a second switch to N is issued; a duplicate of the first settle
+    // arrives. Channel alone cannot tell the two apart; the seq can.
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
+    REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
+    // The seq the FIRST switch went out with, and was settled with (the double echoed it, and the
+    // engine accepted the settle — so the two agree, AS1's argument above).
+    const uint8_t first_seq = Bk::node(rig.engine(), id).switch_seq;
+
+    // The module now accepts and never settles: the only settle the second switch can see is the
+    // duplicate scripted below.
+    rig.install(kBp, kNeverSettles, 1);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    const uint64_t second_issued_at = run_until_switch_issued(rig, id, 2u);
+    CHECK(Bk::node(rig.engine(), id).switch_seq != first_seq);
+
+    const std::vector<uint8_t> duplicate{kWanted, first_seq};
+    rig.install(kBp, kNeverSettles, 1, {settled_event(duplicate)});
+    (void)rig.run_until_delivered(LifecycleKind::ModuleEvent, transaction_budget_us());
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u); // the first only
+    REQUIRE(Bk::node(rig.engine(), id).switch_outstanding);
+
+    const uint64_t fired = rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut,
+                                                   rig.timeout_budget(second_issued_at));
+    REQUIRE(fired >= rig.deadline_for(second_issued_at));
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
+}
+
+TEST_CASE("#1124: the seq is compared by plain u8 equality — a switch issued at 0xFF is settled "
+          "after the request counter has WRAPPED") {
+    // Pins the counter so the request that carries the switch goes out with seq 0xFF: the counter
+    // is re-pinned before every step until the SELECT_CHANNEL is on the wire, so whichever request
+    // a step issues carries 0xFF, and the next one after the switch carries 0x00. An ordered or
+    // windowed comparison (`>=`, "within N of the counter") rather than equality fails here.
+    Rig rig(20);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    for (int guard = 0; rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 0u; ++guard) {
+        REQUIRE(guard < 100000);
+        Bk::set_l3_seq(rig.engine(), 0xFF);
+        rig.step();
+    }
+    CHECK(Bk::node(rig.engine(), id).switch_seq == 0xFFu);
+
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSettled, id) == 1u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
+    REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
+    // The counter wrapped between the request and its settle: it is now past 0x00, short of half
+    // a cycle (the requests since are a handful of superframes' worth, not a hundred).
+    REQUIRE(Bk::l3_seq(rig.engine()) < 0x80u);
 }
 
 // --- the channel ring itself (FR-005/FR-027/FR-028) --------------------------------------------
@@ -849,11 +1039,13 @@ TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind
     REQUIRE(Bk::channel_queued(rig.engine()) == 2u);
 
     // The fourth of the drain's drop reasons, produced directly: the switch is no longer
-    // outstanding — a CHANNEL_SETTLED was drained for it while its request still waited for a
-    // demand slot — so putting the request on the wire now would be a switch whose completion the
-    // application has already been given. Written through the seam rather than by timing a settle
-    // into that window, which would make the case about the event path's cadence instead of about
-    // the ring.
+    // outstanding, so putting the request on the wire now would be a switch whose completion the
+    // application has already been given. Written through the seam because since #1124 that is the
+    // ONLY way to reach it for a Discovered node: a drained CHANNEL_SETTLED used to clear the flag
+    // under a queued request, and settle_matches() now refuses any settle for a switch whose
+    // request has not reached the wire. The drain keeps the branch as a guard against a later
+    // writer of the flag (drain_channel_switches()' own note says so) and this case is what keeps
+    // it exercised.
     Bk::node(rig.engine(), stale).switch_outstanding = false;
 
     // ONE drain pass does both: the ring goes 2 -> 0 and never rests at 1. A pass that stopped at
@@ -871,16 +1063,19 @@ TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind
 TEST_CASE("AS3/FR-011: a request whose switch was cleared while it waited cannot put a SUPERSEDED "
           "channel on the wire — the ring never holds two items for one node") {
     // The ring's own invariant (core/core_types.hpp's ChannelSwitchItem), asserted rather than
-    // asserted ABOUT: a switch can stop being outstanding while its request is still queued (a
-    // CHANNEL_SETTLED drained for it before its demand slot came round), and the next
-    // select_channel() for that node is then accepted — correctly, nothing is outstanding. If the
-    // stale item survived that, the drain would peek IT, find the record outstanding for the NEW
-    // request, and put the superseded channel on the wire: the module moves to a channel nobody
-    // asked for and the live request is answered by a settle that fails settle_matches().
+    // asserted ABOUT: a switch can stop being outstanding while its request is still queued (its
+    // node released and re-enrolled under it, FR-010; before #1124 also a CHANNEL_SETTLED drained
+    // before its demand slot came round, which settle_matches() now refuses for an unissued
+    // switch), and the next select_channel() for that node is then accepted — correctly, nothing is
+    // outstanding. If the stale item survived that, the drain would peek IT, find the record
+    // outstanding for the NEW request, and put the superseded channel on the wire: the module moves
+    // to a channel nobody asked for and the live request is answered by a settle that fails
+    // settle_matches().
     //
     // The clearing is written through the seam, as `FR-005: an item the channel drain DROPS ...`
-    // writes it and for the same reason: the subject here is the RING, and arranging a settle to
-    // land inside that window would make the case about the event path's timing instead.
+    // writes it and for the same reason: the subject here is the RING, not which writer of the flag
+    // got there — and since #1124 no drained settle can clear it under a queued request at all, so
+    // the seam is the only way to stand this case up for a node that stays enrolled.
     Rig rig(20);
     const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);

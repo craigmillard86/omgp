@@ -1,0 +1,37 @@
+# Scenario: a module answers every READ_DESC with an empty chunk (#110 F8; #161).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_descriptor_read.cpp, "#161 (protocol-l3 §4): the READ_DESC budget — B requests leave the node still trying, the
+# would-be B+1th makes it descriptor-unreadable instead, reported exactly once" (maintainer evidence ruling 2026-12-20,
+# on #161). The `override:` keys below name module behaviours F4's virtual modules do not have yet;
+# they are configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): protocol-l3 §3.1's READ_DESC response rule and §4's read
+# budget. Every answer is `len = 0` while bytes remain, a module fault that aborts the read. The
+# host spends exactly limits.desc_read_attempt_budget (128) READ_DESC requests on this attach, then
+# moves the node to descriptor-unreadable, reports it once, and sends it nothing further. The
+# livelock #110 F8 describes ends in bounded simulated time.
+name: f08-desc-empty-chunk-livelock
+requirement: "#161 (protocol-l3 §3.1 READ_DESC response rule, §4 read budget; #110 F8)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {read_desc: empty}                 # every READ_DESC answers len = 0
+
+script:
+  - boot: {}
+  - advance_ms: 2000                               # far past 128 requests at one per superframe
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_UNREADABLE}
+  - expect_request_count: {target: bp1/slot0, opcode: READ_DESC, count: 128}
+  - advance_ms: 2000
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_UNREADABLE, count: 1}
+  - expect_request_count: {target: bp1/slot0, opcode: READ_DESC, count: 128}

@@ -1546,6 +1546,9 @@ TEST_CASE("rule 7: a READ_DESC chunk carrying more bytes than the advertised des
 
 TEST_CASE("protocol-l3 §3.1: a READ_DESC chunk whose offset does not continue the reassembly is "
           "dropped, not written at the cursor [discovery][us1][robustness]") {
+    // Amended for #161: §3.1's READ_DESC response rule (2026-09-06, #110 F8) makes an answer at an
+    // offset that was not asked a MODULE FAULT that abandons the read, where this case was written
+    // against "drop it and carry on". What it guards is unchanged: the forged bytes go nowhere.
     // Three chunks, so a forged answer can arrive with a real read genuinely in progress.
     Descriptor desc = make_descriptor(0x7003, 1, 1, omgp::MODULE_TYPE_CODES[0], 3u * kDescChunkMax);
     const BackplaneScript bp{0x01, 1, 0b1u, omgp::MODULE_TYPE_CODES[0], &desc, false, false};
@@ -1595,14 +1598,16 @@ TEST_CASE("protocol-l3 §3.1: a READ_DESC chunk whose offset does not continue t
     forged.response.len = static_cast<uint8_t>(message_len);
     omgp::core::CoreEngineTestSeam::deliver_desc_chunk(rig.engine(), forged, rig.now_us());
 
-    // The forged bytes went nowhere: the read continues from where it was, completes, and the
-    // reassembled blob still matches the desc_crc IDENTIFY advertised — which is the engine's own
-    // oracle for "these are the right bytes in the right order". A chunk written at the cursor
-    // regardless of its own offset would fail that CRC, discard the entry and send this node back
-    // to IDENTIFY, so a SECOND IDENTIFY in the transcript is exactly what this case rules out.
+    // protocol-l3 §3.1 (#161): a module fault. The read is abandoned at once, before any byte of
+    // the forged chunk could be written, and the node goes back to IDENTIFY.
+    REQUIRE(rig.engine().discovery_state(omgp::ADDR_module_min) == DiscoveryState::Identifying);
+    // The forged bytes went nowhere: the read is made again and completes, and the reassembled
+    // blob matches the desc_crc IDENTIFY advertised — the engine's own oracle for "these are the
+    // right bytes in the right order". Exactly ONE more IDENTIFY: the abandoned read, not a CRC
+    // failure on a blob the forged chunk had polluted (which would cost a third).
     rig.run_to_superframe(rig.transcript().last_superframe() + kConvergeSuperframes, byte_us());
     REQUIRE(rig.engine().discovery_state(omgp::ADDR_module_min) == DiscoveryState::Discovered);
-    REQUIRE(rig.transcript().count(omgp::OP_IDENTIFY) == 1u);
+    REQUIRE(rig.transcript().count(omgp::OP_IDENTIFY) == 2u);
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
 }
@@ -2847,8 +2852,25 @@ TEST_CASE("on_desc_chunk: refusals leave the reassembly alone and spend the node
     REQUIRE(node.desc_stalled_superframe == 23u);
     REQUIRE(next_queued(engine, qid, qoff));
 
-    // An offset that does not continue the reassembly: re-queued at the entry's own cursor.
+    // An offset other than the one ASKED (17 above): protocol-l3 §3.1's READ_DESC response rule
+    // (#161, #110 F8) — a module fault. The read is abandoned: nothing written, nothing queued,
+    // the entry freed and the node back in Identifying. (Amended for #161: this answer was
+    // re-queued at the cursor under the rule this replaces.)
     entry.received = 10;
+    node.desc_stalled_superframe = 0;
+    answer.set_chunk(id, 11, desc.bytes.data(), 8);
+    Bk::deliver_desc_chunk(engine, answer.ev, 10);
+    REQUIRE(entry.received == 10u);
+    REQUIRE(Bk::desc_queue_size(engine) == 0u);
+    REQUIRE_FALSE(entry.in_use);
+    REQUIRE(node.discovery == DiscoveryState::Identifying);
+    entry.in_use = true;
+    node.discovery = DiscoveryState::ReadingDescriptor;
+
+    // The ASKED offset echoed, but the reassembly has moved past it (a second reader resumed the
+    // same entry): not a module fault, so the rule above does not apply. Re-queued at the
+    // entry's own cursor, attempt spent, nothing written — the case's original assertions.
+    Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, id, 11, 0);
     node.desc_stalled_superframe = 0;
     answer.set_chunk(id, 11, desc.bytes.data(), 8);
     Bk::deliver_desc_chunk(engine, answer.ev, 10);
