@@ -123,11 +123,10 @@ TEST_CASE("#158 property: screen_response() never crashes or over-reads on arbit
         // else is judged on its node_id byte, whatever the remaining header bytes say. Written
         // this way on purpose, so that a header defect that is not about node_id — an out-of-
         // range payload_len, a reserved flag bit, an unknown opcode — cannot exempt a forged id.
-        const bool want = len < omgp::l3::HEADER_LEN
-                              ? true
-                              : ((bytes[3] & omgp::FLAG_response) == 0u
-                                     ? true
-                                     : oracle(unassigned, f.src, bytes[1]));
+        bool want = true;
+        if (len >= omgp::l3::HEADER_LEN && (bytes[3] & omgp::FLAG_response) != 0u) {
+            want = oracle(unassigned, f.src, bytes[1]);
+        }
         const bool got = Bk::screen(engine, f);
         if (want != got) {
             FAIL("case " << i << " len " << len << " src " << static_cast<unsigned>(f.src)

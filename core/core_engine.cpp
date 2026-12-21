@@ -2690,11 +2690,28 @@ bool CoreEngine::screen_response(const link::FrameFields& response) {
     // payload exactly as before. decode_header() reads at most the header's own bytes and
     // refuses a shorter buffer (CLAUDE.md rule 7); a null payload is refused before it is
     // handed one. Demonstrated over arbitrary bytes under ASan/UBSan by `#158 property:
-    // screen_response() never crashes or over-reads on arbitrary bytes`.
+    // screen_response() never crashes or over-reads on arbitrary bytes, and its VERDICT ...`.
+    //
+    // The ONLY exemption is a buffer too short to hold a header, which carries no node_id byte
+    // at all. A header that is present but otherwise malformed is still judged: decode_header()
+    // also returns OutOfRange when payload_len exceeds LIMIT_max_l3_payload, and in that case
+    // in[1] — the node_id — is present and already decoded. L2 never interprets a payload
+    // (trunk §4), so a hostile backplane picks payload_len freely; if an out-of-range one meant
+    // "not this rule's to judge", one byte would turn the rule off for every forged id. The
+    // length test is written here rather than inferred from the status so that this exemption
+    // is the buffer's size and nothing else — a future header status would not widen it.
+    // Demonstrated by `#158 receiver rule: a payload_len past LIMIT_max_l3_payload does not
+    // exempt a response from the rule ...`.
     l3::Header hdr{};
-    if (response.payload == nullptr ||
-        l3::decode_header(response.payload, response.len, hdr) != l3::Status::Ok) {
-        return true; // no node_id to read: not this rule's to judge
+    if (response.payload == nullptr || response.len < l3::HEADER_LEN) {
+        return true; // fewer than a header's bytes: no node_id to read
+    }
+    const l3::Status hdr_status = l3::decode_header(response.payload, response.len, hdr);
+    // With HEADER_LEN bytes in hand decode_header() returns Ok or OutOfRange, and populates
+    // every header field before either; any other status would mean a field it did not write,
+    // so the rule declines to judge an id it cannot trust rather than read uninitialised state.
+    if (hdr_status != l3::Status::Ok && hdr_status != l3::Status::OutOfRange) {
+        return true;
     }
     // Responses only (protocol-l3 §3: flags bit0). A message without it is not an answer at all,
     // and the decoders below already refuse it as one (param_answer_payload()'s note).

@@ -8033,9 +8033,14 @@ after TRUNK_suspect_after_failures discarded answers ...` in `tests/unit/test_co
 
 **What is not done.** The same-sequence L2 retry. With it, a forged answer to a request the real node
 would have answered could still be followed, within the same transaction, by the real answer.
-Without it, that transaction fails and its work is re-issued as a new transaction with a new
-sequence. Every L3 operation is idempotent (CLAUDE.md rule 2), so re-issue is safe: it costs one
-transaction, not correctness.
+Without it, that transaction fails, and what becomes of the work it carried is each transaction
+kind's own failure handling (`core/core_engine.cpp`, the `!answered` branch of
+`complete_request()`) — not a uniform re-issue. A parameter operation is reported FAILED to the
+application (spec FR-023); it is not re-issued, and what makes that safe is the application being
+told, not idempotency. A descriptor chunk is re-queued at the same offset, so the read resumes
+rather than restarting. A status poll, a slot-map read, a probe or an identify is reached again by
+the next superframe's own scan. For those re-issued kinds, idempotency (CLAUDE.md rule 2) is why a
+repeat costs one transaction and not correctness.
 
 **Options.** (a) Accept the safe default: a discard is a failed transaction, with no L2 retry.
 (b) Give `link::Master` a way for its owner to reject an answer it has accepted, for example a
