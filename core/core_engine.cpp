@@ -1365,9 +1365,10 @@ void CoreEngine::drain_callbacks(size_t max_deliveries) {
             }
             --param_budget;
             --remaining;
-            // R-10: an id is outstanding until its result is DELIVERED, and this is that
-            // moment — released before the callback runs, so a get_param() made from inside
-            // on_param_result correctly sees the id as free again. Released whether or not the
+            // R-10: an id is outstanding until its result is DELIVERED or that delivery is
+            // refused (ruling 2026-12-20), and this is the delivery moment — released before
+            // the callback runs, so a get_param() made from inside on_param_result correctly
+            // sees the id as free again. Released whether or not the
             // pointer below is null: the delivery is consumed either way, so an id held back
             // for a null callback would be one the pool never got back.
             release_request_id(delivery.id);
@@ -2668,8 +2669,9 @@ bool CoreEngine::param_target_ready(uint8_t node_id) const {
 }
 
 bool CoreEngine::claim_request_id(ParamRequestId& out_id) {
-    // First free, not a rotating counter: R-10's ids are reused once delivered, so a counter
-    // would need to test occupancy anyway, and a scan cannot hand out an id already outstanding.
+    // First free, not a rotating counter: R-10's ids are reused once delivered (or once that
+    // delivery is refused, ruling 2026-12-20), so a counter would need to test occupancy anyway,
+    // and a scan cannot hand out an id already outstanding.
     // LIMIT_max_nodes passes, so this is bounded by the pool, which is bounded by the ring.
     for (size_t i = 0; i < LIMIT_max_nodes; ++i) {
         if (!request_id_used_[i]) {
@@ -2732,8 +2734,10 @@ CoreStatus CoreEngine::get_param(uint8_t node_id, uint8_t param_id, uint8_t scop
         return CoreStatus::NotDiscovered;
     }
     // Ring first, pool second, and the ORDER matters: claiming an id for an operation the ring
-    // then refuses would leak it, since an id is released only when its result is delivered and
-    // a refused operation produces no result. Nothing is claimed until the push can be made.
+    // then refuses would leak it, since an id is released only when its result is delivered or
+    // when that delivery is refused (ruling 2026-12-20) — and an operation refused HERE produces
+    // no result at all, so neither release ever fires for it. Nothing is claimed until the push
+    // can be made.
     if (param_queue_.full()) {
         return CoreStatus::QueueFull;
     }
