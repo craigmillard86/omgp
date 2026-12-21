@@ -30,9 +30,20 @@ struct RequestHandler {
 
 // Trunk §3 gap tie-break (ruling 2026-09-14, "the node yields"; #527): where the host's T_gap
 // and a node's expire at the same instant, only the host may key down. A node cannot see the
-// host's pending gap, so the yield is a margin: the node's earliest transmission after other bus
-// activity is strictly after last activity + T_gap, by the smallest step the injected Clock can
-// represent (one microsecond). Not a timing value of its own: T_gap stays the spec symbol.
+// host's pending gap, so the yield is a margin: on the UNCAPPED late path the node's earliest
+// transmission after other bus activity is strictly after last activity + T_gap, by the smallest
+// step the injected Clock can represent (one microsecond). Not a timing value of its own: T_gap
+// stays the spec symbol.
+//
+// Two limits this constant does NOT remove, both stated so the margin is not read as more than it
+// is. (a) The bounded courtesy cap still clamps the wait (`min(last activity + T_gap + step,
+// defer_origin + max_frame + T_gap)`, link/responder.cpp): where the cap binds, the node can key
+// down AT or before last activity + T_gap, so "strictly after" is the uncapped path's property
+// only -- the capped path is #528's, as the 2026-09-14 ruling says (proved by construction from
+// the clamp; the equality case is observed in the red team's experiment on #527 @0445d25, not by
+// a test here). (b) It costs the node one late-response start instant against the host's own
+// T_resp acceptance test, pinned by tests/unit/test_link_responder.cpp "the yield gives up
+// exactly one late-response start instant ..." and recorded in docs/OPEN-QUESTIONS.md 2026-12-21.
 inline constexpr uint64_t kGapYieldStepUs = 1;
 
 // Drives one node's side of a request/response transaction over a ByteWire (trunk §3):

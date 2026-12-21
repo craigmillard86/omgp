@@ -73,10 +73,19 @@ protected: ~ByteWire() = default;
 - A Responder whose transmission follows other bus activity rather than answering inside its
   window (FR-014's late response) calls `transmit()` only **strictly after** the last received
   byte's final stop bit + `TRUNK_T_gap_us`, by one Clock step (`link::kGapYieldStepUs`) — at the
-  instant the Master's own gap expires from the same byte end, the node yields (trunk §3; bounded
-  by the same courtesy cap as above). *(Amended 2026-12-21, #527: maintainer ruling 2026-09-14
-  "T_gap tie-break: ruled, the node yields"; previously the Responder keyed down at exactly that
-  instant, as the Master does.)*
+  instant the Master's own gap expires from the same byte end, the node yields (trunk §3) — except
+  where the courtesy cap above binds first, which clamps the wait and can put the key-down back at
+  or before that instant (the capped path is #528's, not this rule's). *(Amended 2026-12-21, #527:
+  maintainer ruling 2026-09-14 "T_gap tie-break: ruled, the node yields"; previously the Responder
+  keyed down at exactly that instant, as the Master does.)*
+  - **What the yield costs, stated here rather than left to be rediscovered:** the Master accepts a
+    response whose opening FLAG **starts** strictly before `request_end + TRUNK_T_resp_us`, so a
+    late response whose preceding traffic ends at `request_end + T_resp - T_gap - 1` now keys down
+    **on** that deadline instead of one microsecond before it — the host times the attempt out and
+    trunk §7 retries it with the same `seq` (idempotent, golden rule 2). One start instant out of
+    the late window is given up for the tie-break; demonstrated by `tests/unit/
+    test_link_responder.cpp` "the yield gives up exactly one late-response start instant …" and
+    recorded in `docs/OPEN-QUESTIONS.md` 2026-12-21 (red team on #527 @`0445d25`, finding 1).
 - `receive()` is the only receive path: each engine drains it until it returns false,
   consuming every byte due in that same drain — for the Responder and for Master's own
   `poll(now)`, at the start of every call; for Master's `begin()`, which shares the same

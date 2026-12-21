@@ -8010,3 +8010,54 @@ not as a design those stories must copy.
 **Amends:** the 2026-12-20 "#155: the 2026-09-06 #110 document amendments are enacted" entry — its
 trunk §7 text, to the extent stated. **Supersedes:** none. **Related:** #1132, #1136, #1130, #157,
 #161, #110 F1(b).
+
+---
+
+## 2026-12-21 — What the T_gap yield costs: the node gives up the last start instant the host's T_resp window accepts
+
+**Context:** #527 implements the 2026-09-14 ruling ("the node yields") as a one-microsecond node-side
+margin — the Responder's late transmission waits until strictly after `last activity + T_gap`. The
+round-1 red team on PR #1150 observed that the margin is not free: the Master accepts a response
+whose opening FLAG **starts** strictly before `request_end + T_resp` (`resp_open_us_ < deadline_`,
+`link/master.cpp:617`, with `resp_open_us_` assigned `ByteWire::receive`'s `start_us` — the START
+bit instant, `link/byte_wire.hpp` — at `:441`, and `deadline_ = tx_end + TRUNK_T_resp_us` at
+`:200`). So the last start instant the host accepts is `request_end + T_resp - 1`. Where the last
+byte of other traffic ends at exactly `request_end + T_resp - T_gap - 1`, the node used to key down
+on that instant and the host accepted the frame; it now keys down one microsecond later, **on** the
+deadline, the host concludes `Timeout`, and trunk §7 retries.
+
+*(The red team's own arithmetic put the loss one byte time earlier — it read `resp_open_us_` as the
+FLAG's END instant — so its reproducer's arrangement, last byte ending at `request_end + 139`, is
+still accepted with 9 µs to spare at the reference rate. The substance of the finding survives the
+correction; the single microsecond it names does not.)*
+
+**Recommendation:** accept the cost, and this entry is the record of it. The reasons: a tie-break
+implementable only as a node-side margin must give up the boundary instant by construction — any
+margin large enough to vacate the tie removes the instant it vacates; the window lost is one
+microsecond of a 200 µs window, reachable only when another station's last byte ends on that one
+instant; and trunk §7's retry carries the same `seq`, so the recovery is idempotent (golden rule 2)
+and costs one `T_resp` timeout plus one retry. The alternative — shrinking the margin to zero on the
+late path when `now + T_gap` would land inside the host's window — is rejected: the node cannot see
+the host's `deadline_` (it does not know when the host's own transmission ended relative to the
+traffic it saw), so it would have to guess, and guessing restores the collision #527 exists to
+remove.
+
+**Enacted in the same PR (#1150):** `tests/unit/test_link_responder.cpp` "the yield gives up exactly
+one late-response start instant: the one the host's T_resp window ends on" pins both instants, the
+`byte-wire-and-clock.md` late-response bullet states the cost, and `link/responder.hpp`'s
+`kGapYieldStepUs` comment names this entry.
+
+**Claim label (CLAUDE.md rule 11).** *Demonstrated:* at this head the node keys down at
+`request_end + T_resp` exactly (`request_end=1090`, `noise_end=1239`, `tx=1290`), and with
+`link/responder.cpp` reverted to `03fd9c2` under the same test it keys down at `1289` —
+`REQUIRE( tx_start == noise_end + T_gap + kGapYieldStepUs )`, `1289 == 1290`, run via
+`./pipeline.sh build unit`. So the instant lost is measured, not inferred. *Proved by construction:*
+that `request_end + T_resp` is outside the host's acceptance test, from `master.cpp:617`'s strict
+`<`. *Assumed:* that one `T_resp` timeout plus a trunk §7 retry is an acceptable recovery for this
+arrangement — a maintainer may rule otherwise, in which case #527's margin needs a different shape,
+not a different size. *Not examined:* whether any rig-level scenario reaches this arrangement; no
+scenario in `tests/scenarios/` places foreign traffic on a single chosen microsecond.
+
+**Ruling:** PENDING — human (accept the cost, or re-shape the margin). **Amends:** the 2026-09-14
+entry "T_gap tie-break: ruled, the node yields" — it states the rule and the capped-path carve-out
+but not this cost. **Supersedes:** none. **Related:** #527, #528, PR #1150.
