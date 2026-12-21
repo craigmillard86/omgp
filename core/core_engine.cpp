@@ -1462,7 +1462,35 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT ...`.
     link::MasterEvent ev = raw;
     if (ev.kind == link::MasterEvent::Answered && !screen_response(ev.response)) {
+        // cxx_assign_const changes the constant this statement stores, and nothing else — not
+        // which statement runs, so the two mutants here are about what the local carries
+        // afterwards. For this one the mutant differs from the original only if the constant
+        // substituted is Answered itself, and THAT one is killed: an Answered here makes
+        // `answered` below true, so health_.on_result() records a SUCCESS for a discarded answer
+        // and no BackplaneSuspect ever arrives. DEMONSTRATED at binary granularity: storing
+        // Answered here turns test_core_response_filter red and leaves the other 31 binaries
+        // green (`./pipeline.sh build unit`; had the kill not happened the whole suite would
+        // have stayed green). Within it the case is `#158 receiver rule: a backplane answering
+        // ONLY with foreign ids reaches SUSPECT after TRUNK_suspect_after_failures discarded
+        // answers ...` — by construction of that test, whose run_until() on BackplaneSuspect
+        // cannot settle once the discarded answer is scored a success. Its SURVIVAL in CI run
+        // 50704134063 is therefore the evidence that the substituted constant is not Answered —
+        // the shape link/master.cpp's own cxx_assign_const labels use (#139, rule 11); no
+        // wording here asserts WHICH constant Mull picks. For every constant other than
+        // Answered, `answered` is false exactly as it is for Failed, and ev.kind has no other
+        // reader: ev is this function's own copy, its `answered` initialiser is the only read of
+        // the field in core/ besides run_superframe()'s test of the raw event (by construction
+        // for the copy; a control on core/'s current contents for "no other reader").
+        // mutant-ok(equivalent, cxx_assign_const): every read of ev.kind sees "not Answered".
         ev.kind = link::MasterEvent::Failed;
+        // Nothing reads link::MasterEvent::reason at all: link::Master writes it, and core/'s
+        // only reads of a field named `reason` are ParamResult's L3 error code, a different
+        // type. So no constant this statement could store changes any behaviour, and no test can
+        // distinguish the mutant. A CONTROL on the current contents of core/ (rule 11), not a
+        // guarantee — the store is kept because it is what makes the local indistinguishable
+        // from a timed-out transaction for a future reader, and that reader is the moment this
+        // label stops holding.
+        // mutant-ok(equivalent, cxx_assign_const): nothing reads ev.reason, whatever it stores.
         ev.reason = link::MasterEvent::Timeout;
         ev.response = link::FrameFields{};
     }
