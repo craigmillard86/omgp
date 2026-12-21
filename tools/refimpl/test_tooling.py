@@ -631,11 +631,19 @@ def test_mutate_attested_dir_with_no_source_fails_closed_inside_a_union(tmp_path
 
 def test_mutate_attestation_scope_is_the_union_of_the_changed_tests_dirs(tmp_path):
     """Nothing bounds an attestation to one directory: a diff touching both dirs' unit tests
-    attests both. This is the reachable MAXIMUM, and the number `deep-verify`'s 45-minute
-    budget has to hold — the #146 estimate reasoned about link/ alone (7 of 17 binaries),
-    which red-team round 1 on #593 showed is not the worst case. The wall clock itself stays
-    unmeasured here (Mull is absent; see docs/OPEN-QUESTIONS.md 2026-09-15): what this case
-    pins is the SIZE the measurement has to be taken at, not the time."""
+    attests both, and its oracle is every unit binary of BOTH dirs — the #146 estimate reasoned
+    about link/ alone (7 of 17 binaries), which red-team round 1 on #593 showed is not the worst
+    case. The wall clock itself stays unmeasured here (Mull is absent; see
+    docs/OPEN-QUESTIONS.md 2026-09-15): what this case pins is the SIZE of a two-dir
+    attestation, not the time.
+
+    Amended 2026-12-21 (#161, maintainer-approved): this docstring called the l3+link union
+    "the reachable MAXIMUM" and the last assertion pinned it as a majority of the tree's unit
+    binaries. Both were facts about the tree's contents, not about mutate.sh, and core/ has
+    since outgrown them: with test_core_descriptor_read core/ alone has more unit binaries than
+    l3/ and link/ together, so a core/-only test diff is the larger attestation (the one that
+    ran past deep-verify's 45-minute budget on PR #1151). The assertion now pins the oracle to
+    exactly the two dirs' binaries, which is the property this case is about."""
     clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
     _commit(clone, "tests/unit/test_l3_payload.cpp", TEST_EDIT)
     rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~2", "--dry-run")
@@ -646,8 +654,9 @@ def test_mutate_attestation_scope_is_the_union_of_the_changed_tests_dirs(tmp_pat
     oracle = oracle_line(out)
     assert set(oracle) <= unit_binaries(), oracle
     assert {b.split("_")[1] for b in oracle} == {"l3", "link"}, oracle
-    # Against the whole tree it contrasts itself with: the majority of the binaries, not 7/17.
-    assert len(oracle) > len(unit_binaries()) / 2, (len(oracle), len(unit_binaries()))
+    # Every unit binary of both dirs, and nothing else — not one dir's worth (the #146 7/17).
+    both = {b for b in unit_binaries() if b.split("_")[1] in ("l3", "link")}
+    assert set(oracle) == both, (sorted(oracle), sorted(both))
 
 
 def test_mutate_attestation_gates_on_a_broken_run_never_on_its_findings(tmp_path):
