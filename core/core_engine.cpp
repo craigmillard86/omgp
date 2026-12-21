@@ -614,9 +614,18 @@ bool CoreEngine::desc_budget_spent(uint8_t node_id, NodeRecord& node) {
 void CoreEngine::enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why) {
     // protocol-l3 §4: "the node enters a descriptor-unreadable state, is reported, and is not
     // read again until it is physically re-attached". Not a trunk §7 health state (ruling
-    // 2026-12-20, #1136): status polls carry on, only discovery stops. Reported once per entry by
-    // construction: both callers act only on a node in Identifying or ReadingDescriptor, and
-    // nothing but a new NodeRecord (attach, R-06) ever moves a node out of this state.
+    // 2026-12-20, #1136): the link layer's four states are untouched, and so is this node's
+    // backplane — its §6 status poll and its §7 health carry on. The NODE itself draws no further
+    // trunk traffic, because every module-addressed pass is gated on Discovered, which it never
+    // reached: demand work (issue_demand()), event drains (sweep_one_module_for_events()) and
+    // module liveness (degrade_nodes_behind()) all skip it, exactly as they did while it was
+    // Identifying. Whether trunk §7's "recovers ... on its first valid response" ought to reopen
+    // the read for a node whose answers were VALID but busy is a conflict between that sentence
+    // and §4's "not read again until it is physically re-attached"; it is recorded in
+    // docs/OPEN-QUESTIONS.md (2026-12-21, #161) and is NOT decided here.
+    // Reported once per entry by construction: both callers act only on a node in Identifying or
+    // ReadingDescriptor, and nothing but a new NodeRecord (attach, R-06) ever moves a node out of
+    // this state.
     DescriptorCacheEntry* entry = find_descriptor(node.module_type, node.desc_len, node.desc_crc);
     if (entry != nullptr && !entry->complete) {
         // The read this node was making is abandoned, as on_desc_chunk()'s other aborts abandon

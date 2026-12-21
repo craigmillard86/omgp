@@ -41,7 +41,14 @@ requests on this attach without completing its descriptor, or an `IDENTIFY` answ
 sent until the slot is vacated and re-occupied (R-06 resets the record). A `READ_DESC` answer that
 does not echo the requested offset, or is empty while bytes remain, abandons the read (back to
 `Identifying`); every request still counts against the budget. It is a host-side condition in the
-2026-12-20 sense (#1136): status polling and trunk §7 health carry on unchanged.
+2026-12-20 sense (#1136), not a fifth link health state: the link layer's four states are
+untouched, and the node's backplane keeps its trunk §6 status poll and its §7 health. The node
+itself draws no further trunk traffic, because every module-addressed pass is gated on
+`Discovered` and it never reached it — the same silence it had while `Identifying`, now terminal
+for this attach. Whether trunk §7's "recovers … on its first valid response" ought to reopen the
+read for a node whose `READ_DESC` answers were *valid but busy* (trunk §8's mandated `ERR_BUSY`)
+is a conflict between that sentence and §4's "not read again until it is physically re-attached";
+it is recorded in `docs/OPEN-QUESTIONS.md` (2026-12-21, #161) and is not decided here.
 
 ## 3. Node record (module)
 
