@@ -8592,3 +8592,33 @@ behaviour. The behaviour is **demonstrated by** `tests/unit/test_core_descriptor
 
 **Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #160, #155,
 #161, #110 F7(4), #1136, `docs/protocol-l3.md` §4.
+
+---
+
+## 2026-12-21 — Maintainer ruling: the state after a descriptor fails the referential-integrity pass is `DescriptorRejected` (option (a))
+
+**Context.** Answers the 2026-12-21 entry above, "#160: the node state after a descriptor fails the
+referential-integrity pass has no spec name". That entry recorded options (a) `DescriptorRejected`,
+(b) reuse `DescriptorUnreadable` with a cause field, and (c) a generic `Faulted` state, recommended
+(a), and took (a) as the safe default.
+
+**Ruling: (a)**, the recommended option. Maintainer in the maintainer-directed Claude Code session,
+2026-12-21: "yes", answering "Should I keep `DescriptorRejected` as the state's name and record that
+ruling in the #160 PR?"
+
+**What follows.** Nothing in code: the branch already uses `DiscoveryState::DescriptorRejected` and
+`LifecycleKind::NodeDescriptorRejected`, so no rename is needed. Options (b) and (c) are declined.
+
+**Also ruled the same day, on #160** (recorded here because this entry is #160's): the tooling test
+`tools/refimpl/test_core_link_sets.py::test_only_catch_binaries_reach_core_today` becomes an exact
+allow-list of `fuzz_descriptor` (option (a) of the #160 comment of 2026-12-21). That is the human
+instruction naming the assertion that OPERATING-POLICY §2 requires.
+
+**Claim label (CLAUDE.md rule 11).** These are decisions, not demonstrations; each quoted answer is
+the maintainer's whole reply. That the code matches is **demonstrated by**
+`tests/unit/test_core_descriptor_admission.cpp`. That the allow-list still fails for any other
+target is **by construction**: the assertion compares the list for equality.
+
+**Ruling:** human, 2026-12-21, in the session. **Amends:** none. **Supersedes:** the
+`Ruling: pending — human` line of the 2026-12-21 "#160: the node state ..." entry above; its text
+otherwise stands. **Related:** #160, #161, #110 F7(4), `docs/protocol-l3.md` §4.
