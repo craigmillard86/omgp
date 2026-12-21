@@ -568,35 +568,48 @@ transition.
       generated header (not restated) — make the rest of T041 pass
 - [ ] T044 [US5] Full `./pipeline.sh` + `./pipeline.sh esp32`; raise `UNIT_TEST_FLOOR`; local
       mutation run
-  - Recorded on the T044/#715 checkpoint PR (2026-12-21). **Unit/build:** `stage_unit` on the
-    CMake path executed 6995281 checks over 30 binaries, 30/30 ctest passes, with
-    `tools/check_test_set.py` green inside the stage. US5's own suite `test_core_lifecycle`
-    reports `All tests passed (2424761 assertions in 32 test cases)` there. `codegen`, `quality`
-    (pinned clang-format 23.1.5 clean over 74 files; `check_embedded` 25 files clean),
-    `diffcheck` (43890 cases agreeing) and `scenarios` (lint only, no runner until F4) are green.
-  - **`refimpl` is NOT green on this dispatch host**, and that is disclosed rather than
-    smoothed: the full invocation failed in exactly the two `test_metrics_ledger.py` tests
-    (`FF`, first `test_absent_branch_is_created_from_main_and_pushed`) that the open
-    `safe.bareRepository = explicit` question records (`docs/OPEN-QUESTIONS.md`, 2026-12-20).
-    The T037/T040 workaround flipped the host's git config. Here that was neither inspectable
-    nor overridable within this sandbox's permissions, so it was not done. `diffcheck` and
-    `scenarios` were then run as a separate `./pipeline.sh diffcheck scenarios` invocation. CI's
-    `refimpl` at the PR head is the evidence for that stage. This run does not supply it.
-  - **`./pipeline.sh esp32`** exits 0 on `espressif/idf:v5.3`, target `esp32s3`.
+  - Recorded on the T044/#715 checkpoint PR (2026-12-21), **restated after merging main at
+    36592bb**: the first measurement (6995281 checks over 30 binaries) was taken on a base 59
+    seconds older than PR #1156, which added two test binaries, so it was already false of the
+    tree this PR merges into. Every figure below is from the merged tree. **Unit/build:**
+    `stage_unit` on the CMake path executed 7079690 checks over 32 binaries, 32/32 ctest passes,
+    with `tools/check_test_set.py` green inside the stage. US5's own suite `test_core_lifecycle`
+    reports `All tests passed (2429013 assertions in 34 test cases)` there. `codegen`, `quality`
+    (pinned clang-format 23.1.5 clean over 76 files; `check_embedded` 25 files clean, 41 protocol
+    values policed), `diffcheck` (43890 cases agreeing) and `scenarios` (lint only, no runner
+    until F4) are green.
+  - **`refimpl` IS green in the restated run**: a single `./pipeline.sh` invocation over the
+    merged tree ran all seven local stages to `==> pipeline green`, with `refimpl: CRC vectors
+    ok`, `genvectors --check: 39 vectors, 0 drift` and `568 passed in 60.75s`. The first
+    measurement's run (before the merge) failed in exactly the two `test_metrics_ledger.py` tests
+    (`FF`, first `test_absent_branch_is_created_from_main_and_pushed`) the open
+    `safe.bareRepository = explicit` question records (`docs/OPEN-QUESTIONS.md`, 2026-12-20), on
+    a host whose git config this sandbox could neither inspect nor override. Those two tests pass
+    here with no git config touched. Why they now pass is NOT established — the merge brought
+    `tools/refimpl/test_tooling.py` and `tools/mutate*.py` changes with it, and the two runs were
+    on different dispatch hosts; both are *assumed* irrelevant, neither was tested. The open
+    question stays open.
+  - **`./pipeline.sh esp32`** exits 0 on `espressif/idf:v5.3`, target `esp32s3`, re-run on the
+    merged tree (`omgp-host.bin` 0x34540 bytes, `Project build complete`).
     `core/core_engine.cpp` is COMPILED into `libomgp_core.a` by the `omgp_core` component but
     still not LINKED into the image (nothing in `app_main()` references a `core/` symbol). So a
     green stage would look the same whether US5's code links on Xtensa or not. That half is
     T045/#716.
-  - **`UNIT_TEST_FLOOR` raised 6831186 → 6995276** (total − 5). The per-binary arithmetic is in
-    the `pipeline.sh` comment. No binary was added since T040. The +164090 is growth inside
-    `test_core_channel`, `test_core_params` and `test_mock_l3_node` (+163316, exact), plus +774
-    measured but not attributed to a single binary. It is NOT US5's checks:
-    `test_core_lifecycle` is unchanged at 2424761, which has been inside the floor since
-    T032/#703. The falsifier fired: at 6995282, `stage_unit` exits 1 "below floor".
+  - **`UNIT_TEST_FLOOR` raised 6831186 → 7079685** (total − 5, over the merged tree). The
+    per-binary arithmetic is in the `pipeline.sh` comment, anchored to the named range
+    `c1aa7f7..36592bb` rather than a floating `HEAD`. Two binaries were added since T040 by PR
+    #1156 (`test_core_response_filter` 80041, `test_core_response_filter_property` 116 = +80157);
+    the rest of the +248499 is growth inside `test_core_channel`, `test_core_params`,
+    `test_core_lifecycle` and `test_mock_l3_node` (+167568, exact), plus +774 measured but not
+    attributed to a single binary. Only +4252 of it is US5's own suite, and that came from
+    #1126's later correction to `test_core_lifecycle`; its original 2424761 checks have been
+    inside the floor since T032/#703. The falsifier fired: at 7079691, `stage_unit` reports all
+    32 binaries passed and then exits 1 with "executed check count (7079690) below floor
+    (7079691)".
   - **Local mutation run not discharged:** this branch changes no source under `mutate.cfg`'s
     `scope_dirs`, so `--diff origin/main` would have nothing in scope (a disclosure, not a
-    discharge; 2026-09-12 ruling). Separately, this sandbox refused to execute
-    `tools/mutate.sh`. Box left unticked on the mutation clause and the host-blocked `refimpl`.
+    discharge; 2026-09-12 ruling). Separately, `tools/mutate.sh` was refused by the sandbox on
+    both the first and the restated run. Box left unticked on the mutation clause.
 
 **Checkpoint**: all five user stories independently functional. Feature complete.
 
