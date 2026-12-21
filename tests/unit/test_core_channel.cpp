@@ -1039,11 +1039,13 @@ TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind
     REQUIRE(Bk::channel_queued(rig.engine()) == 2u);
 
     // The fourth of the drain's drop reasons, produced directly: the switch is no longer
-    // outstanding — a CHANNEL_SETTLED was drained for it while its request still waited for a
-    // demand slot — so putting the request on the wire now would be a switch whose completion the
-    // application has already been given. Written through the seam rather than by timing a settle
-    // into that window, which would make the case about the event path's cadence instead of about
-    // the ring.
+    // outstanding, so putting the request on the wire now would be a switch whose completion the
+    // application has already been given. Written through the seam because since #1124 that is the
+    // ONLY way to reach it for a Discovered node: a drained CHANNEL_SETTLED used to clear the flag
+    // under a queued request, and settle_matches() now refuses any settle for a switch whose
+    // request has not reached the wire. The drain keeps the branch as a guard against a later
+    // writer of the flag (drain_channel_switches()' own note says so) and this case is what keeps
+    // it exercised.
     Bk::node(rig.engine(), stale).switch_outstanding = false;
 
     // ONE drain pass does both: the ring goes 2 -> 0 and never rests at 1. A pass that stopped at
@@ -1061,16 +1063,19 @@ TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind
 TEST_CASE("AS3/FR-011: a request whose switch was cleared while it waited cannot put a SUPERSEDED "
           "channel on the wire — the ring never holds two items for one node") {
     // The ring's own invariant (core/core_types.hpp's ChannelSwitchItem), asserted rather than
-    // asserted ABOUT: a switch can stop being outstanding while its request is still queued (a
-    // CHANNEL_SETTLED drained for it before its demand slot came round), and the next
-    // select_channel() for that node is then accepted — correctly, nothing is outstanding. If the
-    // stale item survived that, the drain would peek IT, find the record outstanding for the NEW
-    // request, and put the superseded channel on the wire: the module moves to a channel nobody
-    // asked for and the live request is answered by a settle that fails settle_matches().
+    // asserted ABOUT: a switch can stop being outstanding while its request is still queued (its
+    // node released and re-enrolled under it, FR-010; before #1124 also a CHANNEL_SETTLED drained
+    // before its demand slot came round, which settle_matches() now refuses for an unissued
+    // switch), and the next select_channel() for that node is then accepted — correctly, nothing is
+    // outstanding. If the stale item survived that, the drain would peek IT, find the record
+    // outstanding for the NEW request, and put the superseded channel on the wire: the module moves
+    // to a channel nobody asked for and the live request is answered by a settle that fails
+    // settle_matches().
     //
     // The clearing is written through the seam, as `FR-005: an item the channel drain DROPS ...`
-    // writes it and for the same reason: the subject here is the RING, and arranging a settle to
-    // land inside that window would make the case about the event path's timing instead.
+    // writes it and for the same reason: the subject here is the RING, not which writer of the flag
+    // got there — and since #1124 no drained settle can clear it under a queued request at all, so
+    // the seam is the only way to stand this case up for a node that stays enrolled.
     Rig rig(20);
     const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);

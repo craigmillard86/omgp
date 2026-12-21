@@ -2944,8 +2944,10 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
         return CoreStatus::SwitchOutstanding;
     }
     // Nothing is outstanding for this node, so any item still queued for it belongs to a switch
-    // that has already been answered — a CHANNEL_SETTLED drained for it while it waited for a
-    // demand slot, or a slot released and re-enrolled under it. Forgotten HERE, before the push,
+    // that has already been answered — a slot released and re-enrolled under it (FR-010); before
+    // #1124 also a CHANNEL_SETTLED drained for it while it waited for a demand slot, which
+    // settle_matches() now refuses for an unissued switch (see the drain's drop branch, which is
+    // kept as a guard and reached only through the test seam). Forgotten HERE, before the push,
     // which is what makes "this ring never holds two items for the same node" true by construction
     // (core_types.hpp's ChannelSwitchItem block). Left in place it would be peeked FIRST, found
     // outstanding on this request's behalf, and put a superseded channel on the wire.
@@ -2968,6 +2970,20 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     // Not yet on the wire: no settle can complete this switch until drain_channel_switches() puts
     // its request out and records the seq it carried (issue #1124). switch_seq is left as it was —
     // nothing reads it while switch_issued is false.
+    //
+    // Mutation triage for the store below. Mull's cxx_assign_const replacement is 42, and clang
+    // reads a bool back by its low bit, so the mutant stores 42 and every read of switch_issued
+    // still sees false — no oracle can separate the two. DEMONSTRATED, not assumed, by the very run
+    // that reports this survivor (CI 50766431325, mode=diff, not_covered=0 — so this line IS
+    // covered): had 42 read back TRUE, `#1124: a CHANNEL_SETTLED drained while the switch's
+    // SELECT_CHANNEL is still QUEUED ...` would have killed it — that case runs select_channel()
+    // to Ok, and its 0x00 generator value is chosen as the record's initial switch_seq, so a
+    // switch_issued reading true would pass settle_matches()' gate, match the detail {kWanted,
+    // 0x00} on both bytes and report ChannelSettled where the case requires a ModuleEvent. It
+    // survived instead, which is only consistent with the stored value reading false. That settles
+    // the alternative reading (a coverage hole) in the negative. Same mutator, same argument,
+    // already ratified on param_failure(), run_superframe() and open_superframe() above.
+    // mutant-ok(equivalent, cxx_assign_const): a bool assigned false; 42 reads back false as well.
     node.switch_issued = false;
     // NOT armed here. spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared
     // switching time as its timeout" — that time is the one the MODULE declared, so it starts when
