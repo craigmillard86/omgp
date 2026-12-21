@@ -753,8 +753,8 @@ struct LifecycleEvent {
     // were demoted.
     bool demoted_is_backplane = false;
     // NodeDescriptorRejected: the referential-integrity pass's verdict (never Ok on that kind).
-    // Meaningless for every other kind. Not a data-model.md §7 field — added with
-    // NodeDescriptorRejected, as `slot` and `refused_error` were added with theirs.
+    // Meaningless for every other kind. data-model.md §7 lists it (#160, 2026-12-21); it was
+    // added with NodeDescriptorRejected, as `slot` and `refused_error` were added with theirs.
     AdmissionStatus rejected_status = AdmissionStatus::Ok;
 };
 

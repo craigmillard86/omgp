@@ -15,7 +15,8 @@
 # second pass does not. The host reads it once, rejects it, reports NODE_DESCRIPTOR_REJECTED once,
 # and sends that node no SET_PARAM (and no further READ_DESC) however long the rig runs. bp2/slot0
 # is the honest control: the same module file, unmodified, is discovered and its SET_PARAM completes.
-# The rejected state's name is pending a ruling (docs/OPEN-QUESTIONS.md 2026-12-21, #160).
+# The rejected state is DescriptorRejected: maintainer ruling (a), docs/OPEN-QUESTIONS.md
+# 2026-12-21, #160.
 name: f7-descriptor-dangling-ref
 requirement: "#160 (protocol-l3 §4 host admission rules: referential integrity; #110 F7(4))"
 
