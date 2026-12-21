@@ -728,6 +728,38 @@ TEST_CASE("#161 (protocol-l3 §4): the READ_DESC budget — B requests leave the
     CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorUnreadable) == 1u);
 }
 
+TEST_CASE("#161 (protocol-l3 §4): READ_DESC refused ERR_BUSY for ever spends the same budget — "
+          "the retried read ends descriptor-unreadable after B requests, not never") {
+    // trunk §8 mandates ERR_BUSY for a bridge whose module bus is not ready, and a refused chunk
+    // STALLS the read (NodeRecord::desc_stalled_superframe): it is retried by
+    // retry_stalled_desc() through resume_desc_read(), not by the chunk ring. §4 budgets READ_DESC
+    // requests per read, retries included ("128 leaves margin for retries"), so this path
+    // reaches the same end as the empty-chunk livelock.
+    const Descriptor d = descriptor_of(2u * kChunk);
+    const uint16_t len = static_cast<uint16_t>(d.bytes.size());
+    Rig rig;
+    // READ_DESC has no step of its own class here, so every one falls to the wildcard ERROR;
+    // IDENTIFY and the status poll keep their own steps.
+    std::vector<L3Step> s;
+    s.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x01u}));
+    s.push_back(L3Step::of(StatusStep{ready()}));
+    s.push_back(L3Step::of(identify(len, d.crc)));
+    s.push_back(L3Step::of(ErrorStep{omgp::ERR_BUSY}));
+    rig.install(kBp, s);
+
+    rig.run_until(
+        [&] { return rig.recorder().count(LifecycleKind::NodeDescriptorUnreadable) == 1u; },
+        4u * kBudget + 400u);
+    CHECK(read_desc_count(rig, kNode) == kBudget);
+    // One IDENTIFY: a refusal is not an abandoned read, so every request after the first was a
+    // stalled-read retry.
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 1u);
+    CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::DescriptorUnreadable);
+    rig.run_superframes(50u);
+    CHECK(read_desc_count(rig, kNode) == kBudget);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorUnreadable) == 1u);
+}
+
 TEST_CASE(
     "#161 (protocol-l3 §4): a desc_crc that changes without a re-insertion is a fault signal, "
     "reported once, and schedules ZERO further reads") {

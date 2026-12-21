@@ -364,6 +364,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Resume retry_stalled_desc(uint64_t now_us); // nodes whose last chunk made no progress
     // One READ_DESC for `node_id` at `offset`, at the R-09 chunk size (protocol-l3 §3.1).
     bool begin_desc_chunk(uint8_t node_id, uint16_t offset, uint64_t now_us);
+    // protocol-l3 §4 (#161): true, having moved the node to DescriptorUnreadable and reported it,
+    // when its READ_DESC budget for this attach is spent; false (no change) otherwise.
+    bool desc_budget_spent(uint8_t node_id, NodeRecord& node);
+    // Enters DescriptorUnreadable and reports `why` once. Frees an incomplete cache entry this
+    // node keyed, as every other abandoned read does.
+    void enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why);
     // Encodes one L3 request (protocol-l3 §3) into request_buf_ and hands it to
     // link::Master::begin() addressed to `dst` (trunk §5). Records the transcript line and the
     // outstanding-transaction state on success; returns false, having changed neither, when the

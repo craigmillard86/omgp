@@ -276,6 +276,15 @@ struct NodeRecord {
     // the node stays in ReadingDescriptor and is resumed at the bytes its cache entry already
     // holds. A stated divergence from R-07's ring order (docs/OPEN-QUESTIONS.md, 2026-09-28).
     uint32_t desc_stalled_superframe = 0;
+    // protocol-l3 §4 "Read budget" (#161, #110 F8): READ_DESC requests this engine has begun for
+    // this node since it was attached, against LIMIT_desc_read_attempt_budget. One per
+    // begin_request(), so an L2 retry of the same seq (trunk §7, below begin_request()) is never
+    // counted. Reset only with the record itself, i.e. on a physical attach or detach (R-06).
+    uint16_t desc_requests = 0;
+    // protocol-l3 §4: the desc_crc the first IDENTIFY answer of this attach carried. A later
+    // IDENTIFY with a different one, and no re-insertion between, is a fault signal.
+    bool attach_crc_known = false;
+    uint16_t attach_crc = 0;
     // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
     // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the
     // thing being tracked, and it is outstanding from the API call on. One per node, never a
