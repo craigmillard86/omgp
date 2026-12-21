@@ -23,6 +23,8 @@
 #include "l3/l3_header.hpp"
 #include "l3/l3_payload.hpp"
 
+#include <string_view>
+
 namespace omgp_test {
 
 namespace {
@@ -684,8 +686,11 @@ void MockL3Node::record_fault(const char* what) {
 void MockL3Node::advance_to(uint64_t t) {
     // Drains a fault recorded on transmit()'s (engine) call stack; this call always runs on the
     // test's own stack, so REQUIRE-ing here is safe.
-    INFO((fault_ != nullptr ? fault_ : ""));
-    REQUIRE(fault_ == nullptr);
+    // #1276: the fault text rides in the assertion's own expansion, not an INFO(). INFO() pushes
+    // onto Catch2's process-wide scoped-message vector, whose first push allocates; under
+    // Catch2 v3's random test order that made a HEAP_FREE_SCOPE around advance_to() fail only
+    // when its case ran before any other had grown the vector. Catch2 expands on failure only.
+    REQUIRE(std::string_view(fault_ != nullptr ? fault_ : "") == std::string_view());
     // byte-wire-and-clock.md: the clock is monotonic. Moving it backwards would also make
     // already-due RX bytes future again.
     REQUIRE(t >= clock_.now_us());
