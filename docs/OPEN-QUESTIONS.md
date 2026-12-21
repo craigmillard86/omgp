@@ -8508,3 +8508,44 @@ question. **Amends:** none. **Supersedes:** the 2026-12-21 "red team round 1 on 
 red team round 2 findings 1 and 2, `docs/trunk-link-layer.md` §6/§7, `docs/protocol-l3.md` §3.1 and
 §4, `protocol/omgp-protocol.yaml` `error_codes:`/`limits.error_detail_max`,
 `specs/003-host-core-engine/data-model.md` §3.
+
+---
+
+## 2026-12-21 — Maintainer ruling: an unreadable answer is neither a valid response nor a failed transaction for trunk §7 (option (a))
+
+**Context.** Answers the two 2026-12-21 entries above, "#157, red team round 1 on PR #1228: is an
+answer the L3 codecs reject a 'valid response' for trunk §7?" (the question, options (a)/(b)/(c),
+recommendation (a)) and "#157, red team round 2 on PR #1228: 'the codecs reject it' is the wrong
+test for trunk §7's 'valid response'" (which narrowed (a)'s class). Both were left
+`Ruling: pending — human`, with the implementation proceeding on (a) as the safe default.
+
+**Ruling: (a)**, the recommended option. Maintainer in the maintainer-directed Claude Code session,
+2026-12-21, after merging PR #1228: "a", answering the question as put to them: is a reply the
+protocol decoders reject a "valid response" for trunk §7, with options (a) neither valid nor a
+failure, (b) a failed transaction, (c) valid.
+
+**What (a) covers.** The class as the round-2 entry defines it, which is what PR #1228 merged: an
+answer from which no reader can make an L3 message (a buffer shorter than a header, a `payload_len`
+that does not match the frame, an `OP_ERROR` with no body to hold a code). Such an answer neither
+resets the ERR_BUSY budget nor scores the node either way. An `ERROR` whose code this build does
+not allocate, or whose detail runs past `limits.error_detail_max`, is an answer, read by its code
+byte (protocol-l3 §3.1).
+
+**What follows.** Nothing in code: the merged implementation already is the ruled behaviour.
+Options (b) and (c) are declined **as the answer to this question**.
+
+**Still open, not ruled.** A node that answers *nothing but* unreadable frames is never declared
+SUSPECT under (a). Bounding it would need §7's closed failed-transaction list amended
+(`docs/trunk-link-layer.md`, a human-only edit, OPERATING-POLICY §2). The ruling did not address
+it, and this entry does not claim it is settled.
+
+**Claim label (CLAUDE.md rule 11).** This is a decision, not a demonstration; the quoted answer is
+the maintainer's whole reply. That the merged implementation matches (a) as narrowed is
+**demonstrated by** the `tests/unit/test_core_busy_budget.cpp` cases the two entries above name,
+green in PR #1228's `native` CI job at its merged head. That nothing else changes is **by
+construction**: this entry edits no code, test, YAML or `docs/` spec document.
+
+**Ruling:** human, 2026-12-21, in the session. **Amends:** none. **Supersedes:** the
+`Ruling: pending — human` lines of the two 2026-12-21 "#157, red team round 1/round 2 on PR #1228"
+entries above; their text otherwise stands as the record of the question. **Related:** #157,
+PR #1228, #1132, #1128, #110 F1(b), `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1.
