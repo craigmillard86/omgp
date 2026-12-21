@@ -57,9 +57,21 @@ struct EventStep {
 };
 // Accepts immediately (protocol-l3 §3.2); CHANNEL_SETTLED becomes drainable settle_delay_us
 // later, or never if !settles.
+//
+// `refuse_code` nonzero REFUSES the switch instead: the SELECT_CHANNEL is answered with a
+// protocol-l3 §3.1 ERROR carrying that code, and no CHANNEL_SETTLED is ever queued for it
+// (`settles`/`settle_delay_us` are then ignored). This is the one way a script makes a
+// SELECT_CHANNEL — and only a SELECT_CHANNEL — answer ERROR: a wildcard ErrorStep is taken by the
+// first request of ANY class that reaches it, which on a polled backplane is its status poll
+// (issue #1123). ERR_BUSY here models trunk §8's bridged answer, which on the wire is the same
+// ERROR frame from the same backplane address. Not part of contracts/mock-l3-node.md's step list,
+// in the same way set_answer_delay() is not: a test-double extension. No default member
+// initialiser: L3Step holds this in a union, which needs it trivially default-constructible, so
+// every script spells the third field out (0 = accept).
 struct ChannelStep {
     bool settles;
     uint64_t settle_delay_us;
+    uint8_t refuse_code;
 };
 struct ParamStep {
     bool ok;
@@ -214,6 +226,13 @@ class MockL3Node : public omgp::link::ByteWire {
     // (docs/OPEN-QUESTIONS.md 2026-10-08). The measured cost is the same thing either way.
     void set_answer_delay(uint8_t node, uint64_t extra_us);
 
+    // Makes trunk node `node` write `node_id` into the L3 header of EVERY answer it gives, in
+    // place of echoing the request's own (protocol-l3 §3: "source for responses"). Models a
+    // backplane answering as a node it is not, which is what the trunk §5 / protocol-l3 §2
+    // receiver rule exists to refuse (#110 F5, #158). clear_answer_node_id() restores the echo.
+    // Payloads are unchanged: only the header's node_id byte differs from a faithful answer.
+    void set_answer_node_id(uint8_t node, uint8_t node_id);
+    void clear_answer_node_id(uint8_t node);
     // Test helper (#161): after `honest` READ_DESC answers that echo the request's offset, every
     // further READ_DESC answer from `node` carries `offset` in its `offset` field instead — a
     // module breaking protocol-l3 §3.1's READ_DESC response rule. The bytes are still taken at
@@ -259,6 +278,8 @@ class MockL3Node : public omgp::link::ByteWire {
 
     struct NodeState {
         uint64_t answer_delay_us = 0; // set_answer_delay(); 0 = trunk §9's turnaround alone
+        bool forge_node_id = false;   // set_answer_node_id(); false = echo the request's
+        uint8_t forged_node_id = 0;
         // set_desc_offset_fault(): READ_DESC answers still to echo honestly, then the offset to
         // name instead. Unarmed by default.
         bool desc_offset_fault = false;

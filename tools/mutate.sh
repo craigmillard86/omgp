@@ -27,6 +27,15 @@
 # raw string literal, and a file whose hunks are all deletions, which reaches mutate_report.py
 # as an empty range list with no added line to read.
 #
+# With the line filter ON (below) that structural case arrives as an empty REPORT DIRECTORY, not
+# as a report holding zero in-scope mutants: Mull has nothing to run, prints "No mutants found"
+# and writes no Elements report. mutate_report.py's earlier "no reports" rule could not tell
+# that apart from a runner that never executed, so it fired first and the exemption above was
+# unreachable on the path that produces it (#1151, CI run 50700274196 — a diff whose only
+# in-scope change was comment text in core/core_engine.cpp). The runner loop below records which
+# scope dirs' own oracle binaries said "No mutants found" and hands that to the reporter
+# (--no-mutant-dirs); the exemption, unchanged, decides from there.
+#
 # Oracle: for every scope dir with changed files, the tests/unit binaries named test_<dir>_*
 # (CMakeLists.txt omgp_add_catch_test) run under the runner. It was a hard-coded test_l3_*
 # list until PR #94 (2026-08-30), the first link/ source, produced zero executed mutants and
@@ -480,7 +489,8 @@ gate_satisfied() {
   [ -z "${OMGP_MUTATE_FULL_ORACLE:-}" ] || return 1
   python3 tools/mutate_report.py --reports "$REPORTS" --root "$ROOT" --scope-dirs "$SCOPE_DIRS" \
     --ranges "$BUILD/scope_ranges.json" --removed "$BUILD/scope_removed.json" \
-    --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --out "$BUILD/probe.json" \
+    --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --no-mutant-dirs "$NO_MUTANT_DIRS" \
+    --out "$BUILD/probe.json" \
     --max-unlabelled "$MAX_UNLABELLED" --categories "$CATEGORIES" > "$BUILD/probe.log" 2>&1
 }
 
@@ -499,6 +509,16 @@ if [ "$rc" -eq 0 ]; then
 fi
 
 RAN=""
+# Scope dirs whose own oracle binary RAN and reported "No mutants found" without writing a
+# report. mutate_report.py cannot tell an empty report directory apart from a runner that never
+# executed, and with Mull's line filter on a diff no mutant can sit on produces exactly that
+# empty directory — the comment-only case the reporter has a documented exemption for
+# (docs/OPEN-QUESTIONS.md 2026-09-14), which until #1151 that earlier rule made unreachable.
+# Recorded per DIR of the binary that said it, never as a count: a test_l3_* binary need not
+# link core/'s objects, so its "No mutants found" is no evidence about core/'s mutants, and the
+# reporter requires every CHANGED dir to be covered before it reads an empty report set as
+# anything but the blind spot.
+NO_MUTANT_DIRS=""
 for name in $ORACLE; do
   bin="$BUILD/$name"
   if [ ! -x "$bin" ]; then
@@ -525,10 +545,16 @@ for name in $ORACLE; do
   ( cd "$BUILD" && "$RUNNER" --reporters IDE --reporters Elements "${EXTRA[@]}" --report-dir reports \
       --report-name "$name" --ide-reporter-show-killed --timeout "$TIMEOUT_MS" --no-output \
       --workers "${OMGP_MUTATE_WORKERS:-$(nproc)}" "./$name" --abort > "$name.mull.log" 2>&1 ) || true
-  if [ ! -f "$REPORTS/$name.json" ] && ! grep -q 'No mutants found' "$BUILD/$name.mull.log"; then
-    echo "mutation: $name: runner produced no report — failing (see $BUILD/$name.mull.log):" >&2
-    { grep -iE 'error' "$BUILD/$name.mull.log" || true; } | head -3 >&2
-    rc=1
+  if [ ! -f "$REPORTS/$name.json" ]; then
+    if grep -q 'No mutants found' "$BUILD/$name.mull.log"; then
+      for d in $SCOPE_DIRS; do
+        case "$name" in "test_${d}_"*) NO_MUTANT_DIRS="$NO_MUTANT_DIRS $d" ;; esac
+      done
+    else
+      echo "mutation: $name: runner produced no report — failing (see $BUILD/$name.mull.log):" >&2
+      { grep -iE 'error' "$BUILD/$name.mull.log" || true; } | head -3 >&2
+      rc=1
+    fi
   fi
   echo "mutation: $name: $(grep -oE 'Surviving mutants: [0-9]+|No mutants found' "$BUILD/$name.mull.log" | head -1 || echo 'ran')"
   RAN="$RAN $name"
@@ -555,7 +581,8 @@ if [ "$ATTEST" -eq 1 ]; then
 fi
 python3 tools/mutate_report.py --reports "$REPORTS" --root "$ROOT" --scope-dirs "$SCOPE_DIRS" \
   --ranges "$BUILD/scope_ranges.json" --removed "$BUILD/scope_removed.json" \
-  --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --out "$BUILD/report.json" \
+  --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --no-mutant-dirs "$NO_MUTANT_DIRS" \
+  --out "$BUILD/report.json" \
   --max-unlabelled "$MAX_UNLABELLED" --categories "$CATEGORIES" \
   "${ATTEST_ARGS[@]}" "${TREND[@]}" || rc=1
 [ "$rc" -eq 0 ] && echo "mutation: PASS" || echo "mutation: FAIL" >&2

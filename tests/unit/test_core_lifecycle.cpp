@@ -886,6 +886,94 @@ TEST_CASE("US5 AS5: a module the cascade degraded is reported NodeRecovered when
     CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
 }
 
+TEST_CASE("US5 AS5: a backplane's RECOVERED restores ONLY the modules its cascade degraded — a "
+          "module with no open episode is reported nothing, however often the notice arrives") {
+    // R-03's restore rule is ONLY, not exactly: being behind the backplane with a counter below
+    // TRUNK_suspect_after_failures is NECESSARY, not sufficient. The second necessary condition is
+    // restore_nodes_behind()'s `!node.suspect_or_worse` skip — a NodeRecovered closes an episode
+    // the application was told about (one NodeSuspect), so a module with no open episode must be
+    // reported nothing. Both modules below have consecutive_failures == 0, i.e. they satisfy the
+    // counter half exactly; the skip is the whole of what makes the restore silent for them.
+    // Without this case the skip is unpinned: deleting it leaves all 30 unit binaries green
+    // (mutation M4, #1151 red-team round 1, finding 1(a)) while a healthy module behind every
+    // recovering backplane would be reported NodeRecovered — breaking the monotone pairing in
+    // core/core_engine.hpp and SC-006's once-per-transition rule.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+    CoreEngine& engine = rig.engine();
+
+    SECTION("the same RECOVERED delivered again, after the episode it opened is closed") {
+        // The reachable route in, and CLAUDE.md rule 2's: a replayed notice must be safe. One
+        // cascade, one restore, then the notice again and again.
+        engine.on_notice(Notice::SUSPECT, bp);
+        engine.on_notice(Notice::RECOVERED, bp);
+        engine.drain_callbacks();
+        REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+        REQUIRE(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+        REQUIRE_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+        REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+
+        for (unsigned i = 0; i < 4u; ++i) {
+            engine.on_notice(Notice::RECOVERED, bp);
+            engine.drain_callbacks();
+        }
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    }
+
+    SECTION("a RECOVERED whose cascade never ran at all") {
+        // The predicate read on a module that was never degraded: discovered, behind bp, counter
+        // clean. "Exactly those" would report it live; the engine reports it nothing.
+        REQUIRE_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+        REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+        engine.on_notice(Notice::RECOVERED, bp);
+        engine.drain_callbacks();
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+        // The BACKPLANE's own report is untouched — this rule is about the modules behind it.
+        CHECK(rig.recorder().count_for(LifecycleKind::BackplaneRecovered, bp) == 1u);
+    }
+}
+
+TEST_CASE("US5 AS5: a module whose own run reached the threshold and then ANSWERED is restored by "
+          "a later cascade — the restore reads the counter as it STANDS, not as it ever was") {
+    // Why R-03's predicate is "stands below TRUNK_suspect_after_failures when the notice arrives"
+    // and not "never reached" it: NodeRecord keeps the counter's CURRENT value and no history of
+    // it, and note_module_outcome()'s Alive path clears the run because the module ANSWERED. So a
+    // run the module itself closed is spent, and a later episode opened purely by the cascade is
+    // the cascade's to close — a module that once condemned itself is not barred from the restore
+    // for ever. The case below it is the other ordering: a run still OPEN at the notice.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // 1. Its own polling condemns it.
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures ==
+            omgp::TRUNK_suspect_after_failures);
+
+    // 2. It answers for itself: that run is closed and the counter stands at 0 again.
+    rig.arm_answering(bp);
+    rig.module_transaction(node);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+
+    // 3. A fresh episode, opened by the cascade alone — and closed by the cascade's inverse.
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 2u);
+    rig.engine().on_notice(Notice::RECOVERED, bp);
+    rig.engine().drain_callbacks();
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 2u);
+    CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+}
+
 TEST_CASE("US5 AS5: a module that went unreachable on its OWN account is NOT recovered by its "
           "backplane recovering") {
     // The other half of the restore rule, and the discriminating one: R-03 recovers a module when

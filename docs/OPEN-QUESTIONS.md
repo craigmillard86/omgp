@@ -8011,6 +8011,218 @@ not as a design those stories must copy.
 trunk §7 text, to the extent stated. **Supersedes:** none. **Related:** #1132, #1136, #1130, #157,
 #161, #110 F1(b).
 
+---
+
+## 2026-12-21 — What the T_gap yield costs: the node gives up the last start instant the host's T_resp window accepts
+
+**Context:** #527 implements the 2026-09-14 ruling ("the node yields") as a one-microsecond node-side
+margin — the Responder's late transmission waits until strictly after `last activity + T_gap`. The
+round-1 red team on PR #1150 observed that the margin is not free: the Master accepts a response
+whose opening FLAG **starts** strictly before `request_end + T_resp` (`resp_open_us_ < deadline_`,
+`link/master.cpp:617`, with `resp_open_us_` assigned `ByteWire::receive`'s `start_us` — the START
+bit instant, `link/byte_wire.hpp` — at `:441`, and `deadline_ = tx_end + TRUNK_T_resp_us` at
+`:200`). So the last start instant the host accepts is `request_end + T_resp - 1`. Where the last
+byte of other traffic ends at exactly `request_end + T_resp - T_gap - 1`, the node used to key down
+on that instant and the host accepted the frame; it now keys down one microsecond later, **on** the
+deadline, the host concludes `Timeout`, and trunk §7 retries.
+
+*(The red team's own arithmetic put the loss one byte time earlier — it read `resp_open_us_` as the
+FLAG's END instant — so its reproducer's arrangement, last byte ending at `request_end + 139`, is
+still accepted with 9 µs to spare at the reference rate. The substance of the finding survives the
+correction; the single microsecond it names does not.)*
+
+**Recommendation:** accept the cost, and this entry is the record of it. The reasons: a tie-break
+implementable only as a node-side margin must give up the boundary instant by construction — any
+margin large enough to vacate the tie removes the instant it vacates; the window lost is one
+microsecond of a 200 µs window, reachable only when another station's last byte ends on that one
+instant; and trunk §7's retry carries the same `seq`, so the recovery is idempotent (golden rule 2)
+and costs one `T_resp` timeout plus one retry. The alternative — shrinking the margin to zero on the
+late path when `now + T_gap` would land inside the host's window — is rejected: the node cannot see
+the host's `deadline_` (it does not know when the host's own transmission ended relative to the
+traffic it saw), so it would have to guess, and guessing restores the collision #527 exists to
+remove.
+
+**Enacted in the same PR (#1150):** `tests/unit/test_link_responder.cpp` "the yield gives up exactly
+one late-response start instant: the one the host's T_resp window ends on" pins both instants, the
+`byte-wire-and-clock.md` late-response bullet states the cost, and `link/responder.hpp`'s
+`kGapYieldStepUs` comment names this entry.
+
+**Claim label (CLAUDE.md rule 11).** *Demonstrated:* at this head the node keys down at
+`request_end + T_resp` exactly (`request_end=1090`, `noise_end=1239`, `tx=1290`), and with
+`link/responder.cpp` reverted to `03fd9c2` under the same test it keys down at `1289` —
+`REQUIRE( tx_start == noise_end + T_gap + kGapYieldStepUs )`, `1289 == 1290`, run via
+`./pipeline.sh build unit`. So the instant lost is measured, not inferred. *Proved by construction:*
+that `request_end + T_resp` is outside the host's acceptance test, from `master.cpp:617`'s strict
+`<`. *Assumed:* that one `T_resp` timeout plus a trunk §7 retry is an acceptable recovery for this
+arrangement — a maintainer may rule otherwise, in which case #527's margin needs a different shape,
+not a different size. *Not examined:* whether any rig-level scenario reaches this arrangement; no
+scenario in `tests/scenarios/` places foreign traffic on a single chosen microsecond.
+
+**Ruling:** PENDING — human (accept the cost, or re-shape the margin). **Amends:** the 2026-09-14
+entry "T_gap tie-break: ruled, the node yields" — it states the rule and the capped-path carve-out
+but not this cost. **Supersedes:** none. **Related:** #527, #528, PR #1150.
+
+---
+
+## 2026-12-21 — Correction: what the T_gap yield costs is one POLL INTERVAL, not one microsecond
+
+**Context:** the entry above ("What the T_gap yield costs", same date) offers a maintainer three
+reasons to accept the cost, one of which reads: "the window lost is one microsecond of a 200 µs
+window, **reachable only when another station's last byte ends on that one instant**". The red team
+on PR #1150 @`7790448` (finding 1) showed that clause is false, and it is corrected here rather than
+edited there (entries are append-only). The same clause appeared in
+`tests/unit/test_link_responder.cpp` and in the `specs/002-trunk-link-layer/contracts/`
+`byte-wire-and-clock.md` bullet; both are corrected in the same commit, and the test case the entry
+cites is renamed so its "exactly one" is scoped to the grid it polls on — "the yield gives up the
+last late-response start instant the host's T_resp window accepts (one-microsecond poll grid)".
+
+**What is actually true.** The Responder keys down at a `poll()` instant, not at a microsecond.
+Where the node's poll grid **contains** `last activity + T_gap` — the instant the pre-#527 engine
+keyed down on — the yield pushes the key-down to the *next* poll, so the delay is one poll interval
+and the losing traffic-end instant is `deadline − T_gap − poll interval`. The named microsecond
+(`request_end + T_resp − T_gap − 1`) is the special case of a one-microsecond grid, which only a
+per-microsecond test loop produces. Where the grid **misses** `last activity + T_gap` nothing is
+given up: the first poll at or past `last activity + T_gap` is then the same poll this engine picks,
+so both forms of the expression make, or both miss, the host's deadline. The reachable set is
+therefore "one poll interval of delay, on a grid containing that instant", bounded in traffic-end
+terms by `T_resp − T_gap − T_turn_max` (= 50 µs at the generated values), since outside that span
+the response is not on the late path at all.
+
+**Recommendation:** accept the cost as corrected, and state it in these terms wherever it is
+recorded. The reasons for accepting it are unchanged in kind but weaker in degree, and a maintainer
+should rule on the corrected figure rather than the original: one poll interval of delay, on one
+traffic-end arrangement per poll phase, recovered by a trunk §7 retry with the same `seq` (golden
+rule 2) at a cost of one `T_resp` timeout. The alternative the entry above rejects — shrinking the
+margin when `now + T_gap` would land inside the host's window — is rejected for the same reason (the
+node cannot see the host's `deadline_`), and this correction does not change that. What it does
+change is the weight of the "one microsecond of 200 µs" argument: on a 10 µs poll grid it is 10 µs
+of 200, and on a slower poll loop proportionally more.
+
+**Claim label (CLAUDE.md rule 11).** *Demonstrated:* `tests/unit/test_link_responder.cpp` "on a
+coarser poll grid the yield costs one POLL INTERVAL …" is green at this head for poll steps 1, 2, 5
+and 10 µs — in each the node keys down exactly on `deadline` (`request_end=1090`, `deadline=1290`;
+`noise_end` 1239, 1238, 1235 and 1230 respectively). *Measured A/B, not inferred:* with
+`link::kGapYieldStepUs` forced to 0 (the pre-#527 expression) and nothing else changed, the same
+case keys down at 1289, 1288, 1285 and 1280 — all strictly inside `deadline_` — so all four
+arrangements were delivered before #527 and are timed out now, which is what refutes the "one
+instant" clause. Both runs via `./pipeline.sh build unit` on the review-fix runner. *Proved by
+construction:* that a grid missing `last activity + T_gap` gives up nothing, from the engine's
+single expression (`want_us = last_activity + T_gap [+ step]`, `link/responder.cpp`) and the
+deferral's "transmit at the first poll at or past `want_us`". *Not examined:* poll grids coarser
+than `T_gap` itself, and whether any rig-level scenario reaches any of these arrangements
+(unchanged from the entry above — no scenario in `tests/scenarios/` places foreign traffic on a
+chosen instant).
+
+**Ruling:** PENDING — human (the entry above's ruling, taken on the corrected figure). **Amends:**
+none. **Supersedes:** the one quoted clause of the 2026-12-21 entry "What the T_gap yield costs" —
+its "reachable only when another station's last byte ends on that one instant"; the rest of that
+entry, including its arithmetic for the one-microsecond grid, stands. **Related:** #527, #528,
+PR #1150.
+
+---
+
+## 2026-12-21 — #158: a response discarded by the receiver rule cannot be retried at L2 with the same sequence
+
+**Context.** #158 implements the trunk §5 / protocol-l3 §2 receiver rule (#110 F5, ruled
+2026-09-06) in host-core. One of its acceptance criteria says a discarded response "does not complete
+the transaction (it proceeds to timeout per trunk §7, retry reusing the same L2 sequence)". Another
+says no file under `link/` changes. Both cannot hold. `link::Master` accepts an answer whose L2
+`src`, `dst` and `seq` match the open transaction and reports `MasterEvent::Answered`; by then the
+transaction is closed at L2. Only host-core can read the L3 `node_id`, so the discard happens after
+that, and there is no open L2 transaction left to retry with the same sequence.
+
+**What was done (safe default).** Host-core treats a discarded response exactly as a transaction
+that timed out. The health tracker records a failed transaction for the answering address, never a
+success, so three in a row reach `SUSPECT` on trunk §7's ordinary path. Nothing in the response is
+read or attributed to anyone, and the work it carried is handled as any failed transaction's is.
+The trunk §5 text that was ruled says only "discarded and counted", and this satisfies it.
+Demonstrated by `#158 receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT
+after TRUNK_suspect_after_failures discarded answers ...` in `tests/unit/test_core_response_filter.cpp`.
+
+**What is not done.** The same-sequence L2 retry. With it, a forged answer to a request the real node
+would have answered could still be followed, within the same transaction, by the real answer.
+Without it, that transaction fails, and what becomes of the work it carried is each transaction
+kind's own failure handling (`core/core_engine.cpp`, the `!answered` branch of
+`complete_request()`) — not a uniform re-issue. A parameter operation is reported FAILED to the
+application (spec FR-023); it is not re-issued, and what makes that safe is the application being
+told, not idempotency. A descriptor chunk is re-queued at the same offset, so the read resumes
+rather than restarting. A status poll, a slot-map read, a probe or an identify is reached again by
+the next superframe's own scan. For those re-issued kinds, idempotency (CLAUDE.md rule 2) is why a
+repeat costs one transaction and not correctness.
+
+**Options.** (a) Accept the safe default: a discard is a failed transaction, with no L2 retry.
+(b) Give `link::Master` a way for its owner to reject an answer it has accepted, for example a
+"not this answer" call that resumes waiting until `T_resp` and then retries with the same sequence.
+That is a `link/` change with its own contract and tests.
+
+**Recommendation:** (a). The forged-answer case is a misbehaving backplane, which the threat model
+places inside the trust boundary (`docs/THREAT-MODEL.md`), and (b) adds a payload-dependent path to
+an L2 engine that is opaque to payloads by architecture invariant.
+
+**Ruling:** pending — human. **Amends:** none. **Related:** #158, #110 F5, trunk §5, §7.
+
+---
+
+## 2026-12-21 — #158: the receiver rule is scoped by the answering frame, not by the L3 direction bit
+
+**Context.** #158 carries the acceptance row `- [ ] Responses only: a frame without FLAG_response
+is not subject to the check; the host's own requests are unaffected`. Read as written, that scopes
+the receiver rule on the L3 `flags` byte's bit0, and the first implementation did exactly that:
+`screen_response()` returned "not this rule's to judge" for any header with `FLAG_response` clear
+(`a57adc3`..`d862254`). Red team round 2 showed that is a hole, and `8f55284` removed the gate, so
+at this head **the row as written is not met**: a header with bit0 clear *is* judged on its
+`node_id` and discarded. The row's second clause is met — the host's own requests never reach
+`screen_response()`, which `complete_request()` calls only for a `MasterEvent::Answered`.
+
+The ambiguity is between the row and the ruled spec text. trunk §5 (`docs/trunk-link-layer.md:58`,
+amended 2026-09-06 #110 F5) conditions the rule on the answering frame — "applied where the L3
+header is read, against the L2 `src` the link layer reports for the answer" — and names no L3 flag.
+protocol-l3 §2 likewise defines `node_id` without scoping the rule by direction. So the row adds a
+condition the ruled text does not state, and the two readings differ on exactly the frames a
+hostile backplane controls.
+
+**Why the gate is a hole.** The L3 `flags` byte sits inside a payload L2 never interprets
+(trunk §4); `link::Master` accepts an answer on L2 fields alone (`link/master.cpp`: `f.response &&
+f.src == dst_ && f.dst == host_addr_ && f.seq == seq_`) and copies the payload opaquely. A station
+answering a request the host addressed to it therefore picks bit0 freely. With the gate, clearing
+that one bit turned the rule off for every forged `node_id`: the answer was not discarded, not
+counted, credited to the forging `src` as a healthy answer (so three in a row never reached
+`SUSPECT`), and acted on in full. Demonstrated by the RED commit `7541ad6` — three assertions
+failing in its `L3 flags 0` row only, its `L3 flags 1` row and the acceptable-id control beside it
+passing before the fix as after it.
+
+**What was done.** The `FLAG_response` test was removed from `screen_response()`
+(`core/core_engine.cpp`), so the rule judges every `Answered` event on its `node_id` and the
+answering `src` alone. The sole exemption is a buffer shorter than `l3::HEADER_LEN`, which carries
+no `node_id` byte. The unit case that had pinned the exemption was replaced, in the same commit,
+by one asserting the discard over **both** values of the `flags` byte with every other input held
+fixed (`tests/unit/test_core_response_filter.cpp`, "the L3 response flag does NOT exempt an answer
+from the rule ..."), plus an acceptable-id control; the property oracle lost the same exemption
+(`tests/property/test_core_response_filter_property.cpp`, the arbitrary-bytes case). Per-transaction
+L3 direction checks are unchanged and still run after the id is judged (`param_answer_payload()`).
+
+**Options.** (a) Treat the row's first clause as superseded by trunk §5: the rule's scope is "every
+answer L2 reports", and a frame "without FLAG_response" means one L2 never reported as an answer,
+not one whose payload has bit0 clear. (b) Restore the gate and meet the row literally, accepting
+that one attacker-chosen payload bit disables the rule. (c) Keep the gate but require bit0 only
+for *acceptance*, i.e. treat a cleared bit as itself a discard — a third behaviour, not in the row.
+
+**Recommendation:** (a). It is what the ruled trunk §5 text says, it is the only reading under which
+the rule constrains an attacker, and (b) reintroduces a demonstrated hole. If (a) is ruled, #158's
+row should be reworded to say "an event L2 did not report as an answer is not screened".
+
+**Claim label (CLAUDE.md rule 11).** That the gate is removed and the row unmet as written is read
+off `core/core_engine.cpp` at this head. That nothing conforming depended on the gate is
+demonstrated by the `unit` stage at `8f55284` (all 32 binaries green with it gone), not proved by
+construction. Whether the host must *also* reject an answer whose bit0 is clear (option (c)) is
+**not examined** — no case in the tree asserts either way.
+
+**Ruling:** pending — human. **Amends:** none. **Related:** #158, #110 F5, trunk §5, protocol-l3 §2,
+the 2026-12-21 "#158: a response discarded by the receiver rule cannot be retried at L2" entry
+above (the sibling divergence in the same PR).
+
+---
+
 ## 2026-12-21 — #161, red team round 1 on PR #1168: a node whose READ_DESC answers were VALID but busy is never read again, and trunk §7 promises it recovers
 
 **Context:** raised by the red-team review of PR #1168 (#161, the READ_DESC response rule and the

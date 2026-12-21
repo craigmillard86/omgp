@@ -260,8 +260,17 @@ struct CoreEngineTestSeam {
     static void on_identify(CoreEngine& engine, const link::MasterEvent& ev, uint64_t now_us) {
         engine.on_identify(ev, now_us);
     }
+    // An Answered event is stamped with the src link::Master would report for it: Master accepts an
+    // answer only from the open transaction's own dst (link/master.cpp, `f.src == dst_`), so
+    // src IS tx_addr_ on every real Answered event. A forged event left at src 0 (the host's own
+    // address) is one the wire can never deliver, and since #158 host-core's receiver rule reads
+    // src (trunk §5), so it is set here once rather than in every case.
     static void complete_request(CoreEngine& engine, const link::MasterEvent& ev, uint64_t now_us) {
-        engine.complete_request(ev, now_us);
+        link::MasterEvent stamped = ev;
+        if (stamped.kind == link::MasterEvent::Answered) {
+            stamped.response.src = engine.tx_addr_;
+        }
+        engine.complete_request(stamped, now_us);
     }
     static bool begin_request(CoreEngine& engine, uint8_t dst, uint8_t node_id, uint8_t opcode,
                               const uint8_t* payload, uint8_t len, uint64_t now_us) {
@@ -2597,7 +2606,10 @@ TEST_CASE("complete_request: an answer enrols the trunk address with the health 
     Rig rig;
     CoreEngine& engine = rig.engine();
     ForgedAnswer answer;
-    answer.set(omgp::OP_ERROR, omgp::ADDR_module_min, nullptr, 0);
+    // Answering as ITSELF. Until #158 this answer named ADDR_module_min, which is assigned to no
+    // slot of 0x02; trunk §5's receiver rule now discards that as a failed transaction, so it
+    // could no longer be the "answer" half of this case. The assertions are unchanged.
+    answer.set(omgp::OP_ERROR, 0x02, nullptr, 0);
     omgp::link::MasterEvent timeout{};
     timeout.kind = omgp::link::MasterEvent::Failed;
 

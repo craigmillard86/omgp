@@ -45,6 +45,14 @@ so a corrupted-on-purpose scripted answer is still expressed as real wire bytes,
 shortcut that skips framing. Time is explicit (`advance_to(t)`, no sleeping), matching
 `research.md` R-11 and CLAUDE.md rule 3.
 
+## Answering as another node *(Added 2026-12-21, #158)*
+
+`set_answer_node_id(node, node_id)` makes one trunk node write `node_id` into the L3 header of
+every answer it gives instead of echoing the request's own; `clear_answer_node_id(node)` restores
+the echo. Payloads are unchanged. It models a backplane answering as a node it is not, the case
+the trunk §5 / protocol-l3 §2 receiver rule refuses (#110 F5), and is the only way this double
+produces a response whose `node_id` differs from its request's.
+
 ## Answering a different READ_DESC offset *(Added 2026-12-21, #161)*
 
 `set_desc_offset_fault(node, honest, offset)`: the node's next `honest` `READ_DESC` answers echo the

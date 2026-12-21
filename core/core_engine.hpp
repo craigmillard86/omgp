@@ -228,6 +228,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // loop creates, and which tests/unit/test_core_params.cpp reaches through the seam.
     CoreStatus get_param(uint8_t node_id, uint8_t param_id, uint8_t scope, ParamRequestId& out_id);
 
+    // trunk §5 / protocol-l3 §2 receiver rule (#110 F5, #158): how many responses this engine
+    // DISCARDED because their L3 node_id was neither the answering L2 `src` itself nor a node id
+    // assigned to a slot of that `src`, keyed by the offending `src`. Zero for any address with
+    // no entry (every uint8_t is accepted, CLAUDE.md rule 7). A discard whose `src` has no entry
+    // in the per-address table is counted by discarded_responses_unattributed() instead, never
+    // dropped.
+    uint32_t discarded_responses(uint8_t src) const;
+    uint32_t discarded_responses_unattributed() const;
+
     // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2) --------------------
 
     // Requests a channel switch on `node_id` and does NOTHING else: the request is queued as a
@@ -246,8 +255,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // drain_channel_switches() sets it to that superframe's own now_us plus this module's SWITCHING
     // record's settle_ms (FR-012). A switch still outstanding when it elapses is reported as
     // LifecycleKind::ChannelSwitchTimedOut (FR-013, run_superframe()). Consequently an accepted
-    // switch is never reported timed out before the module has been sent it.
-    // Neither outcome is a retry: §3.2 and docs/omgp-spec-v0.7.md §7 give the host no re-issue
+    // switch is never reported timed out before the module has been sent it. A SELECT_CHANNEL
+    // answered with an ERROR instead of the acceptance (the module refusing the channel, or trunk
+    // §8's bridged ERR_BUSY) ends the switch at that answer, reported as
+    // LifecycleKind::ChannelSwitchRefused with the error code (issue #1123; docs/OPEN-QUESTIONS.md
+    // 2026-12-20 rulings, item 1).
+    // No outcome is a retry: §3.2 and docs/omgp-spec-v0.7.md §7 give the host no re-issue
     // policy, and L2's own retry (trunk §7) is for transport failure, which a module that answered
     // and then failed to settle is not.
     //
@@ -286,13 +299,18 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
   private:
     friend struct CoreEngineTestSeam;
 
+    // trunk §5 / protocol-l3 §2 receiver rule (#158). screen_response() is the one place an
+    // answered transaction's response is checked: true lets it through to complete_request()'s
+    // ordinary path, false means it was discarded and counted against response.src.
+    // response_node_id_acceptable() is the rule alone, over this engine's slot table.
+    bool screen_response(const link::FrameFields& response);
+    bool response_node_id_acceptable(uint8_t src, uint8_t node_id) const;
     // R-10's id pool. One flag per id, indexed by the id itself; the id space IS the parameter
     // ring's capacity (core_types.hpp's static_assert ties ParamRequestId's width to it), so a
     // fixed array is the whole pool and claiming is a first-free scan — no counter that could
     // hand out an id already outstanding, and no allocation (CLAUDE.md rule 5). An id is
-    // claimed by get_param() and released only when its result is DELIVERED, which is why
-    // drain_callbacks() starving the param ring would wedge the pool (the alternation there
-    // exists partly for this).
+    // claimed by get_param() and released when its result is DELIVERED or when that delivery
+    // is REFUSED by the full §8a ring (R-10 as ruled 2026-12-20, #1125).
     bool claim_request_id(ParamRequestId& out_id);
     void release_request_id(ParamRequestId id);
     // Shared admission check for both parameter calls: the node must be in use and Discovered.
@@ -388,6 +406,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // still reports events pending. EVT_NONE, an ERROR answer and an undecodable one each
     // deliver nothing and re-queue nothing (CLAUDE.md rule 7).
     void on_event_drain(const link::MasterEvent& ev, uint64_t now_us);
+    // One ANSWERED SELECT_CHANNEL (protocol-l3 §3.2/§3.1, issue #1123). The acceptance (an empty
+    // payload) reports nothing — completion is the drained CHANNEL_SETTLED. An ERROR answer, the
+    // module refusing the channel or trunk §8's bridged ERR_BUSY, clears the node's outstanding
+    // switch and enqueues LifecycleKind::ChannelSwitchRefused with the channel and the error code
+    // (docs/OPEN-QUESTIONS.md 2026-12-20 rulings, item 1, option (c)). An answer that does not
+    // decode, or an ERROR whose detail does not, is evidence of nothing (CLAUDE.md rule 7) and
+    // changes nothing. Never reached for an UNANSWERED one: complete_request() returns first.
+    void on_select_channel_answer(const link::MasterEvent& ev);
 
     // --- event detection and the event flood fault (spec FR-015/FR-026) ---------------------
 
@@ -726,9 +752,18 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
-    // delivered. Sized by the ring's capacity, which is also the id space (core_types.hpp's
-    // static_assert), so every id a first-free scan can return is addressable here.
+    // delivered or its delivery refused. Sized by the ring's capacity, which is also the id space
+    // (core_types.hpp's static_assert), so every id a first-free scan can return is addressable
+    // here.
     bool request_id_used_[LIMIT_max_nodes];
+
+    // The receiver rule's discard counters (#158): one per trunk address 0x00..0x0F (trunk §5) and,
+    // as the LAST entry, the bus-level one for a src outside that range. Fixed size, allocated with
+    // the engine and never resized (CLAUDE.md rule 5). One array rather than a table plus a
+    // separate counter so the index that selects the bus-level entry IS the table's end: no
+    // comparison at that edge can then write past it.
+    static constexpr size_t kTrunkAddrCount = static_cast<size_t>(ADDR_backplane_max) + 1u;
+    uint32_t discarded_responses_[kTrunkAddrCount + 1u] = {};
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe()'s producers
     // enqueue, drain_callbacks() is the only reader.

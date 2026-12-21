@@ -1009,8 +1009,16 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             // The report's refusal is NOT carried over here, unlike the drop above: this item can
             // never be issued, so holding it for room would hold the ring for ever. One item at
             // most, and only on a branch argued unreachable.
-            // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
-            (void)report_param_dropped(dropped);
+            // A refused report here is GIVEN UP, not carried over, so a Get's id is released with
+            // it (R-10 as ruled 2026-12-20, #1125) rather than retired. report_param_dropped()
+            // tests for room and pushes nothing when there is none, so enqueue_param_result()'s
+            // own release never runs for it. Unreachable, as argued above: by construction, not
+            // demonstrated.
+            // mutant-ok(equivalent, cxx_replace_scalar_call, cxx_eq_to_ne): unreachable; see above.
+            if (!report_param_dropped(dropped) && dropped.kind == ParamOpItem::Kind::Get) {
+                // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
+                release_request_id(dropped.request_id);
+            }
             continue;
         }
         // ONE comparison for both, and not only to avoid repeating it: derived from one `is_set`,
@@ -1400,8 +1408,8 @@ void CoreEngine::drain_callbacks(size_t max_deliveries) {
     // two, so the cross-ring order is this engine's choice — but "all of one ring, then the
     // other" is not a free choice: under a bounded drain whose budget is at or below one ring's
     // arrival rate, the second ring is reached NEVER, and its deliveries are then destroyed by
-    // the drop-newest rule (per R-10 a ParamRequestId is only released when its result is
-    // delivered, so a permanently starved result ring is how the get_param id pool would wedge).
+    // the drop-newest rule (a refused delivery releases its ParamRequestId since the 2026-12-20
+    // R-10 ruling, so the pool no longer wedges, but every refusal is still a lost result).
     // Alternating bounds each stream's starvation at one delivery behind the other instead.
     // Nothing should be built on WHICH ring a given drain starts with; the guarantee here is
     // per-ring FIFO plus this fairness, not a fixed interleaving.
@@ -1415,9 +1423,10 @@ void CoreEngine::drain_callbacks(size_t max_deliveries) {
             }
             --param_budget;
             --remaining;
-            // R-10: an id is outstanding until its result is DELIVERED, and this is that
-            // moment — released before the callback runs, so a get_param() made from inside
-            // on_param_result correctly sees the id as free again. Released whether or not the
+            // R-10: an id is outstanding until its result is DELIVERED or that delivery is
+            // refused (ruling 2026-12-20), and this is the delivery moment — released before
+            // the callback runs, so a get_param() made from inside on_param_result correctly
+            // sees the id as free again. Released whether or not the
             // pointer below is null: the delivery is consumed either way, so an id held back
             // for a null callback would be one the pool never got back.
             release_request_id(delivery.id);
@@ -1502,11 +1511,55 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
     return true;
 }
 
-void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) {
+void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us) {
     const TxKind kind = tx_kind_;
     tx_kind_ = TxKind::None;
     if (kind == TxKind::None) {
         return; // a terminal event with nothing outstanding: not a path this engine creates
+    }
+    // trunk §5 / protocol-l3 §2 receiver rule (#110 F5, ruled 2026-09-06; #158): an answer whose
+    // L3 node_id is neither the answering src nor a module assigned to one of its slots is
+    // DISCARDED and counted, here, before anything below can read it. Everything below then sees
+    // exactly what a transaction that timed out shows it (trunk §7): a failed transaction for
+    // tx_addr_ in the health tracker, never a success, and no payload attributed to anyone. That
+    // is the whole of "a discarded response does not complete the transaction" this layer can
+    // keep: link::Master has already closed the transaction when it reports Answered, so its L2
+    // retry with the same sequence (#158's AC) is not available without a change to link/, which
+    // #158 excludes. Recorded in docs/OPEN-QUESTIONS.md 2026-12-21. Demonstrated by `#158
+    // receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT ...`.
+    link::MasterEvent ev = raw;
+    if (ev.kind == link::MasterEvent::Answered && !screen_response(ev.response)) {
+        // cxx_assign_const changes the constant this statement stores, and nothing else — not
+        // which statement runs, so the two mutants here are about what the local carries
+        // afterwards. For this one the mutant differs from the original only if the constant
+        // substituted is Answered itself, and THAT one is killed: an Answered here makes
+        // `answered` below true, so health_.on_result() records a SUCCESS for a discarded answer
+        // and no BackplaneSuspect ever arrives. DEMONSTRATED at binary granularity: storing
+        // Answered here turns test_core_response_filter red and leaves the other 31 binaries
+        // green (`./pipeline.sh build unit`; had the kill not happened the whole suite would
+        // have stayed green). Within it the case is `#158 receiver rule: a backplane answering
+        // ONLY with foreign ids reaches SUSPECT after TRUNK_suspect_after_failures discarded
+        // answers ...` — by construction of that test, whose run_until() on BackplaneSuspect
+        // cannot settle once the discarded answer is scored a success. Its SURVIVAL in CI run
+        // 50704134063 is therefore the evidence that the substituted constant is not Answered —
+        // the shape link/master.cpp's own cxx_assign_const labels use (#139, rule 11); no
+        // wording here asserts WHICH constant Mull picks. For every constant other than
+        // Answered, `answered` is false exactly as it is for Failed, and ev.kind has no other
+        // reader: ev is this function's own copy, its `answered` initialiser is the only read of
+        // the field in core/ besides run_superframe()'s test of the raw event (by construction
+        // for the copy; a control on core/'s current contents for "no other reader").
+        // mutant-ok(equivalent, cxx_assign_const): every read of ev.kind sees "not Answered".
+        ev.kind = link::MasterEvent::Failed;
+        // Nothing reads link::MasterEvent::reason at all: link::Master writes it, and core/'s
+        // only reads of a field named `reason` are ParamResult's L3 error code, a different
+        // type. So no constant this statement could store changes any behaviour, and no test can
+        // distinguish the mutant. A CONTROL on the current contents of core/ (rule 11), not a
+        // guarantee — the store is kept because it is what makes the local indistinguishable
+        // from a timed-out transaction for a future reader, and that reader is the moment this
+        // label stops holding.
+        // mutant-ok(equivalent, cxx_assign_const): nothing reads ev.reason, whatever it stores.
+        ev.reason = link::MasterEvent::Timeout;
+        ev.response = link::FrameFields{};
     }
     const bool answered = ev.kind == link::MasterEvent::Answered;
     // spec FR-027: the ACTUAL elapsed time of the transaction, from the injected time source
@@ -1688,16 +1741,21 @@ void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) 
         on_event_drain(ev, now_us);
         break;
     case TxKind::SelectChannel:
-        // protocol-l3 §3.2: the answer is ACCEPTANCE (an empty payload) and nothing more, so a
-        // concluded SELECT_CHANNEL reports nothing at all — completion is the CHANNEL_SETTLED
-        // event (on_event_drain() above) and non-completion is the deadline
-        // (tick_switch_timeouts()). An ERROR answer — the module refusing the switch, or trunk
-        // §8's bridged ERR_BUSY — is not reported here either, and the switch is deliberately left
-        // OUTSTANDING: FR-013's deadline is then the single route by which the application learns
-        // the switch did not happen, which is one report per request on every path rather than two
-        // report shapes for one outcome. A STATED choice, with the alternative (clear and report at
-        // once, which would name it a timeout at an instant that is not one) recorded in
-        // docs/OPEN-QUESTIONS.md (2026-12-20).
+        // protocol-l3 §3.2: an ACCEPTANCE (an empty payload) reports nothing — completion is the
+        // CHANNEL_SETTLED event (on_event_drain() above) and an accepted switch that never settles
+        // is FR-013's deadline (tick_switch_timeouts()). An ERROR answer — the module refusing the
+        // switch, or trunk §8's bridged ERR_BUSY — is the other way the switch ends, and it ends
+        // HERE: the outstanding switch is cleared and reported at once as
+        // LifecycleKind::ChannelSwitchRefused carrying the error code, so the application learns
+        // the module's answer when the module gives it, and the node's one switch slot is free
+        // again, rather than waiting out the declared window to be told it was a timeout.
+        // RULED: docs/OPEN-QUESTIONS.md 2026-12-20 "Maintainer rulings on seven pending entries",
+        // item 1, option (c) of the same day's T035/T036 entry, reading 3 — which supersedes the
+        // earlier stated choice of leaving the switch outstanding for the deadline to report
+        // (issue #1123). An UNANSWERED SELECT_CHANNEL (link failure) never reaches this line —
+        // the `!answered` branch above returns first — so it still stays outstanding and is still
+        // reported by FR-013's deadline; that path is unchanged BY CONSTRUCTION.
+        on_select_channel_answer(ev);
         break;
     case TxKind::Probe:
     case TxKind::None:
@@ -2380,13 +2438,10 @@ void CoreEngine::report_param_outcome(TxKind kind, const ParamResult& result) {
         // dropped_deliveries_ rather than evicting an older delivery — the one way an outcome
         // does not reach the application, and a counted one.
         //
-        // A STATED CONSEQUENCE of that refusal, not a property this code establishes (CLAUDE.md
-        // rule 11): R-10 releases a request id when its result is DELIVERED, and a refused
-        // delivery never is, so this id is retired for the life of the engine. 128 such refusals
-        // (LIMIT_max_nodes) would leave get_param() answering RequestIdReused for ever. Left as
-        // §8a's literal behaviour rather than fixed here, because releasing the id on a refusal
-        // is a rule no artefact states; recorded with its recommendation in
-        // docs/OPEN-QUESTIONS.md (2026-11-24).
+        // A refusal ENDS the request and gives its id back: enqueue_param_result() releases it
+        // (R-10 as ruled 2026-12-20, #1125), so a refused delivery is a counted loss and never a
+        // retired id. Before that ruling LIMIT_max_nodes refusals wedged get_param() on
+        // RequestIdReused for the life of the engine (docs/OPEN-QUESTIONS.md 2026-11-24).
         (void)enqueue_param_result(tx_request_id_, result);
         return;
     }
@@ -2412,10 +2467,13 @@ bool CoreEngine::report_param_dropped(const ParamOpItem& item) {
     // report_param_outcome() produces, not a new kind of report: the application cannot act on
     // the difference between a write the module refused and a write whose module left first.
     //
-    // The Get's half is also what gives R-10 its id back — the id is released when its result is
-    // DELIVERED, so an unreported Get retires its id for the life of the engine (LIMIT_max_nodes
-    // of them wedge get_param()). Read from the ITEM, not from the tx_* correlation state, which
-    // belongs to whatever transaction is outstanding and has nothing to do with this one.
+    // The Get's half is also what gives R-10 its id back: the id is released when its result is
+    // delivered, or when that delivery is refused (ruling 2026-12-20, #1125). A report this
+    // function declines for want of room is neither, which is why the caller that PARKS the item
+    // keeps the id held (the parked item still names it, so releasing it would alias) and the
+    // caller that gives the item up releases it. Read from the ITEM, not from the tx_*
+    // correlation state, which belongs to whatever transaction is outstanding and has nothing to
+    // do with this one.
     //
     // Returns WHETHER the report was taken, and tests for room rather than attempting the push:
     // §8a's drop-newest rule counts a refused push in dropped_deliveries_, which is the right
@@ -2737,9 +2795,99 @@ bool CoreEngine::param_target_ready(uint8_t node_id) const {
     return nodes_[idx].in_use && nodes_[idx].discovery == DiscoveryState::Discovered;
 }
 
+uint32_t CoreEngine::discarded_responses(uint8_t src) const {
+    return static_cast<size_t>(src) < kTrunkAddrCount ? discarded_responses_[src] : 0u;
+}
+
+uint32_t CoreEngine::discarded_responses_unattributed() const {
+    return discarded_responses_[kTrunkAddrCount];
+}
+
+bool CoreEngine::screen_response(const link::FrameFields& response) {
+    // The L3 HEADER only, through the codec (R-02): the rule reads node_id and nothing else, so a
+    // response whose payload is malformed is still screened by who it claims to be, and the
+    // per-opcode decoders below complete_request() keep refusing the payload exactly as before.
+    // decode_header() reads at most the header's own bytes and refuses a shorter buffer (CLAUDE.md
+    // rule 7); a null payload is refused before it is handed one. Demonstrated over arbitrary bytes
+    // under ASan/UBSan by `#158 property: screen_response() never crashes or over-reads on
+    // arbitrary bytes, and its VERDICT ...`.
+    //
+    // The ONLY exemption is a buffer too short to hold a header, which carries no node_id byte
+    // at all. A header that is present but otherwise malformed is still judged: decode_header()
+    // also returns OutOfRange when payload_len exceeds LIMIT_max_l3_payload, and in that case
+    // in[1] — the node_id — is present and already decoded. L2 never interprets a payload
+    // (trunk §4), so a hostile backplane picks payload_len freely; if an out-of-range one meant
+    // "not this rule's to judge", one byte would turn the rule off for every forged id. The
+    // length test is written here rather than inferred from the status so that this exemption
+    // is the buffer's size and nothing else — a future header status would not widen it.
+    // Demonstrated by `#158 receiver rule: a payload_len past LIMIT_max_l3_payload does not
+    // exempt a response from the rule ...`.
+    l3::Header hdr{};
+    if (response.payload == nullptr || response.len < l3::HEADER_LEN) {
+        return true; // fewer than a header's bytes: no node_id to read
+    }
+    const l3::Status hdr_status = l3::decode_header(response.payload, response.len, hdr);
+    // With HEADER_LEN bytes in hand decode_header() returns Ok or OutOfRange, and populates
+    // every header field before either; any other status would mean a field it did not write,
+    // so the rule declines to judge an id it cannot trust rather than read uninitialised state.
+    if (hdr_status != l3::Status::Ok && hdr_status != l3::Status::OutOfRange) {
+        return true;
+    }
+    // The L3 flags byte is NOT consulted. trunk §5 conditions the rule on the answering frame —
+    // "against the L2 src the link layer reports for the answer" — and everything reaching here is
+    // an answer by L2 construction: complete_request() only screens a MasterEvent::Answered, and
+    // link::Master accepts one on L2 fields alone (link/master.cpp: f.response && f.src == dst_ &&
+    // f.dst == host_addr_ && f.seq == seq_), copying the payload opaquely because L2 never
+    // interprets a payload (trunk §4). The L3 direction bit therefore sits inside a payload the
+    // answering station picks freely, so gating on it would let one bit turn this rule off for
+    // every forged node_id — the payload_len hole again, one byte over. Per-transaction L3
+    // direction checks stay where they already are, after the id has been judged
+    // (param_answer_payload()). Demonstrated by `#158 receiver rule: the L3 response flag does NOT
+    // exempt an answer from the rule ...`, its acceptable-id control, and the arbitrary-bytes
+    // property case, whose oracle now judges every header-length buffer on its node_id alone.
+    // #158's acceptance row "a frame without FLAG_response is not subject to the check" is NOT met
+    // as written by this line; the divergence from the row, its options and a recommendation are
+    // recorded in docs/OPEN-QUESTIONS.md (2026-12-21, "the receiver rule is scoped by the answering
+    // frame, not by the L3 direction bit") — ruling pending, human.
+    if (response_node_id_acceptable(response.src, hdr.node_id)) {
+        return true;
+    }
+    // Counted against the answering src, which link::Master only reports for a transaction this
+    // engine addressed to it (link/master.cpp: an answer is accepted only from the request's own
+    // dst), so it is always a trunk address in practice. The bus-level counter is for any src
+    // outside the table, so that no discard is ever dropped uncounted.
+    // At src == kTrunkAddrCount `<` and `<=` select the same entry, the bus-level one, which is
+    // why that entry sits at the table's end (the member's note).
+    // mutant-ok(equivalent, cxx_lt_to_le): at src == kTrunkAddrCount both pick the bus-level entry.
+    const size_t slot = static_cast<size_t>(response.src) < kTrunkAddrCount
+                            ? static_cast<size_t>(response.src)
+                            : kTrunkAddrCount;
+    ++discarded_responses_[slot];
+    return false;
+}
+
+bool CoreEngine::response_node_id_acceptable(uint8_t src, uint8_t node_id) const {
+    // trunk §5: "the answering frame's L2 src itself, or a module node ID the host assigned to a
+    // slot of that src". The assignment is this engine's own slot table (protocol-l3 §2: "the
+    // host maps (backplane, slot) to node ID"), read through node_index() so that the host's
+    // address, a backplane address and every reserved id name no record and are refused unless
+    // they ARE the src. Demonstrated exhaustively over all (src, node_id) pairs by `#158
+    // property: response_node_id_acceptable() agrees with the rule ...`.
+    if (node_id == src) {
+        return true;
+    }
+    const size_t idx = node_index(node_id);
+    if (idx == kNoNodeIndex) {
+        return false;
+    }
+    const NodeRecord& node = nodes_[idx];
+    return node.in_use && node.backplane_addr == src;
+}
+
 bool CoreEngine::claim_request_id(ParamRequestId& out_id) {
-    // First free, not a rotating counter: R-10's ids are reused once delivered, so a counter
-    // would need to test occupancy anyway, and a scan cannot hand out an id already outstanding.
+    // First free, not a rotating counter: R-10's ids are reused once delivered (or once that
+    // delivery is refused, ruling 2026-12-20), so a counter would need to test occupancy anyway,
+    // and a scan cannot hand out an id already outstanding.
     // LIMIT_max_nodes passes, so this is bounded by the pool, which is bounded by the ring.
     for (size_t i = 0; i < LIMIT_max_nodes; ++i) {
         if (!request_id_used_[i]) {
@@ -2802,8 +2950,10 @@ CoreStatus CoreEngine::get_param(uint8_t node_id, uint8_t param_id, uint8_t scop
         return CoreStatus::NotDiscovered;
     }
     // Ring first, pool second, and the ORDER matters: claiming an id for an operation the ring
-    // then refuses would leak it, since an id is released only when its result is delivered and
-    // a refused operation produces no result. Nothing is claimed until the push can be made.
+    // then refuses would leak it, since an id is released only when its result is delivered or
+    // when that delivery is refused (ruling 2026-12-20) — and an operation refused HERE produces
+    // no result at all, so neither release ever fires for it. Nothing is claimed until the push
+    // can be made.
     if (param_queue_.full()) {
         return CoreStatus::QueueFull;
     }
@@ -2946,6 +3096,58 @@ uint16_t CoreEngine::descriptor_settle_ms(const NodeRecord& node) const {
     return 0;
 }
 
+void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
+    l3::Header hdr{};
+    l3::Bytes payload{};
+    if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
+        return; // unreadable: evidence of nothing (CLAUDE.md rule 7); the deadline still stands
+    }
+    if (hdr.opcode != OP_ERROR) {
+        return; // protocol-l3 §3.2's acceptance: completion is the drained CHANNEL_SETTLED
+    }
+    l3::ErrorResp err{};
+    if (l3::decode_error_resp(payload.data, payload.len, err) != l3::Status::Ok) {
+        // An ERROR whose code cannot be read carries nothing the ruled report could name, so it is
+        // treated as the unreadable answer above and the switch is left to FR-013's deadline — a
+        // STATED default (the 2026-12-20 ruling speaks of an answer "carrying the error code"),
+        // not a ruled one. Totality (rule 7) holds either way: nothing past the decoder's own
+        // length-checked view is read.
+        return;
+    }
+    const size_t idx = node_index(tx_node_);
+    if (idx == kNoNodeIndex || !nodes_[idx].in_use || !nodes_[idx].switch_outstanding) {
+        // The node's slot emptied, or its record was reset, while the request was in flight: its
+        // switch went with it (drain_channel_switches()' note), and NodeRemoved already told the
+        // application. Nothing is outstanding, so there is nothing to refuse.
+        return;
+    }
+    NodeRecord& node = nodes_[idx];
+    // WHICH switch this answer refuses: the outstanding one, BY CONSTRUCTION. select_channel()
+    // refuses a second request while one is outstanding (CoreStatus::SwitchOutstanding), and the
+    // switch is armed only when this very request went on the wire (drain_channel_switches()), so
+    // the record's switch_channel is the channel this SELECT_CHANNEL carried.
+    //
+    // Cleared BEFORE the report, as tick_switch_timeouts() does and for the same reason: clearing
+    // is what makes a later ChannelSwitchTimedOut for this switch unreachable (the sweep reads only
+    // outstanding switches) and what makes the next select_channel() for this node admissible at
+    // once — whether or not the §8a ring accepts the report. A refusal BY THAT RING is counted in
+    // dropped_deliveries_ like every other (§8a's drop-newest rule); reporting it is #1113's.
+    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    node.switch_outstanding = false;
+    // switch_deadline_us is left as it is, as the settle path leaves it: nothing reads it while
+    // the switch is not outstanding, and select_channel() re-writes it to the unarmed sentinel.
+    // NO call to note_module_outcome() or health_ here: complete_request() has already classified
+    // this answer for module liveness (classify_module_answer(): ERR_BUSY and SELECT_CHANNEL's
+    // ERR_UNKNOWN_TARGET are Inconclusive), and a refusal is the module's answer, not a transport
+    // failure (pinned by `#1123: a refused switch is not a transport failure`).
+    LifecycleEvent refused{};
+    refused.kind = LifecycleKind::ChannelSwitchRefused;
+    refused.node_id = tx_node_;
+    refused.refused_channel = node.switch_channel;
+    refused.refused_error = err.code;
+    (void)enqueue_lifecycle(refused);
+}
+
 void CoreEngine::tick_switch_timeouts(uint64_t now_us) {
     for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
         NodeRecord& node = nodes_[node_index(id)];
@@ -3019,6 +3221,14 @@ bool CoreEngine::enqueue_param_result(ParamRequestId id, const ParamResult& resu
     delivery.result = result;
     if (!pending_param_results_.push(delivery)) {
         ++dropped_deliveries_; // §8a: one counter for both rings
+        // R-10 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 3; #1125): an id is released
+        // when its result is delivered OR WHEN THAT DELIVERY IS REFUSED. The request is over
+        // here: its outcome is lost and counted just above, and no queued record names the id
+        // (a Get's ParamOpItem left param_queue_ when it was issued or dropped), so handing it
+        // out again cannot alias a live request. Demonstrated by `R-10 (ruling 2026-12-20): a Get
+        // result the full ring refuses gives its id back ...` and `... an id released by a
+        // refusal and reused carries only the new request's result ...`.
+        release_request_id(id);
         return false;
     }
     return true;
@@ -3423,7 +3633,8 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const
         // ambiguity is real and Inconclusive is the honest answer: reporting the module
         // unreachable, and three such requests later OFFLINE, for correctly refusing a channel it
         // never declared is the false positive this arm prevents. The request's own failure still
-        // reaches the application, as FR-013's ChannelSwitchTimedOut when the window elapses.
+        // reaches the application, at once, as LifecycleKind::ChannelSwitchRefused carrying the
+        // code (on_select_channel_answer(), issue #1123).
         return ModuleEvidence::Inconclusive;
     case TxKind::ParamSet:
     case TxKind::ParamGet:

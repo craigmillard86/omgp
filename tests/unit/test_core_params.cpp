@@ -1118,6 +1118,105 @@ TEST_CASE("data-model.md §8a: a full result ring refuses the NEWEST arrival and
     CHECK(rig.recorder().results[0].value == 0x100u);
 }
 
+namespace {
+// Fills the §8a result ring through the seam with deliveries that all carry ONE id, the last in
+// the pool. Not a real request's: what a case below needs is a ring that is FULL while the pool
+// still has ids to hand out, and only the seam can make that state (the ring and the pool are
+// both LIMIT_max_nodes deep and a claimed id yields at most one result, so a real ring is never
+// full of other requests' results while one of its own is in flight). One shared id keeps the
+// fillers from aliasing the ids the cases DO claim: draining a filler releases only that id,
+// which get_param()'s first-free scan reaches last.
+void fill_result_ring_with_one_id(CoreEngine& engine) {
+    const ParamRequestId filler_id = static_cast<ParamRequestId>(kParamCapacity - 1u);
+    for (size_t i = 0; i < kParamCapacity; ++i) {
+        ParamResult filler{};
+        filler.ok = true;
+        filler.value = static_cast<uint16_t>(0x100u + i);
+        REQUIRE(Bk::enqueue_param_result(engine, filler_id, filler));
+    }
+    REQUIRE(Bk::results_pending(engine) == kParamCapacity);
+}
+} // namespace
+
+TEST_CASE("R-10 (ruling 2026-12-20): a Get result the full ring refuses gives its id back, so "
+          "LIMIT_max_nodes + 1 refusals never wedge get_param() [params][us2]") {
+    // docs/OPEN-QUESTIONS.md 2026-12-20, item 3: a ParamRequestId is released when its result is
+    // delivered OR WHEN THAT DELIVERY IS REFUSED by the §8a ring. Before the ruling a refused
+    // result retired its id for the life of the engine, so LIMIT_max_nodes refusals left
+    // get_param() answering RequestIdReused for ever. Here the ring is held full for one more
+    // Get than the pool has ids: every get_param() must still succeed, and every refusal must
+    // still be counted exactly once.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 1234, 0}); // the last step repeats: every Get is answered
+    fill_result_ring_with_one_id(engine);
+    const uint32_t dropped_before = engine.dropped_deliveries();
+
+    for (size_t i = 0; i < kParamCapacity + 1u; ++i) {
+        INFO("Get " << i << " of " << kParamCapacity + 1u);
+        ParamRequestId id = 0xEE;
+        REQUIRE(engine.get_param(node, 7, 2, id) == CoreStatus::Ok);
+        rig.run_until("this Get's answer to be refused by the full ring", [&] {
+            return engine.dropped_deliveries() == dropped_before + static_cast<uint32_t>(i) + 1u;
+        });
+    }
+    // Each refusal counted once, none evicting a filler.
+    CHECK(engine.dropped_deliveries() ==
+          dropped_before + static_cast<uint32_t>(kParamCapacity) + 1u);
+    CHECK(Bk::results_pending(engine) == kParamCapacity);
+}
+
+TEST_CASE("R-10 (ruling 2026-12-20): an id released by a refusal and reused carries only the new "
+          "request's result — nothing of the refused one is ever delivered [params][us2]") {
+    // The property R-10 exists for is NO ALIASING, and releasing on refusal is safe only because
+    // the refused request is over: its outcome is gone and counted, and no queued record still
+    // names the id. Shown by reuse: request A is refused and B is handed A's very id, and the
+    // only result ever delivered under it is B's.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    // A is answered 1111, B 2222: two steps in order, armed together because re-arming would
+    // reset the double's cursor and answer B with A's step again.
+    const ParamStep answers[] = {ParamStep{true, 1111, 0}, ParamStep{true, 2222, 0}};
+    rig.arm_params(answers, 2);
+    fill_result_ring_with_one_id(engine);
+    const uint32_t dropped_before = engine.dropped_deliveries();
+
+    ParamRequestId id_a = 0xEE;
+    REQUIRE(engine.get_param(node, 7, 2, id_a) == CoreStatus::Ok);
+    rig.run_until("A's answer to be refused by the full ring",
+                  [&] { return engine.dropped_deliveries() == dropped_before + 1u; });
+
+    // One delivery's worth of room: the oldest filler goes out (releasing only the fillers' id).
+    engine.drain_callbacks(1);
+    REQUIRE(rig.recorder().results.size() == 1u);
+    rig.recorder().clear();
+
+    ParamRequestId id_b = 0xEE;
+    REQUIRE(engine.get_param(node, 7, 2, id_b) == CoreStatus::Ok);
+    // The reuse is what makes this case about aliasing at all: A's id came back, and B got it.
+    CHECK(id_b == id_a);
+    rig.run_until("B's answer to be enqueued",
+                  [&] { return Bk::results_pending(engine) == kParamCapacity; });
+
+    engine.drain_callbacks(kParamCapacity * 2u);
+    size_t under_b = 0;
+    for (size_t i = 0; i < rig.recorder().results.size(); ++i) {
+        INFO("delivery " << i << " id=" << static_cast<unsigned>(rig.recorder().result_ids[i])
+                         << " value=" << rig.recorder().results[i].value);
+        CHECK(rig.recorder().results[i].value != 1111u); // nothing of A, under any id
+        if (rig.recorder().result_ids[i] == id_b) {
+            ++under_b;
+            CHECK(rig.recorder().results[i].value == 2222u);
+        }
+    }
+    CHECK(under_b == 1u);
+    CHECK(engine.dropped_deliveries() == dropped_before + 1u); // only A's, once
+}
+
 TEST_CASE("FR-024: a queued Get whose node leaves the rig before it is issued is REPORTED, and "
           "its request id comes back [params][us2]") {
     // The drain loop (T029) DROPS a queued item whose node is no longer Discovered rather than
