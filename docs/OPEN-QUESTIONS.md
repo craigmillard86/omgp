@@ -8290,3 +8290,38 @@ measurement. No claim is made about which reading a maintainer intends.
 are human-ratified changes. **Amends:** none. **Supersedes:** none. **Related:** #161, PR #1168
 red team round 1, #1132, #1136, #1128, #110 F1(b)/F8, `docs/protocol-l3.md` §4,
 `docs/trunk-link-layer.md` §7/§8, `specs/003-host-core-engine/data-model.md` §2.
+
+---
+
+## 2026-12-21 — Maintainer ruling: the §4 descriptor read budget charges every READ_DESC request, mandated ERR_BUSY included
+
+**Context.** Answers the 2026-12-21 entry above, "#161, red team round 1 on PR #1168: a node whose
+READ_DESC answers were VALID but busy is never read again, and trunk §7 promises it recovers",
+which recorded the question with options (a)/(b)/(c) and recommended (a).
+
+**Ruling: (a)** — the recommended option, taken as recommended. Maintainer on PR #1168,
+2026-12-21, quoted: "the protocol-l3 §4 descriptor budget counts **every** `READ_DESC` request,
+including those refused with `ERR_BUSY`, as this PR implements and as §4's text says ('128 leaves
+margin for retries'). Persistent busy is bounded first by #157's back-off and trunk §7's
+SUSPECT → OFFLINE; re-seating the module recovers a descriptor-unreadable node. The honest-module
+cases in #1171 (small chunks, a faulty twin) stay open as separate work."
+
+**What follows.** Nothing in code: PR #1168's accounting already is the ruled behaviour, so no
+`core/`, test, YAML or `docs/` change is required by this ruling, and options (b) and (c) are
+declined. Trunk §7's "recovers as any OFFLINE node does, on its first valid response" is thereby
+ruled to be about the L2 health states, not about the descriptor read; whether §7 should say so in
+its own words is a `docs/trunk-link-layer.md` amendment only a human may make (OPERATING-POLICY §2)
+and is not claimed to be done here. The bound on a persistently busy bridge named by the ruling —
+#157's back-off and §7's SUSPECT → OFFLINE — is **not examined** by this entry; #157 is open work.
+
+**Claim label (CLAUDE.md rule 11).** This is a decision, not a demonstration; the quotation is
+copied verbatim from the PR comment. That the implementation matches the ruling is **demonstrated
+by** `tests/unit/test_core_descriptor_read.cpp` "#161 (protocol-l3 §4): READ_DESC refused ERR_BUSY
+for ever spends the same budget…", green in the `unit` stage of CI run `50712944808` at
+PR #1168's `5e9c9ff` and locally on the merged tree.
+
+**Ruling:** human, 2026-12-21, in a PR #1168 comment. **Amends:** none. **Supersedes:** the
+`Ruling: pending — human` line of the 2026-12-21 "#161, red team round 1 on PR #1168" entry above;
+that entry's text otherwise stands as the record of the question. **Related:** #161, #1171, #157,
+#1132, #1136, #1128, #110 F8, PR #1168, `docs/protocol-l3.md` §4,
+`docs/trunk-link-layer.md` §7/§8.
