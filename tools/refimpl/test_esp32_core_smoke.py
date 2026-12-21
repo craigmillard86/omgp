@@ -32,21 +32,35 @@ behaves correctly on hardware — nothing in CI executes it.
 
 What they establish, stated at the strength the predicates actually carry (CLAUDE.md rule 11):
 every assertion here is a text match over the sources with comments and string literals
-blanked, so each pins the regressions ITS OWN predicate can see, and nothing more. Both halves
-of the link are pinned against the two regressions measured on #1229 — the call replaced by a
-constant, and the call excluded by an undefined `CONFIG_` symbol — each demonstrated by a
-control that applies the mutant in memory to the real file
-(test_the_app_main_guard_rejects_the_measured_regression,
-test_the_app_main_guard_rejects_a_preprocessor_excluded_call). A regression that keeps the
-text and defeats the toolchain some other way is NOT covered: linker-script or
-`--gc-sections`/`KEEP` games, a weak definition shadowing the real one, or a build-system edit
-that drops `omgp_core` from REQUIRES — that last one is the sibling guard's subject
+blanked, so each pins the regressions ITS OWN predicate can see, and nothing more. Four ways to
+reach the pre-T045 end state — `core_smoke.cpp.obj` dropped from `libmain.a`, no member of
+`libomgp_core.a` in the image, every check green — are pinned, each by a control that applies
+the mutant in memory to the REAL file rather than to a sample that can rot away from it:
+
+  - the call replaced by a constant (#1229's measured negative control 1) —
+    test_the_app_main_guard_rejects_the_measured_regression;
+  - the call LINE excluded by an undefined `CONFIG_` symbol (red team, round 3) —
+    test_the_app_main_guard_rejects_a_preprocessor_excluded_call;
+  - `app_main` ITSELF excluded by one, with an `#else` branch that drops the call, leaving the
+    first definition's braces textually pristine (red team, round 4) —
+    test_the_app_main_guard_rejects_a_config_excluded_app_main;
+  - the call replaced by a block-scope PROTOTYPE of the same name, which emits no reference and
+    needs no preprocessor at all (red team, round 4) —
+    test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_call.
+
+A regression that keeps the text and defeats the toolchain some other way is NOT covered:
+linker-script or `--gc-sections`/`KEEP` games, a weak definition shadowing the real one, a macro
+in some header that expands the call away, or a build-system edit that drops `omgp_core` from
+REQUIRES — that last one is the sibling guard's subject
 (tools/refimpl/test_esp32_core_component.py).
 
 Comments and string literals are stripped before matching (via check_embedded's own stripper),
 so a symbol named only in a comment does not satisfy a reference. That stripper has no
 `#`-directive handling (tools/check_embedded.py:99-139), which is why the call-site guard reads
-app_main's braces rather than counting occurrences file-wide — see call_site_findings().
+app_main's braces, and tracks the conditional depth AROUND them, rather than counting
+occurrences file-wide — see call_site_findings(). Nor is its call-vs-declaration test a parser:
+it reads the one token before the name (calls()), so its ambiguous cases are resolved towards
+"declaration" on purpose — a call form it misreads turns this guard red, never silently green.
 """
 from __future__ import annotations
 
@@ -88,6 +102,87 @@ def declares(source: str, member: str) -> bool:
     member (`bit_rate(` inside `set_bit_rate(`), so the guard would check nothing of its own.
     """
     return re.search(rf"\b{re.escape(member)}\s*\(", source) is not None
+
+
+# Statement keywords that can legally precede a call on the same line. Everything else ending in
+# an identifier character (or a `*`) immediately before the name is a return type, i.e. a
+# declaration — see calls().
+STATEMENT_KEYWORDS = frozenset(
+    ("return", "if", "while", "for", "switch", "case", "else", "do", "goto"))
+
+
+def calls(source: str, member: str) -> bool:
+    """True if `source` CALLS `member`; a declaration or prototype of it does NOT count.
+
+    declares() cannot tell the two apart — it is `name (`, and `uint16_t omgp_core_smoke(void);`
+    matches that as readily as `omgp_core_smoke()` does. A block-scope prototype is legal C,
+    emits no reference, and needs no preprocessor, so it reaches negative control 1's end state
+    with nothing for app_main_body() or CONDITIONAL_DIRECTIVE to catch (red team, round 4,
+    finding 2; test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_call
+    applies it in memory to the real file).
+
+    The discriminator is the token immediately before the name: a declaration must carry a return
+    type there, a call cannot. So an occurrence preceded by an identifier (other than a statement
+    keyword) or by a `*` is read as a declaration and skipped. That direction is deliberate — a
+    call form this predicate misreads turns the guard RED, never silently green; `*`, the one
+    genuinely ambiguous case (pointer return type vs multiplication), is counted as a declaration
+    for the same reason.
+    """
+    for m in re.finditer(rf"\b{re.escape(member)}\s*\(", source):
+        before = source[:m.start()].rstrip()
+        if before.endswith("*"):
+            continue
+        word = re.search(r"([A-Za-z_]\w*)$", before)
+        if word and word.group(1) not in STATEMENT_KEYWORDS:
+            continue
+        return True
+    return False
+
+
+def test_the_call_matcher_is_not_satisfied_by_a_declaration():
+    # Discriminating control for calls(): the predicate declares() uses accepts all four of these,
+    # which is exactly round 4's finding 2. The last two are the forms that must still read as
+    # calls, so the fix cannot be "reject everything with a `;`".
+    assert not calls("uint16_t omgp_core_smoke(void);", "omgp_core_smoke")
+    assert not calls("    extern uint16_t omgp_core_smoke(void);", "omgp_core_smoke")
+    assert declares("uint16_t omgp_core_smoke(void);", "omgp_core_smoke")  # the hole itself
+    assert calls("    omgp_core_smoke();", "omgp_core_smoke")
+    assert calls('printf("%x", omgp_core_smoke());', "omgp_core_smoke")
+    assert calls("    return omgp_core_smoke();", "omgp_core_smoke")
+    assert calls("    x = omgp_core_smoke();", "omgp_core_smoke")
+
+
+# `#if`/`#ifdef`/`#ifndef` open a conditional region and `#endif` closes one; `#else`/`#elif`
+# switch branches without changing depth. Tracked because a conditional that opens BEFORE
+# app_main excludes the function as effectively as one inside its braces (red team, round 4,
+# finding 1) — with the difference that the braces themselves stay pristine, so
+# CONDITIONAL_DIRECTIVE over the body alone sees nothing.
+PP_CONDITIONAL = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b", re.MULTILINE)
+
+
+def conditional_depth_at(source: str, offset: int) -> int:
+    """How many `#if` regions are open at `offset` (0 = unconditionally compiled)."""
+    depth = 0
+    for m in PP_CONDITIONAL.finditer(source):
+        if m.start() >= offset:
+            break
+        kind = m.group(1)
+        if kind in ("if", "ifdef", "ifndef"):
+            depth += 1
+        elif kind == "endif":
+            depth -= 1
+    return depth
+
+
+def test_the_conditional_depth_counter_tracks_open_regions():
+    # Discriminating control for conditional_depth_at(): balanced regions before the offset must
+    # not count, and #else must not close one.
+    sample = "#if 0\nvoid a(void) { }\n#endif\n#ifdef X\nvoid b(void) { }\n#else\nvoid c(void) { }\n"
+    assert conditional_depth_at(sample, sample.index("void a")) == 1
+    assert conditional_depth_at(sample, sample.index("void b")) == 1
+    assert conditional_depth_at(sample, sample.index("void c")) == 1
+    assert conditional_depth_at(sample, len(sample)) == 1
+    assert conditional_depth_at(sample + "#endif\nvoid d(void) { }\n", len(sample) + 8) == 0
 
 
 def app_main_body(main_c_text: str) -> str:
@@ -192,27 +287,43 @@ def test_core_smoke_drives_the_engine_rather_than_only_constructing_it(smoke, ca
 def call_site_findings(main_c_text: str) -> list[str]:
     """Reasons `main_c_text` does not compile the `omgp_core_smoke()` call unconditionally.
 
-    Empty list = the call is inside app_main's own braces with no preprocessor escape. A plain
-    `count("omgp_core_smoke") >= 2` over stripped text is NOT enough: check_embedded's stripper
-    branches on `//`, `/* */`, `"` and `'` only (tools/check_embedded.py:103-138) and has no
-    `#`-directive handling at all, so text inside `#if CONFIG_NOT_DEFINED` survives it verbatim
-    and still counts — the mutant that reaches negative control 1's end state (no
-    core_smoke.cpp.obj in libmain.a, no member of libomgp_core.a in the image) while compiling
-    and linking green (red team, round 3; the controls below apply both mutants in memory).
+    Empty list = main.c defines app_main exactly once, that definition is not itself inside a
+    preprocessor conditional, and it CALLS omgp_core_smoke() in its own braces with no directive
+    among them. A plain `count("omgp_core_smoke") >= 2` over stripped text is NOT enough:
+    check_embedded's stripper branches on `//`, `/* */`, `"` and `'` only
+    (tools/check_embedded.py:103-138) and has no `#`-directive handling at all, so text inside
+    `#if CONFIG_NOT_DEFINED` survives it verbatim and still counts — the mutant that reaches
+    negative control 1's end state (no core_smoke.cpp.obj in libmain.a, no member of
+    libomgp_core.a in the image) while compiling and linking green (red team, round 3). Reading
+    app_main's braces is in turn not enough for the same conditional placed one scope OUT, and
+    neither is `name (` for a call, since a prototype matches it (red team, round 4). Each of the
+    four mutants is applied in memory to the real file by a control below.
     """
     findings: list[str] = []
     whole = strip(main_c_text)
-    body = app_main_body(main_c_text)
-    if not declares(body, "omgp_core_smoke"):
+    openings = list(re.finditer(r"\bapp_main\s*\([^)]*\)\s*\{", whole))
+    if len(openings) != 1:
         findings.append(
-            "app_main()'s own body contains no omgp_core_smoke() call: core_smoke.cpp.obj is "
-            "then dropped from libmain.a and the esp32 stage links none of the host-core engine")
+            f"main.c defines app_main() {len(openings)} times: the guard below reads the first "
+            "one, and which of them the toolchain compiles is a preprocessor question this "
+            "predicate does not answer")
+    body = app_main_body(main_c_text)
+    if not calls(body, "omgp_core_smoke"):
+        findings.append(
+            "app_main()'s own body contains no omgp_core_smoke() call (a declaration is not a "
+            "call): core_smoke.cpp.obj is then dropped from libmain.a and the esp32 stage links "
+            "none of the host-core engine")
     conditionals = CONDITIONAL_DIRECTIVE.findall(body)
     if conditionals:
         findings.append(
             f"app_main()'s body is preprocessor-conditional (#{', #'.join(conditionals)}): an "
             "undefined CONFIG_ symbol then excludes the call while the text still reads as a "
             "call. Guard the smoke call deliberately if you must, and update this guard with it")
+    if openings and conditional_depth_at(whole, openings[0].start()):
+        findings.append(
+            "app_main()'s own definition is inside a preprocessor conditional: an undefined "
+            "CONFIG_ symbol then selects some other branch, leaving these braces pristine and "
+            "uncompiled. Guard the smoke call deliberately if you must, and update this guard")
     if re.search(r"^\s*#\s*(define|undef)\s+omgp_core_smoke\b", whole, re.MULTILINE):
         findings.append("main.c redefines omgp_core_smoke with the preprocessor")
     return findings
@@ -268,6 +379,85 @@ def test_the_app_main_guard_rejects_a_preprocessor_excluded_call():
     # The count form above cannot see it — this is the hole, asserted rather than described:
     assert strip(mutant).count("omgp_core_smoke") >= 2
     assert call_site_findings(mutant) != []
+
+
+def _exclude_app_main_itself_with_an_undefined_config(text: str) -> str:
+    """`text` with app_main's WHOLE DEFINITION wrapped in an undefined-CONFIG_ conditional.
+
+    The red team's round-4 attack (finding 1): the `#if` sits one scope OUT, around the function,
+    and the `#else` branch is the same function without the smoke call. The first definition's
+    braces are then textually pristine — the call is in them and no directive is — so a guard that
+    only reads those braces accepts it, while the compiler takes the `#else` branch and emits no
+    call at all. Built by locating the definition rather than by matching lines verbatim, so
+    reflowing main.c makes this control fail loudly instead of passing vacuously.
+    """
+    opening = re.search(r"\bapp_main\s*\([^)]*\)\s*\{", text)
+    assert opening, "main.c defines no app_main() with a body"
+    depth = 0
+    for i in range(opening.end() - 1, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    else:
+        raise AssertionError("app_main()'s body has no closing brace")
+    # From the START OF ITS LINE, so the inserted directives begin a line as a real one must.
+    start = text.rfind("\n", 0, opening.start()) + 1
+    definition = text[start:end]
+    assert definition.lstrip().startswith("void app_main"), definition[:40]
+    assert "omgp_core_smoke()" in definition, "app_main no longer calls omgp_core_smoke()"
+    without = definition.replace(", omgp_core_smoke()", "").replace(", core: 0x%04x", "")
+    assert "omgp_core_smoke" not in without, "the #else branch still names the entry point"
+    return (text[:start] + "#if CONFIG_OMGP_CORE_SMOKE\n" + definition + "\n#else\n"
+            + without + "\n#endif" + text[end:])
+
+
+def test_the_app_main_guard_rejects_a_config_excluded_app_main():
+    # Finding 1 of red team round 4, pinned: same end state as negative control 1 (no
+    # core_smoke.cpp.obj in libmain.a, no member of libomgp_core.a in the image), reached by
+    # excluding the whole function instead of the call line. The occurrence count cannot see it
+    # and neither can app_main's own braces — asserted, not described:
+    mutant = _exclude_app_main_itself_with_an_undefined_config(MAIN_C.read_text())
+    # The mutant must really be preprocessor-shaped, or this control pins nothing:
+    assert PP_CONDITIONAL.search(mutant), "the inserted #if does not start a line"
+    assert strip(mutant).count("omgp_core_smoke") >= 2
+    assert calls(app_main_body(mutant), "omgp_core_smoke")
+    assert not CONDITIONAL_DIRECTIVE.findall(app_main_body(mutant))
+    findings = call_site_findings(mutant)
+    # Named, not merely non-empty: the two-definitions reason alone would pass this control while
+    # the depth predicate did nothing, and a #if with no #else branch has one definition only.
+    assert any("own definition is inside a preprocessor conditional" in f for f in findings), findings
+    assert any("defines app_main() 2 times" in f for f in findings), findings
+
+
+def _replace_the_call_with_a_block_scope_prototype(text: str) -> str:
+    """`text` with app_main's call replaced by a block-scope prototype of the same name.
+
+    The red team's round-4 attack (finding 2): `uint16_t omgp_core_smoke(void);` at block scope is
+    legal C, emits no reference, needs no preprocessor, and matches any `name (` predicate exactly
+    as a call does.
+    """
+    assert text.count(", omgp_core_smoke())") == 1, "app_main's call line has been reflowed"
+    stripped = text.replace(", omgp_core_smoke())", ")").replace(", core: 0x%04x", "")
+    opening = re.search(r"\bapp_main\s*\([^)]*\)\s*\{", stripped)
+    assert opening, "main.c defines no app_main() with a body"
+    return (stripped[:opening.end()] + "\n    uint16_t omgp_core_smoke(void);"
+            + stripped[opening.end():])
+
+
+def test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_call():
+    # Finding 2 of red team round 4, pinned: a declaration is not a call, and only a call makes
+    # the linker pull core_smoke.cpp.obj out of libmain.a. No directive is involved, so neither
+    # app_main_body() nor CONDITIONAL_DIRECTIVE can help here.
+    mutant = _replace_the_call_with_a_block_scope_prototype(MAIN_C.read_text())
+    assert strip(mutant).count("omgp_core_smoke") >= 2
+    assert not CONDITIONAL_DIRECTIVE.findall(app_main_body(mutant))
+    assert declares(app_main_body(mutant), "omgp_core_smoke")  # the hole: `name (` is satisfied
+    findings = call_site_findings(mutant)
+    assert any("contains no omgp_core_smoke() call" in f for f in findings), findings
 
 
 def test_the_body_extractor_takes_only_app_mains_own_braces():
