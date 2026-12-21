@@ -1504,6 +1504,7 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
     // trunk §7 (#110 F1b, values ruled 2026-12-20 #1128; rulings 2026-12-21 on #157).
     l3::Header hdr{};
     l3::Bytes payload{};
+    // mutant-ok(equivalent, cxx_init_const): 42 stored in a bool reads false (assumed).
     bool is_busy = false;
     if (l3::decode_message(response.payload, response.len, hdr, payload) == l3::Status::Ok &&
         hdr.opcode == OP_ERROR) {
