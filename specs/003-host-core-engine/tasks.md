@@ -568,6 +568,65 @@ transition.
       generated header (not restated) — make the rest of T041 pass
 - [ ] T044 [US5] Full `./pipeline.sh` + `./pipeline.sh esp32`; raise `UNIT_TEST_FLOOR`; local
       mutation run
+  - Recorded on the T044/#715 checkpoint PR (2026-12-21), **restated twice, now against main at
+    `72fec1b`**: the number this task exists to set is a measurement of the merged tree, and main
+    moved twice while the PR was open, so the first two records were each true only of a tree the
+    branch no longer merged into — 6995281 over 30 binaries on a base 59 seconds older than
+    PR #1156, then 7079690 over 32 binaries at `36592bb`, overtaken when PR #1168 (`ba39dcc`)
+    added a 33rd test binary. Every figure below is from the tree with `72fec1b` merged in.
+    **Unit/build:** `stage_unit` on the CMake path executed 7599776 checks over 33 binaries,
+    33/33 ctest passes, with `tools/check_test_set.py` green inside the stage (`unit: verified 33
+    test binaries (compiled, registered, executed; ctest path)`). US5's own suite
+    `test_core_lifecycle` reports `All tests passed (2429013 assertions in 34 test cases)` there.
+    `codegen`, `quality` (pinned clang-format 23.1.5 clean over 77 files; `check_embedded` 25
+    files clean, 41 protocol values policed), `diffcheck` (43890 cases agreeing) and `scenarios`
+    (lint only, no runner until F4) are green.
+  - **`refimpl` IS green in the restated runs**: a single `./pipeline.sh` invocation over the
+    merged tree ran all seven local stages to `==> pipeline green`, with `refimpl: CRC vectors
+    ok`, `genvectors --check: 39 vectors, 0 drift` and `568 passed in 65.61s`. The first
+    measurement's run (before any merge) failed in exactly the two `test_metrics_ledger.py` tests
+    (`FF`, first `test_absent_branch_is_created_from_main_and_pushed`) the open
+    `safe.bareRepository = explicit` question records (`docs/OPEN-QUESTIONS.md`, 2026-12-20), on
+    a host whose git config this sandbox could neither inspect nor override. Those two tests pass
+    here with no git config touched. Why they now pass is NOT established — the merge brought
+    `tools/refimpl/test_tooling.py` and `tools/mutate*.py` changes with it, and the two runs were
+    on different dispatch hosts; both are *assumed* irrelevant, neither was tested. The open
+    question stays open.
+  - **`./pipeline.sh esp32`** exits 0 on `espressif/idf:v5.3`, target `esp32s3`, re-run on the
+    tree with `72fec1b` merged in (`omgp-host.bin` 0x34540 bytes, `Project build complete`).
+    `core/core_engine.cpp` is COMPILED into `libomgp_core.a` by the `omgp_core` component but
+    still not LINKED into the image (nothing in `app_main()` references a `core/` symbol). So a
+    green stage would look the same whether US5's code links on Xtensa or not. That half is
+    T045/#716.
+  - **`UNIT_TEST_FLOOR` raised 6831186 → 7599771** (total − 5, over the merged tree). The
+    per-binary arithmetic is in the `pipeline.sh` comment, anchored to named shas rather than a
+    floating `HEAD`, and split into the three hops the base actually took: `c1aa7f7..36592bb`
+    +248499 (PR #1156's two new binaries +80157, growth inside four existing binaries +167568
+    exact, +774 measured but not attributed to a single binary); `36592bb..ba39dcc` +472831,
+    exact with no remainder (PR #1168's new `test_core_descriptor_read` 472748 plus
+    `test_core_discovery` 1069734 → 1069817); `ba39dcc..72fec1b` +47255, also exact (PR #1208's
+    change to `test_core_channel`, 322704 → 369959). Only +4252 of the whole raise is US5's own
+    suite, and that came from #1126's later correction to `test_core_lifecycle`; its original
+    2424761 checks have been inside the floor since T032/#703. The falsifier fired: at 7599777,
+    `stage_unit` reports all 33 binaries passed and then exits 1 with "executed check count
+    (7599776) below floor (7599777)".
+  - **What the two stale records expose, recorded rather than smoothed:** nothing mechanically
+    ties this constant to the sha it was measured at, so a base move silently turns the recorded
+    arithmetic false. The direction is safe — the ratchet only moves up, so a stale record is an
+    under-ratchet, never a false red — but while the second record stood the tree executed
+    7552521 against a floor of 7079685, i.e. 472836 of surplus slack, enough for the 25 smallest
+    of the 33 binaries (384604 checks, summed by hand from that run's `EXECUTED` lines) to stop
+    reporting with the COUNT gate still green. (The PR #1201 review put that at "28 of the 32";
+    that figure does not hold — keeping only the four largest leaves 5920248, which is *below*
+    7079685, so the gate would have fired. The correct bound is 25, and the point stands either
+    way.) The independent SET gate, `tools/check_test_set.py`, would still have named any binary
+    that vanished *by name*; the live exposure was checks disappearing from inside surviving
+    binaries. Making the record self-invalidating is a FOLLOW-UP off that review, not part of
+    T044.
+  - **Local mutation run not discharged:** this branch changes no source under `mutate.cfg`'s
+    `scope_dirs`, so `--diff origin/main` would have nothing in scope (a disclosure, not a
+    discharge; 2026-09-12 ruling). Separately, `tools/mutate.sh` was refused by the sandbox on
+    every run. Box left unticked on the mutation clause.
 
 **Checkpoint**: all five user stories independently functional. Feature complete.
 
