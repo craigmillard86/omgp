@@ -110,7 +110,13 @@ struct BusyState {
 };
 ```
 
-Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21).
+Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21). *Valid*
+means the answer DECODES: an answer whose L3 message, or whose `ERROR` body, the codecs reject
+resets nothing and ends no back-off, and is scored as neither a valid response nor a failed
+transaction for health — trunk §6/§7 key recovery on a "valid response" and §7's failed-transaction
+list is closed (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21, option (a), ruling
+pending). An answer carrying an opcode this build does not know still decodes and does reset it
+(CLAUDE.md rule 7).
 
 ## 4. Backplane record
 
