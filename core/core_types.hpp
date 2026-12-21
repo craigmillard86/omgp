@@ -272,8 +272,9 @@ struct NodeRecord {
     // thing being tracked, and it is outstanding from the API call on. One per node, never a
     // table: at most one switch is outstanding per node (contracts/core-cpp.md's refusal contract,
     // CoreStatus::SwitchOutstanding above), so the record IS the pending state. Cleared by exactly
-    // three things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` (T036,
-    // protocol-l3 §3.4's host rule), an ERROR answer to the SELECT_CHANNEL itself (issue #1123,
+    // three things, each exactly once: a drained CHANNEL_SETTLED for `switch_channel` carrying
+    // `switch_seq`, once the request is issued (T036, protocol-l3 §3.4's host rule, #1124), an
+    // ERROR answer to the SELECT_CHANNEL itself (issue #1123,
     // ruling 2026-12-20 item 1: reported as LifecycleKind::ChannelSwitchRefused), and the deadline
     // elapsing (T035, FR-013).
     //
@@ -519,8 +520,9 @@ struct EventDrainItem {
 // by the refusal alone: select_channel() is the only writer, and it forgets any item still queued
 // for that node before pushing (CoreEngine::forget_queued_switch()). The refusal
 // (CoreStatus::SwitchOutstanding) is not sufficient on its own — a switch can stop being
-// outstanding while its request is still queued (a CHANNEL_SETTLED drained for it before its
-// demand slot came round, or its node released and re-enrolled), and the next request for that
+// outstanding while its request is still queued (its node released and re-enrolled; before #1124
+// also a CHANNEL_SETTLED drained before its demand slot came round, which settle_matches() now
+// refuses for an unissued switch), and the next request for that
 // node is then accepted while the stale item is still in the ring. Left there, the drain would
 // peek the STALE item, find the record outstanding for the NEW request and put a SUPERSEDED
 // channel on the wire — the module moved to a channel nobody asked for, while the live request is

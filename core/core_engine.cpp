@@ -1028,14 +1028,20 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // misaddressing a module: its slot emptied under it (FR-010, which returns the node id
             // to the pool at once — so issuing it could send a SELECT_CHANNEL to a module in
             // another slot that nobody asked to switch), it left Discovered, or the switch it
-            // belongs to is no longer outstanding. The last is the one this task creates, and the
-            // route left to it is a drained CHANNEL_SETTLED: a GET_EVENT already in flight when the
-            // application called select_channel() concludes before this ring's next pass, and
-            // on_event_drain() clears the switch — so putting the request on the wire now would be
-            // a switch whose completion the application has already been given. It is NOT the
-            // deadline elapsing while the request waits: the window is not armed until the request
-            // is on the wire (select_channel(), core_types.hpp's kSwitchDeadlineUnarmed), so
-            // tick_switch_timeouts() cannot reach a queued switch at all.
+            // belongs to is no longer outstanding. The last is NOT reached by a drained
+            // CHANNEL_SETTLED: since #1124 settle_matches() refuses any settle for a switch whose
+            // request has not reached the wire (NodeRecord::switch_issued), so a GET_EVENT in
+            // flight when select_channel() was called can no longer clear the switch under its
+            // queued request. Nor is it the deadline elapsing while the request waits: the window
+            // is not armed until the request is on the wire (select_channel(), core_types.hpp's
+            // kSwitchDeadlineUnarmed), so tick_switch_timeouts() cannot reach a queued switch, and
+            // an ERROR answer can only answer a request that went out. A released record (FR-010)
+            // is caught by the earlier tests first. So no writer of the flag in this engine as it
+            // stands clears it under a queued item of a Discovered node — a reading of the current
+            // writers (select_channel(), on_event_drain(), on_select_channel_answer(),
+            // tick_switch_timeouts()), ASSUMED rather than proved — and the test is kept as a
+            // guard against a later one. `FR-005: an item the channel drain DROPS ...` still
+            // reaches it, by writing the flag through the test seam.
             //
             // Dropped in SILENCE, deliberately: there is nothing to report that has not been
             // reported. A departed node's own NodeRemoved (FR-010) already tells the application
@@ -1044,10 +1050,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // difference from drain_params()' own drop path, which must report because FR-023 owes
             // an outcome per accepted operation and no other report covers it.
             //
-            // The remaining residue — a settle accepted on the channel byte alone can cancel a
-            // later, still-queued request to the SAME channel, which is then dropped here having
-            // been reported ChannelSettled — is the §3.4 `seq` question already on file in
-            // docs/OPEN-QUESTIONS.md (2026-12-20), not decided here.
+            // The residue this note used to record — a settle accepted on the channel byte alone
+            // cancelling a later, still-queued request to the SAME channel — is closed by #1124's
+            // switch_issued/switch_seq test in settle_matches() (ruling 2026-12-20, item 2).
             ChannelSwitchItem dropped{};
             (void)channel_queue_.pop(dropped);
             continue;
@@ -1092,10 +1097,22 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             (void)channel_queue_.pop(dropped);
             continue;
         }
+        // The L3 seq this request is about to carry, read BEFORE begin_request() increments the
+        // counter: begin_request() stamps the header with l3_seq_ and advances it only once
+        // link::Master has accepted the frame, so on success this is exactly the byte on the wire.
+        // Retries at L2 resend the same frame bytes (trunk §7), so the seq is the same however
+        // many attempts the transaction takes.
+        const uint8_t issuing_seq = l3_seq_;
         if (begin_request(node.backplane_addr, item.node_id, OP_SELECT_CHANNEL, payload,
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             ChannelSwitchItem issued{};
             (void)channel_queue_.pop(issued); // removed only once it is actually on the wire
+            // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
+            // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
+            // request has reached the wire at all — settle_matches() refuses a settle for a switch
+            // whose request is still queued, whatever seq it carries.
+            node.switch_seq = issuing_seq;
+            node.switch_issued = true;
             // spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared switching
             // time as its timeout", and that window is the MODULE's — so it starts HERE, at the
             // instant the request goes on the wire, and not at the API call that accepted it
@@ -1882,12 +1899,13 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
         node.event_more_run = 0;
         return;
     }
-    // spec FR-011 / protocol-l3 §3.2/§3.4 (tasks.md T036): a CHANNEL_SETTLED for the channel this
-    // node has a switch outstanding on is that switch's COMPLETION, and is reported as
-    // LifecycleKind::ChannelSettled instead of the generic ModuleEvent. Any other CHANNEL_SETTLED —
-    // for a node with nothing outstanding, or for a channel the host is not waiting on — falls
-    // through to the generic path and is delivered, never acted on and never dropped (§3.4's host
-    // rule plus CLAUDE.md rule 7). See settle_matches().
+    // spec FR-011 / protocol-l3 §3.2/§3.4 (tasks.md T036, #1124): a CHANNEL_SETTLED naming the
+    // channel AND the seq of the SELECT_CHANNEL this node has outstanding on the wire is that
+    // switch's COMPLETION, and is reported as LifecycleKind::ChannelSettled instead of the generic
+    // ModuleEvent. Any other CHANNEL_SETTLED — for a node with nothing outstanding, a switch not
+    // yet issued, another channel, or another request's seq — falls through to the generic path
+    // and is delivered, never acted on and never dropped (§3.4's host rule plus CLAUDE.md rule 7).
+    // See settle_matches().
     const bool settled = resp.event_type == EVT_CHANNEL_SETTLED && settle_matches(node, resp);
     // spec FR-016: delivered verbatim, in the order the module reported them (one event per
     // GET_EVENT, in the module's own queue order, and K = 1 means each of this node's later
@@ -1904,9 +1922,9 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
         // data-model.md §7 marks module_event_* "meaningful only for the matching kind", which is
         // ModuleEvent — so a ChannelSettled carries none of them, and in particular consumes no
         // row of the detail arena. The (channel, seq) bytes are not lost to the application: it
-        // asked for this channel and the engine accepted the settle only for that channel, so
-        // the delivery's node_id and the caller's own request already carry everything §3.4's
-        // detail says.
+        // asked for this channel and the engine accepted the settle only for that channel and the
+        // seq of its own issued request, so the delivery's node_id and the caller's own request
+        // already carry everything §3.4's detail says.
     } else {
         lifecycle.kind = LifecycleKind::ModuleEvent;
         lifecycle.module_event_type = resp.event_type;
@@ -2947,6 +2965,10 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     }
     node.switch_outstanding = true;
     node.switch_channel = channel;
+    // Not yet on the wire: no settle can complete this switch until drain_channel_switches() puts
+    // its request out and records the seq it carried (issue #1124). switch_seq is left as it was —
+    // nothing reads it while switch_issued is false.
+    node.switch_issued = false;
     // NOT armed here. spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared
     // switching time as its timeout" — that time is the one the MODULE declared, so it starts when
     // the module HAS the request. drain_channel_switches() arms it from the superframe's own
@@ -3114,27 +3136,37 @@ bool CoreEngine::settle_matches(const NodeRecord& node, const l3::GetEventResp& 
     if (!node.switch_outstanding) {
         return false; // nothing is waiting on a settle: protocol-l3 §3.4's "stale or duplicated"
     }
-    // §3.4: CHANNEL_SETTLED's detail is `u8 channel, u8 seq`, and the host "accept[s] ... only for
-    // the channel currently outstanding a switch on that node". The `seq` byte is NOT checked: it
-    // echoes the causing SELECT_CHANNEL's own L3 seq, and this engine keeps no per-node record of
-    // which seq carried the switch (l3_seq_ is one counter shared by every request and has moved
-    // on by the time any settle is drained). Checking the channel alone is sufficient here BECAUSE
-    // at most one switch is outstanding per node (select_channel()'s refusal): §3.4's seq exists
-    // for "a host that issued several channel switches in quick succession", which this engine
-    // cannot do. A STATED limit, not an oversight — recorded in docs/OPEN-QUESTIONS.md
-    // (2026-12-20): a duplicated settle for the SAME channel, arriving while a later switch to
-    // that same channel is outstanding, would be accepted.
+    // A switch whose SELECT_CHANNEL has not reached the wire cannot have caused any settle: the
+    // module has not been asked. Refused whatever the detail carries — on `main` before #1124 a
+    // settle drained while the request still waited in the channel ring completed the switch, and
+    // the request was then dropped unsent. Demonstrated by `#1124: a CHANNEL_SETTLED drained while
+    // the switch's SELECT_CHANNEL is still QUEUED does not complete it, whatever seq it carries`.
+    if (!node.switch_issued) {
+        return false;
+    }
+    // §3.4: CHANNEL_SETTLED's detail is `u8 channel, u8 seq`, the seq being the causing
+    // SELECT_CHANNEL's own L3 seq. RULE (ruling 2026-12-20, docs/OPEN-QUESTIONS.md "Maintainer
+    // rulings on seven pending entries", item 2 — option (b) of the 2026-12-20 T035/T036 entry's
+    // reading 2; issue #1124): a settle completes the outstanding switch only when BOTH bytes match
+    // — the channel the switch asked for, and the seq drain_channel_switches() recorded when its
+    // request went on the wire. This closes the residue that entry stated: a duplicated settle for
+    // the same channel, arriving while a LATER switch to that channel is outstanding, carries the
+    // earlier request's seq and no longer completes the later switch (`#1124: a DUPLICATE of an
+    // earlier switch's settle ...`). Anything that fails the test is delivered as a ModuleEvent
+    // like any other settle the host is not waiting on (on_event_drain()).
     //
-    // A settle with NO detail at all names no channel and so matches nothing: the length is tested
-    // before the byte is read, which is what keeps this total for any payload the codec accepts
-    // (rule 7). A ONE-BYTE detail does name a channel, and IS accepted — the host rule above is
-    // about the channel alone and the `seq` byte is never read here, so requiring a second byte
-    // would refuse a settle whose channel byte is present and correct. Demonstrated by
-    // `protocol-l3 §3.4: a CHANNEL_SETTLED naming only the channel — no `seq` byte — is still that
-    // switch's completion`. That a conformant module sends both bytes is a statement about modules,
-    // not a bound this predicate imposes.
-    return resp.detail.data != nullptr && resp.detail.len >= 1 &&
-           resp.detail.data[0] == node.switch_channel;
+    // The comparison is plain u8 equality, never an ordering or a window: the seq counter wraps
+    // (l3_seq_ is one u8 shared by every request), and equality is the only comparison that
+    // wrapping cannot break (`#1124: the seq is compared by plain u8 equality ...`). Equality
+    // cannot tell apart two requests 256 issues apart; that needs a duplicate settle to survive
+    // 256 of this engine's requests, which is ASSUMED not to happen, not proved.
+    //
+    // TOTAL for any detail the codec accepts (rule 7): the length is tested before either byte is
+    // read. A detail of fewer than two bytes names no seq and therefore matches nothing — the
+    // one-byte acceptance this predicate used to grant is withdrawn by the ruling (`#1124: a
+    // CHANNEL_SETTLED naming only the channel — no seq byte — does NOT complete the switch`).
+    return resp.detail.data != nullptr && resp.detail.len >= 2 &&
+           resp.detail.data[0] == node.switch_channel && resp.detail.data[1] == node.switch_seq;
 }
 
 bool CoreEngine::enqueue_param_result(ParamRequestId id, const ParamResult& result) {

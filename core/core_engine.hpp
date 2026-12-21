@@ -476,10 +476,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // superframe budget it runs inside is untouched by it.
     void tick_switch_timeouts(uint64_t now_us);
     // protocol-l3 §3.4's host rule, applied to one drained event: whether this GET_EVENT answer is
-    // a CHANNEL_SETTLED this node has a switch outstanding on, FOR THE CHANNEL asked for. A settle
-    // for any other channel, or for a node with nothing outstanding, is false — "a stale or
-    // duplicated event for a channel the host is no longer waiting on MUST NOT be acted on" — and
-    // is delivered as the generic LifecycleKind::ModuleEvent instead, never dropped (rule 7).
+    // a CHANNEL_SETTLED this node has a switch outstanding on, FOR THE CHANNEL asked for AND THE L3
+    // SEQ ITS SELECT_CHANNEL CARRIED ON THE WIRE (issue #1124; ruling 2026-12-20, item 2). A settle
+    // for any other channel or seq, for a switch whose request has not been issued, or for a node
+    // with nothing outstanding, is false — "a stale or duplicated event for a channel the host is
+    // no longer waiting on MUST NOT be acted on" — and is delivered as the generic
+    // LifecycleKind::ModuleEvent instead, never dropped (rule 7).
     //
     // NOT the §3.3 cross-check against the module's own GET_STATUS `active_channel`: this feature
     // gives a status poll to every enrolled BACKPLANE and to no module (FR-002, issue_next()), so
@@ -489,7 +491,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     //
     // TOTAL for any bytes (rule 7): the detail tail is read only through the decoder's own
     // l3::Bytes view and only after its length has been tested, so an event carrying no detail, or
-    // one byte, cannot over-read.
+    // one byte, cannot over-read (and, carrying no seq, matches nothing).
     bool settle_matches(const NodeRecord& node, const l3::GetEventResp& resp) const;
 
     // --- derived module liveness (spec FR-022, research.md R-03) ----------------------------
