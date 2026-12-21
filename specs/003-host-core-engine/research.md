@@ -131,6 +131,16 @@ out its own counter, when its backplane itself goes SUSPECT/OFFLINE/BUS_FAULT �
 an unreachable backplane cannot be answering regardless of its own counter — and recovers only
 when both its backplane and its own polling say so.
 
+**Cascade restore** *(Amended 2026-12-21, #1126: maintainer ruling 2026-12-20, `docs/OPEN-QUESTIONS.md`
+"Maintainer rulings on seven pending entries", item 4, option (a))*: a backplane's `RECOVERED` notice
+restores, and reports `NodeRecovered` for, exactly those discovered modules behind it whose own
+`consecutive_failures` never reached `TRUNK_suspect_after_failures`. A module whose own run reached
+the threshold, before the outage or during it, is not restored by its backplane: it recovers only on
+its own answer. `BUS_RECOVERED` alone restores no module, because trunk §7 clears a bus fault on the
+first valid answer from one address, which says nothing about the others; each backplane's own
+`RECOVERED` does the restore. A module-addressed liveness re-probe (the ruled entry's option (b)) was
+rejected for now.
+
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
 `HealthTracker` is hard-sized to `kAddrCount` (16) and is L2's own type, tied to `next_probe()`
