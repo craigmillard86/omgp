@@ -1639,16 +1639,21 @@ void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) 
         on_event_drain(ev, now_us);
         break;
     case TxKind::SelectChannel:
-        // protocol-l3 §3.2: the answer is ACCEPTANCE (an empty payload) and nothing more, so a
-        // concluded SELECT_CHANNEL reports nothing at all — completion is the CHANNEL_SETTLED
-        // event (on_event_drain() above) and non-completion is the deadline
-        // (tick_switch_timeouts()). An ERROR answer — the module refusing the switch, or trunk
-        // §8's bridged ERR_BUSY — is not reported here either, and the switch is deliberately left
-        // OUTSTANDING: FR-013's deadline is then the single route by which the application learns
-        // the switch did not happen, which is one report per request on every path rather than two
-        // report shapes for one outcome. A STATED choice, with the alternative (clear and report at
-        // once, which would name it a timeout at an instant that is not one) recorded in
-        // docs/OPEN-QUESTIONS.md (2026-12-20).
+        // protocol-l3 §3.2: an ACCEPTANCE (an empty payload) reports nothing — completion is the
+        // CHANNEL_SETTLED event (on_event_drain() above) and an accepted switch that never settles
+        // is FR-013's deadline (tick_switch_timeouts()). An ERROR answer — the module refusing the
+        // switch, or trunk §8's bridged ERR_BUSY — is the other way the switch ends, and it ends
+        // HERE: the outstanding switch is cleared and reported at once as
+        // LifecycleKind::ChannelSwitchRefused carrying the error code, so the application learns
+        // the module's answer when the module gives it, and the node's one switch slot is free
+        // again, rather than waiting out the declared window to be told it was a timeout.
+        // RULED: docs/OPEN-QUESTIONS.md 2026-12-20 "Maintainer rulings on seven pending entries",
+        // item 1, option (c) of the same day's T035/T036 entry, reading 3 — which supersedes the
+        // earlier stated choice of leaving the switch outstanding for the deadline to report
+        // (issue #1123). An UNANSWERED SELECT_CHANNEL (link failure) never reaches this line —
+        // the `!answered` branch above returns first — so it still stays outstanding and is still
+        // reported by FR-013's deadline; that path is unchanged BY CONSTRUCTION.
+        on_select_channel_answer(ev);
         break;
     case TxKind::Probe:
     case TxKind::None:
@@ -2880,6 +2885,58 @@ uint16_t CoreEngine::descriptor_settle_ms(const NodeRecord& node) const {
     return 0;
 }
 
+void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
+    l3::Header hdr{};
+    l3::Bytes payload{};
+    if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
+        return; // unreadable: evidence of nothing (CLAUDE.md rule 7); the deadline still stands
+    }
+    if (hdr.opcode != OP_ERROR) {
+        return; // protocol-l3 §3.2's acceptance: completion is the drained CHANNEL_SETTLED
+    }
+    l3::ErrorResp err{};
+    if (l3::decode_error_resp(payload.data, payload.len, err) != l3::Status::Ok) {
+        // An ERROR whose code cannot be read carries nothing the ruled report could name, so it is
+        // treated as the unreadable answer above and the switch is left to FR-013's deadline — a
+        // STATED default (the 2026-12-20 ruling speaks of an answer "carrying the error code"),
+        // not a ruled one. Totality (rule 7) holds either way: nothing past the decoder's own
+        // length-checked view is read.
+        return;
+    }
+    const size_t idx = node_index(tx_node_);
+    if (idx == kNoNodeIndex || !nodes_[idx].in_use || !nodes_[idx].switch_outstanding) {
+        // The node's slot emptied, or its record was reset, while the request was in flight: its
+        // switch went with it (drain_channel_switches()' note), and NodeRemoved already told the
+        // application. Nothing is outstanding, so there is nothing to refuse.
+        return;
+    }
+    NodeRecord& node = nodes_[idx];
+    // WHICH switch this answer refuses: the outstanding one, BY CONSTRUCTION. select_channel()
+    // refuses a second request while one is outstanding (CoreStatus::SwitchOutstanding), and the
+    // switch is armed only when this very request went on the wire (drain_channel_switches()), so
+    // the record's switch_channel is the channel this SELECT_CHANNEL carried.
+    //
+    // Cleared BEFORE the report, as tick_switch_timeouts() does and for the same reason: clearing
+    // is what makes a later ChannelSwitchTimedOut for this switch unreachable (the sweep reads only
+    // outstanding switches) and what makes the next select_channel() for this node admissible at
+    // once — whether or not the §8a ring accepts the report. A refusal BY THAT RING is counted in
+    // dropped_deliveries_ like every other (§8a's drop-newest rule); reporting it is #1113's.
+    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    node.switch_outstanding = false;
+    // switch_deadline_us is left as it is, as the settle path leaves it: nothing reads it while
+    // the switch is not outstanding, and select_channel() re-writes it to the unarmed sentinel.
+    // NO call to note_module_outcome() or health_ here: complete_request() has already classified
+    // this answer for module liveness (classify_module_answer(): ERR_BUSY and SELECT_CHANNEL's
+    // ERR_UNKNOWN_TARGET are Inconclusive), and a refusal is the module's answer, not a transport
+    // failure (pinned by `#1123: a refused switch is not a transport failure`).
+    LifecycleEvent refused{};
+    refused.kind = LifecycleKind::ChannelSwitchRefused;
+    refused.node_id = tx_node_;
+    refused.refused_channel = node.switch_channel;
+    refused.refused_error = err.code;
+    (void)enqueue_lifecycle(refused);
+}
+
 void CoreEngine::tick_switch_timeouts(uint64_t now_us) {
     for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
         NodeRecord& node = nodes_[node_index(id)];
@@ -3365,7 +3422,8 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const
         // ambiguity is real and Inconclusive is the honest answer: reporting the module
         // unreachable, and three such requests later OFFLINE, for correctly refusing a channel it
         // never declared is the false positive this arm prevents. The request's own failure still
-        // reaches the application, as FR-013's ChannelSwitchTimedOut when the window elapses.
+        // reaches the application, at once, as LifecycleKind::ChannelSwitchRefused carrying the
+        // code (on_select_channel_answer(), issue #1123).
         return ModuleEvidence::Inconclusive;
     case TxKind::ParamSet:
     case TxKind::ParamGet:

@@ -581,7 +581,7 @@ TEST_CASE("ChannelStep accepts SELECT_CHANNEL immediately and, when it settles, 
     // A module's declared settle time (descriptor SWITCHING record, protocol-l3 §4.1): script
     // data, not a protocol constant.
     constexpr uint64_t kSettleUs = 1500;
-    const L3Step script[] = {L3Step::of(ChannelStep{true, kSettleUs})};
+    const L3Step script[] = {L3Step::of(ChannelStep{true, kSettleUs, 0})};
     node.set_script(kNode, script, 1);
 
     const uint8_t channel = 2;
@@ -635,7 +635,7 @@ TEST_CASE("ChannelStep{settles = false} never reports CHANNEL_SETTLED, however f
     FakeClock clock;
     MockL3Node node(clock);
     constexpr uint64_t kSettleUs = 1500;
-    const L3Step script[] = {L3Step::of(ChannelStep{false, kSettleUs})};
+    const L3Step script[] = {L3Step::of(ChannelStep{false, kSettleUs, 0})};
     node.set_script(kNode, script, 1);
 
     uint8_t sel_payload[omgp::LIMIT_max_l3_payload];
@@ -655,6 +655,52 @@ TEST_CASE("ChannelStep{settles = false} never reports CHANNEL_SETTLED, however f
         REQUIRE(a.got);
         REQUIRE(decode_event(a).event_type == omgp::EVT_NONE);
     }
+}
+
+TEST_CASE("ChannelStep{refuse_code} answers SELECT_CHANNEL with an ERROR carrying that code, "
+          "never queues CHANNEL_SETTLED, and leaves every other class's answers alone",
+          "[core][mock_l3_node]") {
+    // Issue #1123's double: a refusal targeted at SELECT_CHANNEL alone. A wildcard ErrorStep would
+    // be taken by whichever request reached it first — on a polled backplane, its status poll.
+    FakeClock clock;
+    MockL3Node node(clock);
+    omgp::l3::StatusBlock blk{};
+    blk.state = omgp::STATE_READY;
+    blk.uptime_s = 1;
+    // `settles` (true, zero delay) is ignored when refusing.
+    const ChannelStep refuse{true, 0, omgp::ERR_UNKNOWN_TARGET};
+    const L3Step script[] = {L3Step::of(StatusStep{blk}), L3Step::of(refuse)};
+    node.set_script(kNode, script, 2);
+
+    // A status poll ahead of the switch is answered by its own step, untouched by the refusal.
+    const Answer status = ask(node, kNode, 0, request_msg(omgp::OP_GET_STATUS, kNode, 0), 1000);
+    REQUIRE(status.got);
+    REQUIRE(status.hdr.opcode == omgp::OP_GET_STATUS);
+
+    uint8_t sel_payload[omgp::LIMIT_max_l3_payload];
+    size_t sel_len = 0;
+    REQUIRE(omgp::l3::encode_select_channel(omgp::l3::SelectChannelReq{1}, sel_payload,
+                                            sizeof sel_payload, sel_len) == omgp::l3::Status::Ok);
+    const std::vector<uint8_t> sel_msg =
+        request_msg(omgp::OP_SELECT_CHANNEL, kNode, 1, sel_payload, sel_len);
+    const Answer a = ask(node, kNode, 1, sel_msg, 2000);
+    REQUIRE(a.got);
+    REQUIRE(a.hdr.opcode == omgp::OP_ERROR);
+    REQUIRE((a.hdr.flags & omgp::FLAG_error) != 0);
+    omgp::l3::ErrorResp r{};
+    REQUIRE(omgp::l3::decode_error_resp(a.payload.data(), a.payload.size(), r) ==
+            omgp::l3::Status::Ok);
+    REQUIRE(r.code == omgp::ERR_UNKNOWN_TARGET);
+
+    // Refused, so nothing settles — even though `settles` was true with a zero delay.
+    const Answer ev = ask(node, kNode, 2, request_msg(omgp::OP_GET_EVENT, kNode, 2), 50000);
+    REQUIRE(ev.got);
+    REQUIRE(decode_event(ev).event_type == omgp::EVT_NONE);
+
+    // And the status class is still answered by its own (exhausted, steady-state) step.
+    const Answer again = ask(node, kNode, 3, request_msg(omgp::OP_GET_STATUS, kNode, 3), 60000);
+    REQUIRE(again.got);
+    REQUIRE(again.hdr.opcode == omgp::OP_GET_STATUS);
 }
 
 // --- ParamStep, SlotMapStep, ErrorStep ------------------------------------------------------

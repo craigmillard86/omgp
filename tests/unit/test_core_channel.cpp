@@ -610,7 +610,7 @@ EventStep settled_event(const std::vector<uint8_t>& detail) {
 
 // A module that accepts a switch and never settles (protocol-l3 §3.2's acceptance with no
 // completion) — the fault FR-013 exists for.
-constexpr ChannelStep kNeverSettles{false, 0};
+constexpr ChannelStep kNeverSettles{false, 0, 0};
 
 // The backplane every single-backplane case uses.
 constexpr uint8_t kBp = omgp::ADDR_backplane_min;
@@ -690,7 +690,7 @@ TEST_CASE("AS3: a second select_channel for a node already mid-switch is REFUSED
           "behind the first, and cannot drop the first's outcome") {
     const std::vector<uint8_t> detail{kWanted, 0};
     Rig rig(20);
-    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs}, 1);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     (void)detail;
 
@@ -714,7 +714,7 @@ TEST_CASE("AS3: a second select_channel for a node already mid-switch is REFUSED
 TEST_CASE("AS3: once the first switch has completed, the next select_channel for that node is "
           "accepted again") {
     Rig rig(20);
-    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs}, 1);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     (void)rig.run_until_delivered(LifecycleKind::ChannelSettled, transaction_budget_us());
     REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
@@ -726,7 +726,7 @@ TEST_CASE("AS3: once the first switch has completed, the next select_channel for
 TEST_CASE("AS1/FR-011: the completion is reported once CHANNEL_SETTLED is drained, as "
           "ChannelSettled and not as a generic ModuleEvent") {
     Rig rig(50);
-    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs}, 1);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
     const uint64_t requested_at = rig.now_us();
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
 
@@ -882,7 +882,7 @@ TEST_CASE("AS3/FR-011: a request whose switch was cleared while it waited cannot
     // writes it and for the same reason: the subject here is the RING, and arranging a settle to
     // land inside that window would make the case about the event path's timing instead.
     Rig rig(20);
-    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs}, 1);
+    const uint8_t id = rig.bring_up(kBp, ChannelStep{true, 2u * kUsPerMs, 0}, 1);
     REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
     REQUIRE(Bk::channel_queued(rig.engine()) == 1u);
     Bk::node(rig.engine(), id).switch_outstanding = false;
@@ -1273,4 +1273,144 @@ TEST_CASE("CLAUDE.md rule 5: select_channel() and the per-superframe timeout che
     // The guard would pass vacuously if nothing had happened: this ran the whole path, timeout
     // included.
     REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchTimedOut) == 1u);
+}
+
+// --- Issue #1123: a REFUSED switch is reported at once (ruling 2026-12-20, item 1) -----------
+//
+// docs/OPEN-QUESTIONS.md 2026-12-20 "Maintainer rulings on seven pending entries", item 1,
+// option (c): an ERROR answer to SELECT_CHANNEL (the module refusing the channel, protocol-l3
+// §3.1, or trunk §8's backplane answering ERR_BUSY on its behalf) clears the outstanding switch
+// and is reported AT ONCE as LifecycleKind::ChannelSwitchRefused carrying the error code. These
+// cases replace nothing: no case above asserted the superseded "left outstanding, reported only
+// by the deadline" choice for an ERROR answer. The refusal is scripted with
+// ChannelStep::refuse_code, which answers the SELECT_CHANNEL, and only it, with a real §3.1
+// ERROR frame built by the L3 codecs.
+//
+// The NO-ANSWER path (link failure) is not re-tested here because it does not change: in
+// complete_request() the `!answered` branch returns before the per-kind dispatch that now handles
+// the refusal, so an unanswered SELECT_CHANNEL never reaches it (by construction).
+
+namespace {
+
+// Long enough that "at once" and "at the deadline" are different instants by a wide margin: the
+// refusal must arrive within a transaction budget, the deadline is far further out.
+constexpr uint16_t kRefusalSettleMs = 200;
+
+ChannelStep refusing(uint8_t code) {
+    return ChannelStep{false, 0, code};
+}
+
+} // namespace
+
+TEST_CASE("#1123: an ERROR answer to SELECT_CHANNEL clears the switch WHEN THE TRANSACTION "
+          "CONCLUDES and enqueues exactly one ChannelSwitchRefused naming node, channel and code") {
+    // Both of the ruling's named shapes: the module's own refusal of a channel it does not declare
+    // (ERR_UNKNOWN_TARGET, protocol-l3 §3.1's "unknown param/channel"), and the bridged ERR_BUSY
+    // of trunk §8. On the wire both are one ERROR frame from the backplane's address.
+    const uint8_t code = GENERATE(omgp::ERR_UNKNOWN_TARGET, omgp::ERR_BUSY);
+    CAPTURE(code);
+    Rig rig(kRefusalSettleMs);
+    const uint8_t id = rig.bring_up(kBp, refusing(code));
+    rig.set_drain_each_step(false);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+
+    // Run only until the refusal is ENQUEUED — no callback drained — so the switch's state is read
+    // at the superframe that concluded the transaction, not at some later one.
+    rig.run_until(
+        [&] {
+            return Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchRefused) > 0u;
+        },
+        20u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
+    REQUIRE(!Bk::node(rig.engine(), id).switch_outstanding);
+    // "At once": well inside the declared window, so this cannot be the deadline in disguise.
+    REQUIRE(rig.now_us() < rig.deadline_for(rig.issued_at(id)));
+    REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchRefused) == 1u);
+    REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchTimedOut) == 0u);
+
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchRefused) == 1u);
+    const Delivery d = rig.recorder().first(LifecycleKind::ChannelSwitchRefused);
+    REQUIRE(d.ev.node_id == id);
+    REQUIRE(d.ev.refused_channel == kWanted);
+    REQUIRE(d.ev.refused_error == code);
+    // Not reported as a completion, nor as a module event.
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ModuleEvent, id) == 0u);
+
+    // Exactly one, however long the rig runs on: nothing re-issues the switch (protocol-l3 §3.2
+    // grants no retry) and nothing reports it a second time.
+    rig.set_drain_each_step(true);
+    rig.run_for(10u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchRefused) == 1u);
+    REQUIRE(rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u);
+}
+
+TEST_CASE("#1123: after a refusal, the declared switching window elapsing reports NO "
+          "ChannelSwitchTimedOut for that switch") {
+    const uint8_t code = GENERATE(omgp::ERR_UNKNOWN_TARGET, omgp::ERR_BUSY);
+    CAPTURE(code);
+    Rig rig(kRefusalSettleMs);
+    const uint8_t id = rig.bring_up(kBp, refusing(code));
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchRefused, transaction_budget_us());
+
+    // Past the deadline the issuance armed, by the sweep's full slack: on main this is exactly the
+    // horizon at which FR-013 reported the refused switch as a timeout.
+    const uint64_t deadline = rig.deadline_for(rig.issued_at(id));
+    rig.run_for(deadline - rig.now_us() + timeout_slack_us());
+    REQUIRE(rig.now_us() > deadline);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, id) == 1u);
+}
+
+TEST_CASE("#1123: after a refusal, a new select_channel() for the same node is accepted "
+          "immediately") {
+    const uint8_t code = GENERATE(omgp::ERR_UNKNOWN_TARGET, omgp::ERR_BUSY);
+    CAPTURE(code);
+    Rig rig(kRefusalSettleMs);
+    const uint8_t id = rig.bring_up(kBp, refusing(code));
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    const uint64_t refused_at =
+        rig.run_until_delivered(LifecycleKind::ChannelSwitchRefused, transaction_budget_us());
+
+    // Immediately: no further superframe is run between the delivery and the call, and the clock
+    // still reads the delivery instant — so this is not the deadline having freed the slot.
+    REQUIRE(rig.now_us() == refused_at);
+    REQUIRE(rig.now_us() < rig.deadline_for(rig.issued_at(id)));
+    REQUIRE(rig.engine().select_channel(id, 0) == CoreStatus::Ok);
+    REQUIRE(Bk::channel_queued(rig.engine()) == 1u);
+    REQUIRE(Bk::node(rig.engine(), id).switch_outstanding);
+    REQUIRE(Bk::node(rig.engine(), id).switch_channel == 0u);
+}
+
+TEST_CASE("#1123: a refused switch is not a transport failure — no module health transition") {
+    // The module (or its bridge) ANSWERED: the refusal is a valid L2 response (trunk §8), so the
+    // report must not ride on, or be accompanied by, trunk §7's failure accounting.
+    const uint8_t code = GENERATE(omgp::ERR_UNKNOWN_TARGET, omgp::ERR_BUSY);
+    CAPTURE(code);
+    Rig rig(kRefusalSettleMs);
+    const uint8_t id = rig.bring_up(kBp, refusing(code));
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchRefused, transaction_budget_us());
+    REQUIRE(Bk::node(rig.engine(), id).consecutive_failures == 0u);
+    REQUIRE(!Bk::node(rig.engine(), id).suspect_or_worse);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
+    REQUIRE(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
+}
+
+TEST_CASE("CLAUDE.md rule 5: the refusal path allocates nothing") {
+    Rig rig(kRefusalSettleMs);
+    const uint8_t id = rig.bring_up(kBp, refusing(omgp::ERR_UNKNOWN_TARGET));
+    rig.detach_transcript();
+    rig.set_drain_each_step(false);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    const uint64_t horizon = rig.now_us() + transaction_budget_us();
+    HEAP_FREE_SCOPE({
+        while (rig.now_us() <= horizon) {
+            rig.step_bare();
+        }
+    });
+    // Non-vacuous: the guarded span ran the refusal path itself.
+    REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchRefused) == 1u);
 }

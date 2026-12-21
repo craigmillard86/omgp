@@ -246,8 +246,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // drain_channel_switches() sets it to that superframe's own now_us plus this module's SWITCHING
     // record's settle_ms (FR-012). A switch still outstanding when it elapses is reported as
     // LifecycleKind::ChannelSwitchTimedOut (FR-013, run_superframe()). Consequently an accepted
-    // switch is never reported timed out before the module has been sent it.
-    // Neither outcome is a retry: §3.2 and docs/omgp-spec-v0.7.md §7 give the host no re-issue
+    // switch is never reported timed out before the module has been sent it. A SELECT_CHANNEL
+    // answered with an ERROR instead of the acceptance (the module refusing the channel, or trunk
+    // §8's bridged ERR_BUSY) ends the switch at that answer, reported as
+    // LifecycleKind::ChannelSwitchRefused with the error code (issue #1123; docs/OPEN-QUESTIONS.md
+    // 2026-12-20 rulings, item 1).
+    // No outcome is a retry: §3.2 and docs/omgp-spec-v0.7.md §7 give the host no re-issue
     // policy, and L2's own retry (trunk §7) is for transport failure, which a module that answered
     // and then failed to settle is not.
     //
@@ -381,6 +385,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // still reports events pending. EVT_NONE, an ERROR answer and an undecodable one each
     // deliver nothing and re-queue nothing (CLAUDE.md rule 7).
     void on_event_drain(const link::MasterEvent& ev, uint64_t now_us);
+    // One ANSWERED SELECT_CHANNEL (protocol-l3 §3.2/§3.1, issue #1123). The acceptance (an empty
+    // payload) reports nothing — completion is the drained CHANNEL_SETTLED. An ERROR answer, the
+    // module refusing the channel or trunk §8's bridged ERR_BUSY, clears the node's outstanding
+    // switch and enqueues LifecycleKind::ChannelSwitchRefused with the channel and the error code
+    // (docs/OPEN-QUESTIONS.md 2026-12-20 rulings, item 1, option (c)). An answer that does not
+    // decode, or an ERROR whose detail does not, is evidence of nothing (CLAUDE.md rule 7) and
+    // changes nothing. Never reached for an UNANSWERED one: complete_request() returns first.
+    void on_select_channel_answer(const link::MasterEvent& ev);
 
     // --- event detection and the event flood fault (spec FR-015/FR-026) ---------------------
 
