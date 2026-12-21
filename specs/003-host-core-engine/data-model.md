@@ -190,7 +190,9 @@ struct LifecycleEvent {
 ## 8. Parameter request result (R-10)
 
 ```cpp
-using ParamRequestId = uint8_t;  // opaque; scoped to outstanding requests, reused once delivered
+using ParamRequestId = uint8_t;  // opaque; scoped to outstanding requests, reused once its
+                                 // result is delivered OR once that delivery is refused by the
+                                 // §8a ring
 
 struct ParamResult {
     bool ok;
@@ -199,6 +201,11 @@ struct ParamResult {
                              // link/transaction-level failure — see contracts/core-cpp.md)
 };
 ```
+
+*(Amended 2026-12-21, #1125: maintainer ruling 2026-12-20, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on seven pending entries", item 3 — an id is also released when the §8a ring refuses its
+result's delivery, so the result is lost and the id was never going to come back otherwise. The
+same amendment is recorded at `research.md` R-10.)*
 
 ## 8a. Pending-delivery queues (spec FR-021, R-04 correction)
 
