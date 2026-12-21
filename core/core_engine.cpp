@@ -393,6 +393,13 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
             continue;
         }
         NodeRecord& node = nodes_[idx];
+        if (desc_budget_spent(desc_hold_.node_id, node)) {
+            // protocol-l3 §4: no READ_DESC past the budget. The node has left ReadingDescriptor,
+            // so the item names nothing to read and is dropped like any other stale one.
+            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            desc_held_ = false;
+            continue;
+        }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
             return false; // FR-005: carries over, keeping its place at the head of the queue
         }
@@ -592,6 +599,49 @@ CoreEngine::Resume CoreEngine::retry_stalled_desc(uint64_t now_us) {
     return Resume::Nothing;
 }
 
+bool CoreEngine::desc_budget_spent(uint8_t node_id, NodeRecord& node) {
+    // protocol-l3 §4 "Read budget" (#110 F8): limits.desc_read_attempt_budget READ_DESC requests
+    // per read, and one read per physical attach. Asked only where a READ_DESC is about to be
+    // issued, so B requests that between them complete the descriptor never reach it: the node is
+    // Discovered first.
+    if (node.desc_requests < LIMIT_desc_read_attempt_budget) {
+        return false;
+    }
+    enter_descriptor_unreadable(node_id, node, LifecycleKind::NodeDescriptorUnreadable);
+    return true;
+}
+
+void CoreEngine::enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why) {
+    // protocol-l3 §4: "the node enters a descriptor-unreadable state, is reported, and is not
+    // read again until it is physically re-attached". Not a trunk §7 health state (ruling
+    // 2026-12-20, #1136): the link layer's four states are untouched, and so is this node's
+    // backplane — its §6 status poll and its §7 health carry on. The NODE itself draws no further
+    // trunk traffic, because every module-addressed pass is gated on Discovered, which it never
+    // reached: demand work (issue_demand()), event drains (sweep_one_module_for_events()) and
+    // module liveness (degrade_nodes_behind()) all skip it, exactly as they did while it was
+    // Identifying. Whether trunk §7's "recovers ... on its first valid response" ought to reopen
+    // the read for a node whose answers were VALID but busy is a conflict between that sentence
+    // and §4's "not read again until it is physically re-attached"; it is recorded in
+    // docs/OPEN-QUESTIONS.md (2026-12-21, #161) and is NOT decided here.
+    // Reported once per entry by construction: both callers act only on a node in Identifying or
+    // ReadingDescriptor, and nothing but a new NodeRecord (attach, R-06) ever moves a node out of
+    // this state.
+    DescriptorCacheEntry* entry = find_descriptor(node.module_type, node.desc_len, node.desc_crc);
+    if (entry != nullptr && !entry->complete) {
+        // The read this node was making is abandoned, as on_desc_chunk()'s other aborts abandon
+        // theirs: a node waiting on the same entry falls back to IDENTIFY (resume_desc_read()).
+        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        entry->in_use = false;
+    }
+    node.discovery = DiscoveryState::DescriptorUnreadable;
+    LifecycleEvent ev{};
+    ev.kind = why;
+    ev.node_id = node_id;
+    // The state is set whether or not the report is accepted (§8a drop-newest, counted in
+    // dropped_deliveries_): the defence must not depend on the application having room.
+    (void)enqueue_lifecycle(ev);
+}
+
 CoreEngine::Resume CoreEngine::resume_desc_read(uint8_t node_id, NodeRecord& node,
                                                 uint64_t now_us) {
     DescriptorCacheEntry* entry = find_descriptor(node.module_type, node.desc_len, node.desc_crc);
@@ -602,6 +652,9 @@ CoreEngine::Resume CoreEngine::resume_desc_read(uint8_t node_id, NodeRecord& nod
     if (entry->complete) {
         mark_discovered(node, node_id, *entry);
         return Resume::Nothing;
+    }
+    if (desc_budget_spent(node_id, node)) {
+        return Resume::Nothing; // protocol-l3 §4: DescriptorUnreadable now, nothing issued
     }
     if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
         return Resume::Refused;
@@ -634,6 +687,11 @@ bool CoreEngine::begin_desc_chunk(uint8_t node_id, uint16_t offset, uint64_t now
                        static_cast<uint8_t>(written), TxKind::ReadDesc, now_us)) {
         return false;
     }
+    // protocol-l3 §4: one READ_DESC request charged against this attach's budget, per
+    // begin_request(). link::Master's retries of the same seq happen below that call and never
+    // come back through here (trunk §7; "trunk §7: an L2 retry of an already-begun transaction
+    // adds no further transcript line" in test_core_discovery.cpp), so they are not charged.
+    ++nodes_[idx].desc_requests;
     demand_issued_ = true;
     return true;
 }
@@ -2069,6 +2127,16 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
     if (l3::decode_identify_resp(payload.data, payload.len, resp) != l3::Status::Ok) {
         return;
     }
+    // protocol-l3 §4: "A desc_crc that changes without a re-insertion is itself a fault signal,
+    // not a cue to re-read." The first IDENTIFY answer of this attach records it; a different
+    // one later, with the record never reset between (R-06: only an attach or a detach resets
+    // it), is that signal. No read is scheduled for the new one.
+    if (node.attach_crc_known && resp.desc_crc != node.attach_crc) {
+        enter_descriptor_unreadable(tx_node_, node, LifecycleKind::NodeDescriptorChanged);
+        return;
+    }
+    node.attach_crc_known = true;
+    node.attach_crc = resp.desc_crc;
     // spec FR-006: module type, descriptor length and descriptor CRC learned here.
     node.module_type = resp.module_type;
     node.desc_len = resp.desc_len;
@@ -2162,10 +2230,20 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         node.desc_stalled_superframe = superframe_;
         return;
     }
-    // protocol-l3 §3.1: the response carries its own offset. A chunk that does not continue the
-    // reassembly exactly where it left off is DROPPED rather than written somewhere else in the
-    // blob — a node answering an offset it was not asked for must not be able to scatter bytes
-    // through another module's cached descriptor (CLAUDE.md rule 7).
+    // protocol-l3 §3.1 READ_DESC response rule (#110 F8, #161): "a READ_DESC response MUST carry
+    // the requested offset ... A violation ... is a module fault, not a retry condition." The
+    // read is ABANDONED and the node goes back to IDENTIFY, as for the zero-length and
+    // over-long answers below; the requests it spent stay spent against §4's budget.
+    if (resp.offset != tx_offset_) {
+        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        entry->in_use = false;
+        node.discovery = DiscoveryState::Identifying;
+        return;
+    }
+    // The answer DID echo what was asked, but the reassembly has moved on since (a second
+    // reader resumed the same entry: the recovery sweep). Not a module fault, so the old rule
+    // stands: the chunk is DROPPED rather than written somewhere else in the blob, so no answer
+    // can scatter bytes through a cached descriptor (CLAUDE.md rule 7).
     if (resp.offset != entry->received) {
         node.desc_stalled_superframe = superframe_; // no progress: one attempt per superframe
         DescChunkItem again{};

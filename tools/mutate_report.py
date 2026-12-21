@@ -72,6 +72,16 @@ Policy (tools/mutate.cfg [policy] — T3 constants, never relaxed to get green):
     justifications, the malformed-label check below runs on every changed line before this
     exemption can return 0 — the exemption is from the blind-spot rule, never from the policy
     syntax.
+  * "No Mull report FILE at all" is the same tool-failure signal one step earlier, and it has
+    the same exception. With Mull's line filter on (mutate.sh's gitDiffRef, the default for a
+    modified in-scope source) a diff no mutant can sit on leaves the runner nothing to run, so
+    it prints "No mutants found" and writes no report — the state a comment-only change
+    actually arrives in, which made the exemption above unreachable on the path that produces
+    it (#1151, CI run 50700274196). --no-mutant-dirs is mutate.sh's disclosure that the runner
+    DID execute and said so for a given scope dir; given it for every changed dir, the
+    zero-mutant rules above decide the run instead. Without it, or for a dir it does not
+    name, or in trend mode (where there is no line filter to empty and no exemption to
+    reach), an empty report set is the blind spot it always was.
 
 Every claim here is about the current report: "labelled" means a label was found on the
 reported line, nothing more. The label's justification is reviewed by humans in the PR.
@@ -167,6 +177,17 @@ def main(argv=None) -> int:
     ap.add_argument("--source-ext", required=True,
                     help="space-separated source extensions (tools/mutate.cfg source_ext, passed by mutate.sh)")
     ap.add_argument("--ref", default="", help="diff ref; empty = whole-tree trend mode")
+    ap.add_argument("--no-mutant-dirs", default="",
+                    help="space-separated scope dirs whose OWN oracle binary ran under the "
+                         "runner and reported 'No mutants found' (tools/mutate.sh). With Mull's "
+                         "line filter on, a diff no mutant can sit on leaves the runner nothing "
+                         "to run and so no report FILE at all; this says the runner executed, "
+                         "which is what separates that from the did-not-execute blind spot. Per "
+                         "dir, never a count: a test_<dir>_* binary need not link a sibling "
+                         "dir's objects, so one dir's 'No mutants found' is no evidence about "
+                         "another's. Lets nothing past on its own — the zero-mutant rules still "
+                         "decide, and still fail closed on a changed line that is neither blank "
+                         "nor a // comment")
     # Provenance of a test-derived attestation (#146, ruling docs/OPEN-QUESTIONS.md
     # 2026-09-14): mutate.sh passes these when the diff changed a dir's unit tests and no
     # source, so report.json records where the run came from instead of looking like an
@@ -468,8 +489,28 @@ def main(argv=None) -> int:
     out.write_text(json.dumps(report, indent=2) + "\n")
 
     if not reports:
-        print("mutation: no Mull reports produced — failing (blind spot: the runner did not execute)")
-        return 1
+        # "No report file" has two causes and they are not the same finding. Either the runner
+        # never executed — the blind spot this rule was written for — or it executed and Mull's
+        # line filter left it no mutant to run, which is what a comment-only diff to a MODIFIED
+        # in-scope source produces: "No mutants found", and Mull writes no Elements report at
+        # all. Only the second is let through here, and only on the caller's disclosure that the
+        # runner spoke for every CHANGED dir (--no-mutant-dirs). Until #1151 the rule could not
+        # tell them apart and fired first, which made the comment-only exemption below
+        # unreachable on the one path that produces it: CI run 50700274196 failed a diff whose
+        # only in-scope change was comment text in core/core_engine.cpp, with the exemption
+        # sitting two rules further down. Letting the disclosure past this rule is NOT letting it
+        # past the gate: what decides the run is the zero-mutant block below, which still fails
+        # closed on any changed file that is neither comment-only nor
+        # `mutation-exempt(no-body)` — with the malformed-label rule, as always, reached first.
+        ran_dirs = set(args.no_mutant_dirs.split())
+        changed_dirs = {rel.split("/", 1)[0] for rel in ranges} if diff_mode else set()
+        if not changed_dirs or not changed_dirs <= ran_dirs:
+            print("mutation: no Mull reports produced — failing (blind spot: the runner did not execute)")
+            return 1
+        print("mutation: no Mull report file, and the runner reported 'No mutants found' for "
+              + ", ".join(f"{d}/" for d in sorted(changed_dirs))
+              + " — it executed, so the zero-mutant rules below decide this run, not the "
+                "did-not-execute blind spot")
     if malformed:
         # Before the count-based rules: a malformed label is a policy syntax error in every
         # mode and at every count, including the zero-mutant exemptions just below.

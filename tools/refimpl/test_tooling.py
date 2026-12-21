@@ -296,8 +296,12 @@ def shared_clone(tmp_path, rel_path, content):
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(clone)], check=True)
     subprocess.run(["git", "checkout", "-q", "HEAD"], cwd=clone, check=True)
-    # The script under test is the working-tree one, not whatever HEAD has committed.
-    for rel in ("tools/mutate.sh", "tools/mutate.cfg", "CMakeLists.txt"):
+    # The script under test is the working-tree one, not whatever HEAD has committed — and that
+    # has to include everything mutate.sh shells out to, or an end-to-end case exercises the
+    # working tree's shell against HEAD's reporter and its verdict says nothing about the diff
+    # under review.
+    for rel in ("tools/mutate.sh", "tools/mutate.cfg", "tools/mutate_ranges.py",
+                "tools/mutate_report.py", "CMakeLists.txt"):
         (clone / rel).write_text((ROOT / rel).read_text())
     p = clone / rel_path
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -627,11 +631,19 @@ def test_mutate_attested_dir_with_no_source_fails_closed_inside_a_union(tmp_path
 
 def test_mutate_attestation_scope_is_the_union_of_the_changed_tests_dirs(tmp_path):
     """Nothing bounds an attestation to one directory: a diff touching both dirs' unit tests
-    attests both. This is the reachable MAXIMUM, and the number `deep-verify`'s 45-minute
-    budget has to hold — the #146 estimate reasoned about link/ alone (7 of 17 binaries),
-    which red-team round 1 on #593 showed is not the worst case. The wall clock itself stays
-    unmeasured here (Mull is absent; see docs/OPEN-QUESTIONS.md 2026-09-15): what this case
-    pins is the SIZE the measurement has to be taken at, not the time."""
+    attests both, and its oracle is every unit binary of BOTH dirs — the #146 estimate reasoned
+    about link/ alone (7 of 17 binaries), which red-team round 1 on #593 showed is not the worst
+    case. The wall clock itself stays unmeasured here (Mull is absent; see
+    docs/OPEN-QUESTIONS.md 2026-09-15): what this case pins is the SIZE of a two-dir
+    attestation, not the time.
+
+    Amended 2026-12-21 (#161, maintainer-approved): this docstring called the l3+link union
+    "the reachable MAXIMUM" and the last assertion pinned it as a majority of the tree's unit
+    binaries. Both were facts about the tree's contents, not about mutate.sh, and core/ has
+    since outgrown them: with test_core_descriptor_read core/ alone has more unit binaries than
+    l3/ and link/ together, so a core/-only test diff is the larger attestation (the one that
+    ran past deep-verify's 45-minute budget on PR #1151). The assertion now pins the oracle to
+    exactly the two dirs' binaries, which is the property this case is about."""
     clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
     _commit(clone, "tests/unit/test_l3_payload.cpp", TEST_EDIT)
     rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~2", "--dry-run")
@@ -642,8 +654,9 @@ def test_mutate_attestation_scope_is_the_union_of_the_changed_tests_dirs(tmp_pat
     oracle = oracle_line(out)
     assert set(oracle) <= unit_binaries(), oracle
     assert {b.split("_")[1] for b in oracle} == {"l3", "link"}, oracle
-    # Against the whole tree it contrasts itself with: the majority of the binaries, not 7/17.
-    assert len(oracle) > len(unit_binaries()) / 2, (len(oracle), len(unit_binaries()))
+    # Every unit binary of both dirs, and nothing else — not one dir's worth (the #146 7/17).
+    both = {b for b in unit_binaries() if b.split("_")[1] in ("l3", "link")}
+    assert set(oracle) == both, (sorted(oracle), sorted(both))
 
 
 def test_mutate_attestation_gates_on_a_broken_run_never_on_its_findings(tmp_path):
@@ -956,17 +969,7 @@ def test_mutate_attestation_is_handed_to_the_reporter_end_to_end(tmp_path):
     assert "tests/unit/test_link_master.cpp" in changed, changed
     assert not [f for f in changed if f.split("/")[0] in ("l3", "link", "core")], changed
 
-    shim = tmp_path / "shim"
-    shim.mkdir()
-    (shim / "cmake").write_text(_CMAKE_SHIM)
-    (shim / "clang++").write_text('#!/usr/bin/env bash\necho "clang version 18.1.8"\nexit 0\n')
-    (shim / "mull-runner").write_text(_MULL_SHIM)
-    for tool in ("cmake", "clang++", "mull-runner"):
-        (shim / tool).chmod(0o755)
-    (shim / "mull-ir-frontend").write_text("not a real plugin; mutate.sh only tests -f\n")
-
-    env = {"PATH": f"{shim}:{os.environ['PATH']}", "OMGP_CLANG_MAJOR": "18",
-           "MULL_RUNNER": str(shim / "mull-runner"), "MULL_PLUGIN": str(shim / "mull-ir-frontend"),
+    env = {**_mull_shim_env(tmp_path, _MULL_SHIM),
            "MULL_SHIM_TARGET": "test_link_master", "MULL_SHIM_FILE": PROBE_REL,
            "MULL_SHIM_LINE": str(PROBE_MUTANT_LINE)}
     rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--require",
@@ -1037,6 +1040,102 @@ def test_mutate_reports_the_instrumented_builds_own_output_when_the_build_fails(
     # that produced no binary.
     assert "mutation: PASS" not in out, out
     assert not (clone / "build" / "mutate" / "report.json").exists(), out
+
+
+# --- tools/mutate.sh: a comment-only change to a source in scope, end to end --------------------
+# Observed on PR #1151, CI run 50700274196 (branch task/1126): the only in-scope change was
+# comment text in core/core_engine.cpp, and deep-verify-mutate went red with
+#   mutation: no Mull reports produced — failing (blind spot: the runner did not execute)
+# having run every oracle binary and had each of them print "No mutants found". With Mull's line
+# filter ON (gitDiffRef, the default for a MODIFIED in-scope source) a comment-only diff leaves
+# the runner zero mutants, so it writes no Elements report at all — and mutate_report.py's
+# `if not reports` rule fired ahead of the comment-only exemption that
+# docs/OPEN-QUESTIONS.md 2026-09-14 put there for exactly this diff shape, making that exemption
+# unreachable on the one path that produces it.
+#
+# The second half of that run is why this case asserts the early stop too: with the gate probe
+# unable to return 0, the loop ran every binary, and the two slowest (test_core_events,
+# test_core_lifecycle) each hit Mull's 20 s --timeout in the warmup run and reported
+# "Original test failed (warmup run)" — 20.1 s and 20.1 s against tools/mutate.cfg's
+# timeout_ms = 20000. Nothing was at stake in those runs: the mutant set was empty.
+_MULL_SHIM_NO_MUTANTS = r"""#!/usr/bin/env bash
+# Stand-in for mull-runner on a diff whose changed lines hold no mutant: Mull prints
+# "No mutants found", writes NO report file, and exits non-zero (its exit status is never the
+# signal mutate.sh reads). Every oracle binary gets the same answer, as on run 50700274196.
+echo "No mutants found"
+exit 1
+"""
+
+ZZ_PROBE_SRC = "int zz_probe(int a) {\n    if (a >= 4)\n        return 1;\n    return 0;\n}\n"
+
+
+def _mull_shim_env(tmp_path, runner_body):
+    """cmake/clang++/mull-runner shims on PATH (Mull is absent here and in CI's native job)."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "cmake").write_text(_CMAKE_SHIM)
+    (shim / "clang++").write_text('#!/usr/bin/env bash\necho "clang version 18.1.8"\nexit 0\n')
+    (shim / "mull-runner").write_text(runner_body)
+    for tool in ("cmake", "clang++", "mull-runner"):
+        (shim / tool).chmod(0o755)
+    (shim / "mull-ir-frontend").write_text("not a real plugin; mutate.sh only tests -f\n")
+    return {"PATH": f"{shim}:{os.environ['PATH']}", "OMGP_CLANG_MAJOR": "18",
+            "MULL_RUNNER": str(shim / "mull-runner"), "MULL_PLUGIN": str(shim / "mull-ir-frontend")}
+
+
+def test_mutate_comment_only_source_change_passes_with_no_report_file(tmp_path):
+    """The run 50700274196 shape, end to end through the real mutate.sh and mutate_report.py:
+    a MODIFIED in-scope source whose diff adds one `//` comment and deletes nothing, with every
+    oracle binary reporting "No mutants found" and writing no report. It must PASS, naming the
+    structural reason — and it must stop at the first oracle binary, because no later one can
+    put a mutant on a line that holds none."""
+    clone = shared_clone(tmp_path, "link/zz_probe.cpp", ZZ_PROBE_SRC)
+    _commit(clone, "link/zz_probe.cpp",
+            "// a comment-only amendment: the diff shape that reddened PR #1151\n" + ZZ_PROBE_SRC)
+    # The in-scope half of the diff is that one file, MODIFIED — an added file would take the
+    # line-filter-OFF path and never reach the state under test. (The diff also carries the
+    # working-tree tools/ scripts shared_clone copies in; none of them is under a scope dir.)
+    changed = subprocess.run(["git", "diff", "--name-only", "HEAD~1"], cwd=clone,
+                             capture_output=True, text=True, check=True).stdout.split()
+    assert [f for f in changed if f.split("/")[0] in ("l3", "link", "core")] == \
+        ["link/zz_probe.cpp"], changed
+    added = subprocess.run(["git", "diff", "--name-only", "--diff-filter=A", "HEAD~1"], cwd=clone,
+                           capture_output=True, text=True, check=True).stdout.split()
+    assert "link/zz_probe.cpp" not in added, added
+
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_NO_MUTANTS)
+    rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--require",
+                     env_overrides=env, timeout=300)
+    assert rc == 0, out
+    assert "mutation: PASS" in out, out
+    # The line filter is ON — that is what leaves the runner nothing to run, and it is the
+    # precondition for everything this case asserts.
+    assert "line filter ON" in out, out
+    assert "no Mull reports produced" not in out, out
+    assert "link/zz_probe.cpp: no mutants — every line the diff added or deleted there is " \
+           "blank or a // comment" in out, out
+    # The early stop: one binary ran, the rest were skipped with the reason named.
+    ran = [l for l in out.splitlines() if re.match(r"mutation: test_link_\w+: No mutants found", l)]
+    assert len(ran) == 1, out
+    assert "gate already satisfied by" in out, out
+    doc = json.loads((clone / "build" / "mutate" / "report.json").read_text())
+    assert doc["mutants_total"] == 0 and doc["unlabelled"] == 0, doc
+
+
+def test_mutate_code_change_with_no_report_file_still_fails_closed(tmp_path):
+    """The discriminating control for the case above, differing in ONE thing: the diff changes a
+    line of CODE. "No mutants found" from every binary is then the blind spot the rule exists to
+    catch — instrumentation that never reached mutable code — and the run must still fail with
+    no report file, whatever the runner disclosed about having executed."""
+    clone = shared_clone(tmp_path, "link/zz_probe.cpp", ZZ_PROBE_SRC)
+    _commit(clone, "link/zz_probe.cpp", ZZ_PROBE_SRC.replace("a >= 4", "a >= 5"))
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_NO_MUTANTS)
+    rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--require",
+                     env_overrides=env, timeout=300)
+    assert rc == 1, out
+    assert "mutation: FAIL" in out, out
+    assert "blind spot" in out and "link/zz_probe.cpp" in out, out
+    assert "blank or a // comment" not in out, out
 
 
 # --- tools/mutate_report.py: the triage gate on synthetic Elements reports --------------------
@@ -1215,6 +1314,87 @@ def test_report_deletion_only_change_is_not_exempted(tmp_path):
     assert rc == 1, out
     assert "blind spot" in out and "l3/x.cpp" in out, out
     assert "blank or a // comment" not in out, out   # never a reason about lines nobody read
+
+
+def _no_reports(tmp_path, ranges):
+    """The state a comment-only diff actually leaves behind: in-scope ranges, and an EMPTY
+    report directory — Mull's line filter left the runner no mutant, so it wrote no report."""
+    root, reports = _setup(tmp_path, SRC, MUTANTS, ranges)
+    for f in reports.glob("*.json"):
+        f.unlink()
+    return root, reports
+
+
+def test_report_comment_only_diff_with_no_report_file_is_not_a_blind_spot(tmp_path):
+    """The exemption above was unreachable on the path that produces it. Every case for it so
+    far handed the reporter a report file holding out-of-scope mutants, but with Mull's line
+    filter ON (tools/mutate.sh gitDiffRef, the default for a modified in-scope source) a
+    comment-only diff leaves the runner ZERO mutants: it prints "No mutants found" and writes no
+    Elements report at all. `if not reports` then fired first and named the did-not-execute
+    blind spot for a run that did execute — PR #1151, CI run 50700274196, whose only in-scope
+    change was comment text in core/core_engine.cpp. mutate.sh now hands over the scope dirs
+    whose own oracle binary ran and said so; the zero-mutant rules decide from there."""
+    root, reports = _no_reports(tmp_path, {"l3/x.cpp": [[6, 6]]})      # line 6: a comment
+    rc, out, doc = _report(tmp_path, root, reports, "--ref", "origin/main",
+                           "--no-mutant-dirs", "l3")
+    assert rc == 0, out
+    assert "no Mull reports produced" not in out, out
+    assert "blank or a // comment" in out and "not a blind spot" in out, out
+    assert doc["mutants_total"] == 0 and doc["unlabelled"] == 0, doc
+
+
+def test_report_no_report_file_is_the_blind_spot_unless_the_runner_said_otherwise(tmp_path):
+    """Three controls on the case above; without them its exit 0 would be evidence for nothing.
+    (a) the same comment-only diff with no --no-mutant-dirs — nobody said the runner ran, so an
+        empty report set is the blind spot it has always been;
+    (b) --no-mutant-dirs naming a dir this diff did not change — a test_l3_* binary need not
+        link core/'s objects, so one dir's "No mutants found" says nothing about another's
+        mutants, and the flag must cover every CHANGED dir or cover nothing;
+    (c) the disclosure plus a changed line of CODE — zero mutants on a line that is neither
+        blank nor a `//` comment is the instrumentation blind spot, disclosed runner or not."""
+    root, reports = _no_reports(tmp_path, {"l3/x.cpp": [[6, 6]]})
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main")
+    assert rc == 1 and "no Mull reports produced" in out and "blind spot" in out, out
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main",
+                         "--no-mutant-dirs", "core")
+    assert rc == 1 and "no Mull reports produced" in out, out
+    # Line 3 (`return 1;`) is code; line 6 is a comment. One code line is enough to fail closed.
+    root, reports = _no_reports(tmp_path, {"l3/x.cpp": [[3, 3], [6, 6]]})
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main",
+                         "--no-mutant-dirs", "l3")
+    assert rc == 1, out
+    assert "instrumentation is not reaching the code" in out and "l3/x.cpp" in out, out
+
+
+def test_report_no_report_file_in_trend_mode_is_always_the_blind_spot(tmp_path):
+    """A whole-tree run has no changed-line filter for Mull to empty, so "the runner found no
+    mutants" there IS the instrumentation blind spot — the disclosure must not travel to a mode
+    that has no comment-only exemption to reach. Same for an attestation, which is trend mode
+    over whole dirs (docs/OPEN-QUESTIONS.md 2026-09-14): a run that did not happen still fails
+    closed there, and this is one of the ways it can fail to happen (#146)."""
+    root, reports = _no_reports(tmp_path, {})
+    rc, out, _ = _report(tmp_path, root, reports, "--no-mutant-dirs", "l3")
+    assert rc == 1 and "no Mull reports produced" in out, out
+    rc, out, _ = _report(tmp_path, root, reports, "--no-mutant-dirs", "l3",
+                         "--attest-ref", "origin/main",
+                         "--attest-tests", "tests/unit/test_l3_payload.cpp", "--attest-dirs", "l3")
+    assert rc == 1 and "no Mull reports produced" in out, out
+
+
+def test_report_comment_only_exemption_without_reports_still_reads_the_labels(tmp_path):
+    """The exemption is from the blind-spot rule, never from the policy syntax — and that has to
+    hold on the empty-report path too, which is exactly the path a PR rewriting `mutant-ok`
+    justifications takes. A malformed label on the changed comment line fails the run with no
+    report file in sight."""
+    src = list(SRC)
+    src[5] = "    // mutant-ok(whatever): not a category"
+    root, reports = _setup(tmp_path, src, MUTANTS, {"l3/x.cpp": [[6, 6]]})
+    for f in reports.glob("*.json"):
+        f.unlink()
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main",
+                         "--no-mutant-dirs", "l3")
+    assert rc == 1, out
+    assert "unknown label category 'whatever'" in out, out
 
 
 def test_report_backslash_continued_comment_line_is_not_exempted(tmp_path):

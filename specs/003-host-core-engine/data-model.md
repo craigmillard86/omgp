@@ -22,7 +22,10 @@ literals. `research.md` decisions are cited as `R-NN`.
 ## 2. Discovery state (per module)
 
 ```cpp
-enum class DiscoveryState : uint8_t { Undiscovered, Identifying, ReadingDescriptor, Discovered };
+enum class DiscoveryState : uint8_t {
+    Undiscovered, Identifying, ReadingDescriptor, Discovered,
+    DescriptorUnreadable, // #161 amendment, below
+};
 ```
 
 `Undiscovered`: node id assigned (R-06), nothing read yet. `Identifying`: `IDENTIFY` in flight
@@ -30,6 +33,22 @@ or its result (MODEL_ID + CRC) known but not yet checked against the descriptor 
 `ReadingDescriptor`: cache miss; `READ_DESC` chunks (R-09) in flight, `bytes_received <
 desc_len`. `Discovered`: descriptor known (fresh read or cache hit, SC-004), channel/parameter
 operations and status polling begin.
+
+*(Amended 2026-12-21, #161; protocol-l3 §3.1 READ_DESC response rule and §4 "Read budget",
+#110 F8.)* `DescriptorUnreadable`: the node spent `LIMIT_desc_read_attempt_budget` `READ_DESC`
+requests on this attach without completing its descriptor, or an `IDENTIFY` answered a
+`desc_crc` different from the first one of this attach. No further `IDENTIFY` or `READ_DESC` is
+sent until the slot is vacated and re-occupied (R-06 resets the record). A `READ_DESC` answer that
+does not echo the requested offset, or is empty while bytes remain, abandons the read (back to
+`Identifying`); every request still counts against the budget. It is a host-side condition in the
+2026-12-20 sense (#1136), not a fifth link health state: the link layer's four states are
+untouched, and the node's backplane keeps its trunk §6 status poll and its §7 health. The node
+itself draws no further trunk traffic, because every module-addressed pass is gated on
+`Discovered` and it never reached it — the same silence it had while `Identifying`, now terminal
+for this attach. Whether trunk §7's "recovers … on its first valid response" ought to reopen the
+read for a node whose `READ_DESC` answers were *valid but busy* (trunk §8's mandated `ERR_BUSY`)
+is a conflict between that sentence and §4's "not read again until it is physically re-attached";
+it is recorded in `docs/OPEN-QUESTIONS.md` (2026-12-21, #161) and is not decided here.
 
 ## 3. Node record (module)
 
@@ -183,6 +202,12 @@ enum class LifecycleKind : uint8_t {
                                                              // bridged ERR_BUSY) clears the
                                                              // outstanding switch and is reported
                                                              // at once, carrying the error code
+    // (NodeIdPoolExhausted: core_types.hpp, recorded in OPEN-QUESTIONS 2026-09-28.)
+    NodeDescriptorUnreadable, NodeDescriptorChanged,        // #161 (amended 2026-12-21): a node
+                                                             // entered DescriptorUnreadable (§2),
+                                                             // budget spent / desc_crc changed
+                                                             // without re-insertion; once per
+                                                             // entry
 };
 
 struct LifecycleEvent {
