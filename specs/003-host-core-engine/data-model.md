@@ -80,6 +80,8 @@ struct NodeRecord {
     uint64_t last_measured_duration_us = 0;  // 0 = never measured; seeded conservatively on use
     uint8_t consecutive_overrun_superframes = 0;
     bool demoted = false;             // demand items drop to the back of their FIFO (R-07)
+    // trunk §7 ERR_BUSY budget (#157, amended 2026-12-21): see BusyState below.
+    BusyState busy{};
 };
 ```
 
@@ -89,6 +91,47 @@ state is SUSPECT/OFFLINE or the trunk is `bus_fault()` (R-03), independent of
 backplane's own forwarded notice. `event_faulted` and `demoted` are independent flags: a
 flooding node is not necessarily an expensive one, and vice versa; each has its own lifecycle
 report (§7).
+
+`BusyState` (#157, amended 2026-12-21; trunk §7, values ruled 2026-12-20 #1128): per node id,
+busy answers are counted per request, where the same request is the same opcode and payload
+(ruling 2026-12-21). It is held by `NodeRecord` for a module and by `BackplaneRecord` for a
+backplane's own requests:
+
+```cpp
+struct BusyRequestCount { bool used; uint8_t opcode; uint8_t payload_len;
+                          uint16_t payload_crc; uint8_t count; };
+inline constexpr size_t kBusyRequestSlots = 4;   // assumed sufficient; lowest count gives way
+struct BusyState {
+    BusyRequestCount requests[kBusyRequestSlots] = {};
+    bool backoff = false;     // backed off: no host-initiated request is issued to the node
+    bool exhausted = false;   // a budget was spent and no valid answer has come since
+    uint32_t interval_us = 0; // TRUNK_busy_backoff_base_ms, doubling, capped at the ceiling
+    uint64_t until_us = 0;    // back-off holds while now < until_us
+};
+```
+
+Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21). *Valid*
+means an L3 message can be made of the answer at all: a buffer shorter than a header, a
+`payload_len` that does not match the frame, or an `OP_ERROR` with no body to hold an error code
+resets nothing and ends no back-off, and is scored as neither a valid response nor a failed
+transaction for health — trunk §6/§7 key recovery on a "valid response" and §7's failed-transaction
+list is closed (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21, option (a), ruling
+pending).
+
+Narrower than "the codecs accept it", deliberately (red team round 2; the second 2026-12-21 entry).
+`l3::decode_error_resp()` is closed over the generated `ERROR_CODES` table and caps the detail at
+`limits.error_detail_max`, so it is not the oracle here. Three shapes are therefore **valid answers**
+that reset the state or, for `ERR_BUSY`, count against the budget:
+
+- an answer carrying an **opcode** this build does not know (CLAUDE.md rule 7);
+- an `ERROR` carrying an **error code** this build does not allocate — a future code, ignored as
+  such, not evidence that the node failed to answer;
+- an `ERROR` whose **detail** runs past `limits.error_detail_max` — including an `ERR_BUSY`, which
+  is counted exactly as a bare one is, so the §7 bound cannot be evaded by appending bytes.
+
+protocol-l3 §3.1 puts the error code in byte 0 of the body, so that one byte — read only after its
+length is checked — settles both questions the accounting asks: did the node answer, and did it say
+busy.
 
 ## 4. Backplane record
 
@@ -114,6 +157,8 @@ struct BackplaneRecord {
     bool demoted = false;   // demotes only this backplane's MODULES' demand-item priority
                              // (R-07); the backplane's own status poll (FR-002) and the
                              // enrolment probe (FR-003) are never affected — see FR-028
+    BusyState busy{};       // #157 (amended 2026-12-21): the backplane's OWN requests' ERR_BUSY
+                             // budget (§3); a bridged busy charges the module, not this
 };
 ```
 
@@ -208,6 +253,13 @@ enum class LifecycleKind : uint8_t {
                                                              // budget spent / desc_crc changed
                                                              // without re-insertion; once per
                                                              // entry
+    NodeBusyBackoff, NodeBusyBackoffCleared,                // #157 (amended 2026-12-21): trunk
+                                                             // §7 — a node's ERR_BUSY budget
+                                                             // was spent and it is backed off /
+                                                             // a valid non-busy answer ended the
+                                                             // back-off; once per episode.
+                                                             // node_id: module id, or the
+                                                             // backplane's trunk address
 };
 
 struct LifecycleEvent {

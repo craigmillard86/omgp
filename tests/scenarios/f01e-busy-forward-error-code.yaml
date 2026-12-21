@@ -1,0 +1,63 @@
+# Scenario: a node answers with an ERROR code this build does not allocate (#157; red team round 2
+# on PR #1228, finding 1; CLAUDE.md rule 7).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f01b-busy-forever.yaml and
+# f01c-busy-with-garbage.yaml say of themselves: tests/scenarios/ has no runner on main —
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner — so this file is checked for SHAPE only. The same outcomes are
+# pinned today by the two "a code this build does not allocate" cases, and their ERR_INTERNAL
+# CONTROL, in tests/unit/test_core_busy_budget.cpp — the first two red before this fix, the control
+# green before and after. The `inject:`/`override:` keys name virtual-backplane behaviours F4 does
+# not have yet.
+#
+# Verifies (once the runner exists): forward compatibility of the ERROR code space. bp1 is driven to
+# SUSPECT by TRUNK_suspect_after_failures silent polls, then answers every poll promptly with a
+# well-formed OP_ERROR whose code is 0x07 — the first value above the generated ERROR_CODES table,
+# i.e. what a future revision of protocol/omgp-protocol.yaml's open-ended error_codes: map assigns.
+# CLAUDE.md rule 7 ignores an unknown code rather than treating it as "no answer", and trunk §7 line
+# 82 recovers a node "on its first valid response" while its failed-transaction list stays closed to
+# a timeout, a CRC failure and an exhausted busy budget. So bp1 returns to ENROLLED on the first such
+# answer and never reaches OFFLINE. Before the fix the strict error-body codec decided validity, so
+# this answer was scored as neither: bp1 stayed SUSPECT through every answered poll and went OFFLINE
+# at the dwell — a regression against main, where the health result was unconditional.
+#
+# The last three steps are the CONTROL that makes this non-vacuous: bp2 sends the byte-identical
+# frame with an ALLOCATED code (ERR_INTERNAL, 0x06) and recovers too. One payload byte apart, and
+# before the fix the two behaved differently; if the fix had been vacuous — if both codes were
+# already being accepted, or both still rejected — one of the two halves would read the same way.
+name: f01e-busy-forward-error-code
+requirement: "#157 (trunk §7 recovery; CLAUDE.md rule 7; red team round 2 on PR #1228, finding 1)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment settles
+  - expect: {node: bp1, state: ENROLLED}
+  # Three silent polls: trunk §7 declares SUSPECT on TRUNK_suspect_after_failures consecutive ones.
+  - inject: {source: bp1, answer: silence, count: 3}
+  - advance_ms: 50
+  - expect: {node: bp1, state: SUSPECT}
+  # From here on bp1 answers every poll with a structurally perfect ERROR carrying code 0x07.
+  - override: {source: bp1, answer: error, error_code: 0x07}
+  - advance_ms: 50
+  - expect: {node: bp1, state: ENROLLED}
+  # No busy count was ever opened by it, so there is nothing to back off or clear.
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF, count: 0}
+  # And the SUSPECT dwell never runs out, because the node keeps answering.
+  - advance_ms: 5000
+  - expect: {node: bp1, state: ENROLLED}
+  # CONTROL: the same shape with an ALLOCATED code behaves identically.
+  - inject: {source: bp2, answer: silence, count: 3}
+  - advance_ms: 50
+  - expect: {node: bp2, state: SUSPECT}
+  - override: {source: bp2, answer: error, error_code: 0x06}   # ERR_INTERNAL
+  - advance_ms: 50
+  - expect: {node: bp2, state: ENROLLED}

@@ -1750,7 +1750,17 @@ TEST_CASE("AS3: a stalled READ_DESC is still retried while another slot never an
 
     const size_t reads_before = rig.transcript().count(omgp::OP_READ_DESC);
     const size_t identifies_before = rig.transcript().count(omgp::OP_IDENTIFY);
-    rig.run_to_superframe(rig.transcript().last_superframe() + kSettleSuperframes, byte_us());
+    // Amended for #157: the busy module is now BACKED OFF (trunk §7's ERR_BUSY budget) for up to
+    // TRUNK_busy_backoff_ceiling_ms at a time, so a window of kSettleSuperframes alone can fall
+    // wholly inside one back-off interval. The window is lengthened by one ceiling's worth of
+    // superframes; the assertions below are unchanged — the refused read is still retried, at
+    // the back-off's pace rather than every superframe.
+    const uint32_t ceiling_superframes =
+        static_cast<uint32_t>((static_cast<uint64_t>(omgp::TRUNK_busy_backoff_ceiling_ms) * 1000u) /
+                              omgp::TRUNK_T_poll_us);
+    rig.run_to_superframe(rig.transcript().last_superframe() + kSettleSuperframes +
+                              ceiling_superframes + 1u,
+                          byte_us());
 
     // AS3 in both directions, over the SAME stretch of superframes: the refused read keeps being
     // attempted, and the unidentified slot keeps being asked. Neither fault silences the other.

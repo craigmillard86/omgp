@@ -247,6 +247,9 @@ bool CoreEngine::issue_next(uint64_t now_us) {
             if (!health_.poll_due(addr, now_us)) {
                 continue;
             }
+            if (busy_backoff_holds(addr, now_us)) {
+                continue; // trunk §7 (#157): backed off; polled again once the interval ends
+            }
             const bool slot_map = (superframe_ & 1u) != 0u;
             // F3 obligation 2: exactly once per poll ACTUALLY issued. Called before begin()
             // because begin() cannot fail for a well-formed request to a trunk address — and if
@@ -545,6 +548,9 @@ CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
             node.discovery != DiscoveryState::Identifying) {
             continue;
         }
+        if (busy_backoff_holds(id, now_us)) {
+            continue; // trunk §7 (#157): backed off
+        }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
             return Resume::Refused;
         }
@@ -586,6 +592,14 @@ CoreEngine::Resume CoreEngine::retry_stalled_desc(uint64_t now_us) {
         }
         if (node.desc_stalled_superframe == 0 || node.desc_stalled_superframe == superframe_) {
             continue; // not stalled at all, or already had this superframe's one attempt
+        }
+        if (busy_backoff_holds(id, now_us)) {
+            // trunk §7 (#157): backed off. The ONLY READ_DESC gate, by construction: a node in
+            // ReadingDescriptor is backed off only by busy READ_DESC answers (its IDENTIFY's
+            // valid answer reset the budget), each of which stalls it, and only a valid chunk
+            // un-stalls it — which also ends the back-off. So the chunk ring and the recovery
+            // sweep, which both skip a stalled node, never reach a backed-off one.
+            continue;
         }
         const Resume outcome = resume_desc_read(id, node, now_us);
         if (outcome == Resume::Issued) {
@@ -795,7 +809,8 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
             continue; // the slot emptied (FR-010), or was never discovered: drop, never address
         }
         NodeRecord& node = nodes_[idx];
-        if (node.event_faulted) {
+        if (node.event_faulted || busy_backoff_holds(item.node_id, now_us)) {
+            // trunk §7 (#157): a backed-off node is skipped the same way, and for the same reason.
             // spec FR-026: a node faulted for its run of "more" answers MUST NOT have further
             // events drained from it until the fault's hold has run out. Rotated to the back rather
             // than dropped, exactly as the K = 1 path below does: the backlog is still owed, and
@@ -1086,14 +1101,20 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // misaddressing a module: its slot emptied under it (FR-010, which returns the node id
             // to the pool at once — so issuing it could send a SELECT_CHANNEL to a module in
             // another slot that nobody asked to switch), it left Discovered, or the switch it
-            // belongs to is no longer outstanding. The last is the one this task creates, and the
-            // route left to it is a drained CHANNEL_SETTLED: a GET_EVENT already in flight when the
-            // application called select_channel() concludes before this ring's next pass, and
-            // on_event_drain() clears the switch — so putting the request on the wire now would be
-            // a switch whose completion the application has already been given. It is NOT the
-            // deadline elapsing while the request waits: the window is not armed until the request
-            // is on the wire (select_channel(), core_types.hpp's kSwitchDeadlineUnarmed), so
-            // tick_switch_timeouts() cannot reach a queued switch at all.
+            // belongs to is no longer outstanding. The last is NOT reached by a drained
+            // CHANNEL_SETTLED: since #1124 settle_matches() refuses any settle for a switch whose
+            // request has not reached the wire (NodeRecord::switch_issued), so a GET_EVENT in
+            // flight when select_channel() was called can no longer clear the switch under its
+            // queued request. Nor is it the deadline elapsing while the request waits: the window
+            // is not armed until the request is on the wire (select_channel(), core_types.hpp's
+            // kSwitchDeadlineUnarmed), so tick_switch_timeouts() cannot reach a queued switch, and
+            // an ERROR answer can only answer a request that went out. A released record (FR-010)
+            // is caught by the earlier tests first. So no writer of the flag in this engine as it
+            // stands clears it under a queued item of a Discovered node — a reading of the current
+            // writers (select_channel(), on_event_drain(), on_select_channel_answer(),
+            // tick_switch_timeouts()), ASSUMED rather than proved — and the test is kept as a
+            // guard against a later one. `FR-005: an item the channel drain DROPS ...` still
+            // reaches it, by writing the flag through the test seam.
             //
             // Dropped in SILENCE, deliberately: there is nothing to report that has not been
             // reported. A departed node's own NodeRemoved (FR-010) already tells the application
@@ -1102,10 +1123,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // difference from drain_params()' own drop path, which must report because FR-023 owes
             // an outcome per accepted operation and no other report covers it.
             //
-            // The remaining residue — a settle accepted on the channel byte alone can cancel a
-            // later, still-queued request to the SAME channel, which is then dropped here having
-            // been reported ChannelSettled — is the §3.4 `seq` question already on file in
-            // docs/OPEN-QUESTIONS.md (2026-12-20), not decided here.
+            // The residue this note used to record — a settle accepted on the channel byte alone
+            // cancelling a later, still-queued request to the SAME channel — is closed by #1124's
+            // switch_issued/switch_seq test in settle_matches() (ruling 2026-12-20, item 2).
             ChannelSwitchItem dropped{};
             (void)channel_queue_.pop(dropped);
             continue;
@@ -1150,10 +1170,22 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             (void)channel_queue_.pop(dropped);
             continue;
         }
+        // The L3 seq this request is about to carry, read BEFORE begin_request() increments the
+        // counter: begin_request() stamps the header with l3_seq_ and advances it only once
+        // link::Master has accepted the frame, so on success this is exactly the byte on the wire.
+        // Retries at L2 resend the same frame bytes (trunk §7), so the seq is the same however
+        // many attempts the transaction takes.
+        const uint8_t issuing_seq = l3_seq_;
         if (begin_request(node.backplane_addr, item.node_id, OP_SELECT_CHANNEL, payload,
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             ChannelSwitchItem issued{};
             (void)channel_queue_.pop(issued); // removed only once it is actually on the wire
+            // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
+            // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
+            // request has reached the wire at all — settle_matches() refuses a settle for a switch
+            // whose request is still queued, whatever seq it carries.
+            node.switch_seq = issuing_seq;
+            node.switch_issued = true;
             // spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared switching
             // time as its timeout", and that window is the MODULE's — so it starts HERE, at the
             // instant the request goes on the wire, and not at the API call that accepted it
@@ -1500,6 +1532,7 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
         return false;
     }
     ++l3_seq_;
+    note_request_signature(opcode, payload, len);
     tx_kind_ = kind;
     tx_addr_ = dst;
     tx_node_ = node_id;
@@ -1509,6 +1542,146 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
         transcript_(transcript_ctx_, entry);
     }
     return true;
+}
+
+void CoreEngine::note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len) {
+    tx_opcode_ = opcode;
+    // The length only separates two payloads of different lengths whose CRCs collide; no test
+    // constructs such a pair (assumed rare: a 16-bit CRC over at most LIMIT_max_l3_payload bytes).
+    // mutant-ok(accepted, cxx_assign_const): guards a CRC collision across lengths only.
+    tx_payload_len_ = len;
+    tx_payload_crc_ = len == 0u ? 0u : l3::descriptor_crc(payload, len);
+}
+
+BusyState* CoreEngine::busy_state(uint8_t node_id) {
+    const size_t bp = backplane_index(node_id);
+    if (bp != kNoNodeIndex) {
+        return &backplanes_[bp].busy;
+    }
+    const size_t idx = node_index(node_id);
+    return (idx != kNoNodeIndex && nodes_[idx].in_use) ? &nodes_[idx].busy : nullptr;
+}
+
+bool CoreEngine::busy_backoff_holds(uint8_t node_id, uint64_t now_us) const {
+    const size_t bp = backplane_index(node_id);
+    const BusyState* s = nullptr;
+    if (bp != kNoNodeIndex) {
+        s = &backplanes_[bp].busy;
+    } else {
+        const size_t idx = node_index(node_id);
+        s = (idx != kNoNodeIndex && nodes_[idx].in_use) ? &nodes_[idx].busy : nullptr;
+    }
+    return s != nullptr && s->backoff && now_us < s->until_us;
+}
+
+CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& response,
+                                                 uint64_t now_us) {
+    // trunk §7 (#110 F1b, values ruled 2026-12-20 #1128; rulings 2026-12-21 on #157).
+    l3::Header hdr{};
+    l3::Bytes payload{};
+    // mutant-ok(equivalent, cxx_init_const): 42 stored in a bool reads false (assumed).
+    bool is_busy = false;
+    // Whether this answer is a VALID response at all, which trunk §6/§7 make the condition of
+    // every recovery ("recovers ... on its first valid response"). decode_message() is
+    // opcode-agnostic, so an answer carrying an opcode this build does not know still decodes and
+    // is valid — CLAUDE.md rule 7's forward compatibility is untouched; what fails here is bytes
+    // no reader can make a message of: a buffer shorter than a header, a payload_len that does not
+    // match, or an OP_ERROR with no body to hold an error code. screen_response() cannot have
+    // filtered those: it reads node_id and nothing else, and exempts a buffer too short to hold a
+    // header (#158).
+    bool decoded =
+        l3::decode_message(response.payload, response.len, hdr, payload) == l3::Status::Ok;
+    if (decoded && hdr.opcode == OP_ERROR) {
+        // NOT l3::decode_error_resp(). That codec is right for a caller which must name the code it
+        // hands on — it is closed over the generated ERROR_CODES table and caps the detail at
+        // LIMIT_error_detail_max — and WRONG as §7's oracle, because §7 asks only whether the node
+        // ANSWERED. Red team round 2 on #1228 found both halves of that: an ERROR whose code is
+        // merely unallocated (the first value a future revision assigns) was scored "no answer at
+        // all", so a node answering every poll promptly stayed SUSPECT and went OFFLINE — a
+        // regression against main and against rule 7, whose unknown-is-ignored rule covers an
+        // unknown error code exactly as it covers an unknown opcode; and an ERR_BUSY with a detail
+        // over four bytes took the same path, so appending five bytes evaded §7's persistent-busy
+        // bound outright — no count, no back-off, no failed transaction, for ever.
+        //
+        // protocol-l3 §3.1 puts the error code in byte 0 of the body, so the code byte alone
+        // settles both questions this function asks. Read from the length-checked view
+        // decode_message() produced and only after its length is tested, so it is total for any
+        // bytes a node can send (rule 7) — the same shape as settle_completes_switch()'s read of a
+        // decoded detail. A body of zero bytes names no code and is not an ERROR message at all;
+        // that is the one OP_ERROR shape still scored Undecodable.
+        decoded = payload.data != nullptr && payload.len >= 1u;
+        is_busy = decoded && payload.data[0] == ERR_BUSY;
+    }
+    if (!decoded) {
+        // Red team round 1 on #1228: taking the reset branch here wiped every count, the interval
+        // and the back-off, so one unreadable frame per budget window made §7's persistent-busy
+        // bound unreachable — never backed off, never SUSPECT, never OFFLINE.
+        // Nothing is touched instead, and complete_request() scores it as neither. §7 defines
+        // "valid response" nowhere and its failed-transaction list is closed, so this reading is
+        // recorded in docs/OPEN-QUESTIONS.md 2026-12-21 (option (a), ruling pending, taken as the
+        // safe default: it only narrows what counts as recovery evidence).
+        return BusyVerdict::Undecodable;
+    }
+    BusyState* s = busy_state(tx_node_);
+    if (s == nullptr) {
+        return is_busy ? BusyVerdict::Untracked : BusyVerdict::NotBusy;
+    }
+    if (!is_busy) {
+        // Ruling 2026-12-21 (#157, #1148): any valid non-ERR_BUSY answer from the node, to any
+        // request, resets every count and the interval and ends the back-off, reported once.
+        const bool was_backed_off = s->backoff;
+        *s = BusyState{};
+        if (was_backed_off) {
+            report(LifecycleKind::NodeBusyBackoffCleared, tx_node_);
+        }
+        return BusyVerdict::NotBusy;
+    }
+    // Ruling 2026-12-21 (#157, #1149): "the same request" is the same opcode and payload to
+    // this node, whatever its seq. A different request keeps its own count; when every slot is
+    // in use the lowest count gives way, so the request that keeps being refused keeps its count.
+    BusyRequestCount* slot = nullptr;
+    BusyRequestCount* lowest = &s->requests[0];
+    for (BusyRequestCount& r : s->requests) {
+        if (r.used && r.opcode == tx_opcode_ && r.payload_len == tx_payload_len_ &&
+            r.payload_crc == tx_payload_crc_) {
+            slot = &r;
+            break;
+        }
+        // Between EQUAL lowest counts the rule names no tie-break: either is "the lowest".
+        // mutant-ok(accepted, cxx_lt_to_le): changes only which of two equal-lowest slots goes.
+        if (!r.used || (lowest->used && r.count < lowest->count)) {
+            lowest = &r;
+        }
+    }
+    if (slot == nullptr) {
+        slot = lowest;
+        *slot = BusyRequestCount{true, tx_opcode_, tx_payload_len_, tx_payload_crc_, 0u};
+    }
+    ++slot->count;
+    const uint64_t base_us = static_cast<uint64_t>(TRUNK_busy_backoff_base_ms) * kUsPerMs;
+    const uint64_t ceiling_us = static_cast<uint64_t>(TRUNK_busy_backoff_ceiling_ms) * kUsPerMs;
+    if (s->backoff) {
+        // trunk §7: "backs off exponentially" — doubling per further busy, saturating.
+        const uint64_t doubled = static_cast<uint64_t>(s->interval_us) * 2u;
+        // mutant-ok(equivalent, cxx_lt_to_le): at doubled == ceiling both arms are the ceiling.
+        s->interval_us = static_cast<uint32_t>(doubled < ceiling_us ? doubled : ceiling_us);
+        s->until_us = now_us + s->interval_us;
+    }
+    if (slot->count >= TRUNK_busy_budget) {
+        // trunk §7: TRUNK_busy_budget consecutive busies to one request are ONE failed
+        // transaction. The count starts again, so a node that answers nothing but busy fails
+        // once per budget, not once per busy.
+        slot->count = 0;
+        s->exhausted = true;
+        if (!s->backoff) {
+            s->backoff = true;
+            s->interval_us = static_cast<uint32_t>(base_us);
+            s->until_us = now_us + base_us;
+            report(LifecycleKind::NodeBusyBackoff, tx_node_); // once per episode
+        }
+        return BusyVerdict::Exhausted;
+    }
+    return s->exhausted ? BusyVerdict::AfterExhaustion : BusyVerdict::WithinBudget;
 }
 
 void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us) {
@@ -1577,7 +1750,30 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // trunk §6/§7: every transaction's outcome is this trunk address's outcome, whether it
     // carried a status poll, a probe or a bridged module request — the health table is keyed by
     // L2 address (link/health.hpp) and knows nothing of module ids (R-03).
-    health_.on_result(tx_addr_, answered, now_us);
+    // trunk §7 ERR_BUSY budget (#157). Read before the health result, because it decides it.
+    const BusyVerdict busy = answered ? account_busy(ev.response, now_us) : BusyVerdict::NotBusy;
+    // The hint link::HealthTracker gets for this transaction (it reads no payload). Only for a
+    // request the trunk address answered on its OWN behalf: a bridged busy is the backplane
+    // answering correctly for a module it could not reach (trunk §8), so the backplane stays
+    // answered and the module is charged below. trunk §7: an exhausted budget is ONE failed
+    // transaction; a busy after an exhaustion is not a valid response (ruling 2026-12-20, #1132),
+    // so it is reported as neither — the SUSPECT dwell runs on. An answer that does not DECODE is
+    // reported as neither for the same reason and by the same two clauses of §7: it is not one of
+    // the failed transactions §7 lists (a timeout, a CRC failure, an exhausted budget), and it is
+    // not the "valid response" §6 enrols on and §7's 1 s dwell waits for. Scoring it a success was
+    // the other half of the evasion the red team found on #1228 — it reset the tracker's failure
+    // run, so the exhaustions either side of it were never consecutive. Only for an OWN-BEHALF
+    // answer: a bridged one is the backplane answering for its slot, and what the slot's payload
+    // says about the backplane's own health is nothing (classify_module_answer() charges the
+    // module Inconclusive for it).
+    const bool own_behalf = tx_node_ == tx_addr_;
+    const bool neither_way =
+        busy == BusyVerdict::AfterExhaustion || busy == BusyVerdict::Undecodable;
+    if (own_behalf && busy == BusyVerdict::Exhausted) {
+        health_.on_result(tx_addr_, false, now_us);
+    } else if (!(own_behalf && neither_way)) {
+        health_.on_result(tx_addr_, answered, now_us);
+    }
 
     const size_t bp_idx = backplane_index(tx_addr_);
     if (bp_idx != kNoNodeIndex) {
@@ -1640,9 +1836,12 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // the module ...` (review round 3). Recorded in docs/OPEN-QUESTIONS.md 2026-12-20.
     if (node_idx != kNoNodeIndex && nodes_[node_idx].in_use &&
         nodes_[node_idx].discovery == DiscoveryState::Discovered) {
+        // trunk §7 (#157): a module's exhausted busy budget is one failed transaction of the
+        // module's own. Every other busy stays Inconclusive (classify_module_answer()).
         const ModuleEvidence evidence =
-            answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
-                     : ModuleEvidence::Inconclusive;
+            busy == BusyVerdict::Exhausted ? ModuleEvidence::Unreachable
+            : answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
+                       : ModuleEvidence::Inconclusive;
         note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
         if (!answered && bp_idx != kNoNodeIndex && backplanes_[bp_idx].own_transaction_answered) {
             // Half a bracket. The other half is the backplane's next own-behalf outcome.
@@ -1940,12 +2139,13 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
         node.event_more_run = 0;
         return;
     }
-    // spec FR-011 / protocol-l3 §3.2/§3.4 (tasks.md T036): a CHANNEL_SETTLED for the channel this
-    // node has a switch outstanding on is that switch's COMPLETION, and is reported as
-    // LifecycleKind::ChannelSettled instead of the generic ModuleEvent. Any other CHANNEL_SETTLED —
-    // for a node with nothing outstanding, or for a channel the host is not waiting on — falls
-    // through to the generic path and is delivered, never acted on and never dropped (§3.4's host
-    // rule plus CLAUDE.md rule 7). See settle_matches().
+    // spec FR-011 / protocol-l3 §3.2/§3.4 (tasks.md T036, #1124): a CHANNEL_SETTLED naming the
+    // channel AND the seq of the SELECT_CHANNEL this node has outstanding on the wire is that
+    // switch's COMPLETION, and is reported as LifecycleKind::ChannelSettled instead of the generic
+    // ModuleEvent. Any other CHANNEL_SETTLED — for a node with nothing outstanding, a switch not
+    // yet issued, another channel, or another request's seq — falls through to the generic path
+    // and is delivered, never acted on and never dropped (§3.4's host rule plus CLAUDE.md rule 7).
+    // See settle_matches().
     const bool settled = resp.event_type == EVT_CHANNEL_SETTLED && settle_matches(node, resp);
     // spec FR-016: delivered verbatim, in the order the module reported them (one event per
     // GET_EVENT, in the module's own queue order, and K = 1 means each of this node's later
@@ -1962,9 +2162,9 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
         // data-model.md §7 marks module_event_* "meaningful only for the matching kind", which is
         // ModuleEvent — so a ChannelSettled carries none of them, and in particular consumes no
         // row of the detail arena. The (channel, seq) bytes are not lost to the application: it
-        // asked for this channel and the engine accepted the settle only for that channel, so
-        // the delivery's node_id and the caller's own request already carry everything §3.4's
-        // detail says.
+        // asked for this channel and the engine accepted the settle only for that channel and the
+        // seq of its own issued request, so the delivery's node_id and the caller's own request
+        // already carry everything §3.4's detail says.
     } else {
         lifecycle.kind = LifecycleKind::ModuleEvent;
         lifecycle.module_event_type = resp.event_type;
@@ -3051,8 +3251,10 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
         return CoreStatus::SwitchOutstanding;
     }
     // Nothing is outstanding for this node, so any item still queued for it belongs to a switch
-    // that has already been answered — a CHANNEL_SETTLED drained for it while it waited for a
-    // demand slot, or a slot released and re-enrolled under it. Forgotten HERE, before the push,
+    // that has already been answered — a slot released and re-enrolled under it (FR-010); before
+    // #1124 also a CHANNEL_SETTLED drained for it while it waited for a demand slot, which
+    // settle_matches() now refuses for an unissued switch (see the drain's drop branch, which is
+    // kept as a guard and reached only through the test seam). Forgotten HERE, before the push,
     // which is what makes "this ring never holds two items for the same node" true by construction
     // (core_types.hpp's ChannelSwitchItem block). Left in place it would be peeked FIRST, found
     // outstanding on this request's behalf, and put a superseded channel on the wire.
@@ -3072,6 +3274,24 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     }
     node.switch_outstanding = true;
     node.switch_channel = channel;
+    // Not yet on the wire: no settle can complete this switch until drain_channel_switches() puts
+    // its request out and records the seq it carried (issue #1124). switch_seq is left as it was —
+    // nothing reads it while switch_issued is false.
+    //
+    // Mutation triage for the store below. Mull's cxx_assign_const replacement is 42, and clang
+    // reads a bool back by its low bit, so the mutant stores 42 and every read of switch_issued
+    // still sees false — no oracle can separate the two. DEMONSTRATED, not assumed, by the very run
+    // that reports this survivor (CI 50766431325, mode=diff, not_covered=0 — so this line IS
+    // covered): had 42 read back TRUE, `#1124: a CHANNEL_SETTLED drained while the switch's
+    // SELECT_CHANNEL is still QUEUED ...` would have killed it — that case runs select_channel()
+    // to Ok, and its 0x00 generator value is chosen as the record's initial switch_seq, so a
+    // switch_issued reading true would pass settle_matches()' gate, match the detail {kWanted,
+    // 0x00} on both bytes and report ChannelSettled where the case requires a ModuleEvent. It
+    // survived instead, which is only consistent with the stored value reading false. That settles
+    // the alternative reading (a coverage hole) in the negative. Same mutator, same argument,
+    // already ratified on param_failure(), run_superframe() and open_superframe() above.
+    // mutant-ok(equivalent, cxx_assign_const): a bool assigned false; 42 reads back false as well.
+    node.switch_issued = false;
     // NOT armed here. spec FR-012 / protocol-l3 §3.2: "the host uses the descriptor's declared
     // switching time as its timeout" — that time is the one the MODULE declared, so it starts when
     // the module HAS the request. drain_channel_switches() arms it from the superframe's own
@@ -3239,27 +3459,37 @@ bool CoreEngine::settle_matches(const NodeRecord& node, const l3::GetEventResp& 
     if (!node.switch_outstanding) {
         return false; // nothing is waiting on a settle: protocol-l3 §3.4's "stale or duplicated"
     }
-    // §3.4: CHANNEL_SETTLED's detail is `u8 channel, u8 seq`, and the host "accept[s] ... only for
-    // the channel currently outstanding a switch on that node". The `seq` byte is NOT checked: it
-    // echoes the causing SELECT_CHANNEL's own L3 seq, and this engine keeps no per-node record of
-    // which seq carried the switch (l3_seq_ is one counter shared by every request and has moved
-    // on by the time any settle is drained). Checking the channel alone is sufficient here BECAUSE
-    // at most one switch is outstanding per node (select_channel()'s refusal): §3.4's seq exists
-    // for "a host that issued several channel switches in quick succession", which this engine
-    // cannot do. A STATED limit, not an oversight — recorded in docs/OPEN-QUESTIONS.md
-    // (2026-12-20): a duplicated settle for the SAME channel, arriving while a later switch to
-    // that same channel is outstanding, would be accepted.
+    // A switch whose SELECT_CHANNEL has not reached the wire cannot have caused any settle: the
+    // module has not been asked. Refused whatever the detail carries — on `main` before #1124 a
+    // settle drained while the request still waited in the channel ring completed the switch, and
+    // the request was then dropped unsent. Demonstrated by `#1124: a CHANNEL_SETTLED drained while
+    // the switch's SELECT_CHANNEL is still QUEUED does not complete it, whatever seq it carries`.
+    if (!node.switch_issued) {
+        return false;
+    }
+    // §3.4: CHANNEL_SETTLED's detail is `u8 channel, u8 seq`, the seq being the causing
+    // SELECT_CHANNEL's own L3 seq. RULE (ruling 2026-12-20, docs/OPEN-QUESTIONS.md "Maintainer
+    // rulings on seven pending entries", item 2 — option (b) of the 2026-12-20 T035/T036 entry's
+    // reading 2; issue #1124): a settle completes the outstanding switch only when BOTH bytes match
+    // — the channel the switch asked for, and the seq drain_channel_switches() recorded when its
+    // request went on the wire. This closes the residue that entry stated: a duplicated settle for
+    // the same channel, arriving while a LATER switch to that channel is outstanding, carries the
+    // earlier request's seq and no longer completes the later switch (`#1124: a DUPLICATE of an
+    // earlier switch's settle ...`). Anything that fails the test is delivered as a ModuleEvent
+    // like any other settle the host is not waiting on (on_event_drain()).
     //
-    // A settle with NO detail at all names no channel and so matches nothing: the length is tested
-    // before the byte is read, which is what keeps this total for any payload the codec accepts
-    // (rule 7). A ONE-BYTE detail does name a channel, and IS accepted — the host rule above is
-    // about the channel alone and the `seq` byte is never read here, so requiring a second byte
-    // would refuse a settle whose channel byte is present and correct. Demonstrated by
-    // `protocol-l3 §3.4: a CHANNEL_SETTLED naming only the channel — no `seq` byte — is still that
-    // switch's completion`. That a conformant module sends both bytes is a statement about modules,
-    // not a bound this predicate imposes.
-    return resp.detail.data != nullptr && resp.detail.len >= 1 &&
-           resp.detail.data[0] == node.switch_channel;
+    // The comparison is plain u8 equality, never an ordering or a window: the seq counter wraps
+    // (l3_seq_ is one u8 shared by every request), and equality is the only comparison that
+    // wrapping cannot break (`#1124: the seq is compared by plain u8 equality ...`). Equality
+    // cannot tell apart two requests 256 issues apart; that needs a duplicate settle to survive
+    // 256 of this engine's requests, which is ASSUMED not to happen, not proved.
+    //
+    // TOTAL for any detail the codec accepts (rule 7): the length is tested before either byte is
+    // read. A detail of fewer than two bytes names no seq and therefore matches nothing — the
+    // one-byte acceptance this predicate used to grant is withdrawn by the ruling (`#1124: a
+    // CHANNEL_SETTLED naming only the channel — no seq byte — does NOT complete the switch`).
+    return resp.detail.data != nullptr && resp.detail.len >= 2 &&
+           resp.detail.data[0] == node.switch_channel && resp.detail.data[1] == node.switch_seq;
 }
 
 bool CoreEngine::enqueue_param_result(ParamRequestId id, const ParamResult& result) {

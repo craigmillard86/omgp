@@ -747,16 +747,39 @@ TEST_CASE("#161 (protocol-l3 §4): READ_DESC refused ERR_BUSY for ever spends th
     s.push_back(L3Step::of(ErrorStep{omgp::ERR_BUSY}));
     rig.install(kBp, s);
 
+    // Amended at the #157 merge (maintainer ruling 2026-12-21: pre-spend the budget). trunk §7's
+    // ERR_BUSY back-off now spaces these refused reads up to TRUNK_busy_backoff_ceiling_ms apart,
+    // so spending all B of them takes ~B seconds of rig time — past tools/mutate.cfg's per-run
+    // timeout. After the FIRST refused read, the node's per-attach count is set so that exactly
+    // kTail requests remain. kTail spans the TRUNK_busy_budget busies before the back-off, the
+    // doubling from TRUNK_busy_backoff_base_ms and requests at the ceiling, so the budget is
+    // still spent THROUGH the back-off. Asserted: exactly kTail more requests, then
+    // descriptor-unreadable, reported once, and nothing after.
+    constexpr uint32_t kTail = 2u * omgp::TRUNK_busy_budget;
+    static_assert(kTail < kBudget, "the tail must leave a pre-spent part");
+    rig.run_until([&] { return read_desc_count(rig, kNode) == 1u; }, 4u * kBudget + 400u);
+    omgp::core::NodeRecord& node = Bk::node(rig.engine(), kNode);
+    REQUIRE(node.desc_requests == 1u); // the one refused read, charged by begin_desc_chunk()
+    node.desc_requests = static_cast<uint16_t>(kBudget - kTail);
+    const size_t before = read_desc_count(rig, kNode);
+
+    // The rig's superframes are shorter than T_poll (measured ~1.52 ms); the horizon ASSUMES none
+    // is shorter than T_poll / 2, hence the factor 2 per ceiling.
+    const uint32_t ceiling_superframes =
+        static_cast<uint32_t>((static_cast<uint64_t>(omgp::TRUNK_busy_backoff_ceiling_ms) * 1000u) /
+                              omgp::TRUNK_T_poll_us);
     rig.run_until(
         [&] { return rig.recorder().count(LifecycleKind::NodeDescriptorUnreadable) == 1u; },
-        4u * kBudget + 400u);
-    CHECK(read_desc_count(rig, kNode) == kBudget);
+        4u * kBudget + 400u + kTail * (2u * ceiling_superframes + 1u));
+    CHECK(read_desc_count(rig, kNode) - before == kTail);
+    CHECK(rig.recorder().count(LifecycleKind::NodeBusyBackoff) == 1u); // the tail crossed it
     // One IDENTIFY: a refusal is not an abandoned read, so every request after the first was a
     // stalled-read retry.
     CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 1u);
     CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::DescriptorUnreadable);
+    const size_t at_end = read_desc_count(rig, kNode);
     rig.run_superframes(50u);
-    CHECK(read_desc_count(rig, kNode) == kBudget);
+    CHECK(read_desc_count(rig, kNode) == at_end);
     CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorUnreadable) == 1u);
 }
 
