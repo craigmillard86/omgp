@@ -2659,6 +2659,25 @@ bool CoreEngine::param_target_ready(uint8_t node_id) const {
     return nodes_[idx].in_use && nodes_[idx].discovery == DiscoveryState::Discovered;
 }
 
+uint32_t CoreEngine::discarded_responses(uint8_t src) const {
+    return static_cast<size_t>(src) < kTrunkAddrCount ? discarded_responses_[src] : 0u;
+}
+
+uint32_t CoreEngine::discarded_responses_unattributed() const {
+    return discarded_responses_unattributed_;
+}
+
+bool CoreEngine::screen_response(const link::FrameFields& response) {
+    (void)response;
+    return true; // RED: #158's receiver rule is not implemented yet
+}
+
+bool CoreEngine::response_node_id_acceptable(uint8_t src, uint8_t node_id) const {
+    (void)src;
+    (void)node_id;
+    return true; // RED: #158's receiver rule is not implemented yet
+}
+
 bool CoreEngine::claim_request_id(ParamRequestId& out_id) {
     // First free, not a rotating counter: R-10's ids are reused once delivered, so a counter
     // would need to test occupancy anyway, and a scan cannot hand out an id already outstanding.

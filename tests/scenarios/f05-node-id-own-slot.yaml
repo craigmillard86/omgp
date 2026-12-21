@@ -1,0 +1,39 @@
+# Scenario: a backplane answers as the module in ITS OWN slot (#158 accepted-path twin of
+# f05-node-id-foreign.yaml).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway: linted only until F4 delivers
+# build/native/scenario_runner (see f05-node-id-foreign.yaml). Pinned today by
+# tests/unit/test_core_response_filter.cpp, "#158 receiver rule: a response whose node_id is
+# assigned to a slot of the answering src is accepted".
+#
+# Verifies (once the runner exists): the same rig as the foreign case, but bp1 answers as the module
+# in its own slot 0. The receiver rule accepts that, the transaction completes normally, and the
+# host counts zero discards anywhere.
+name: f05-node-id-own-slot
+requirement: "#158 (trunk §5 receiver rule, protocol-l3 §2; #110 F5)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200
+  - expect: {node: bp1/slot0, state: READY}
+  - inject: {source: bp1, answer_as: bp1/slot0, count: 1}
+  - advance_ms: 10
+  - expect_counter: {name: discarded_responses, source: bp1, value: 0}
+  - expect_counter: {name: discarded_responses, source: bp2, value: 0}
+  - expect: {node: bp1/slot0, state: READY}

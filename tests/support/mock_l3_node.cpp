@@ -494,7 +494,11 @@ void MockL3Node::schedule_answer(const omgp::link::FrameFields& frame, const omg
                                  uint64_t start_us) {
     omgp::l3::Header h{};
     h.opcode = opcode;
-    h.node_id = req.node_id; // §3: "target for requests, source for responses" — echoed back
+    // §3: "target for requests, source for responses" — echoed back, unless this node has been
+    // told to answer as another (set_answer_node_id(), the #158 receiver-rule cases).
+    // frame.dst was bounds-checked by transmit() before answer() was called.
+    const NodeState& who = nodes_[frame.dst];
+    h.node_id = who.forge_node_id ? who.forged_node_id : req.node_id;
     h.seq = req.seq;
     h.flags = static_cast<uint8_t>(omgp::FLAG_response | (is_error ? omgp::FLAG_error : 0));
     h.payload_len = static_cast<uint8_t>(len);
@@ -678,6 +682,23 @@ void MockL3Node::set_answer_delay(uint8_t node, uint64_t extra_us) {
         return;
     }
     nodes_[node].answer_delay_us = extra_us;
+}
+
+void MockL3Node::set_answer_node_id(uint8_t node, uint8_t node_id) {
+    if (node >= omgp::link::kAddrCount) {
+        record_fault("MockL3Node::set_answer_node_id: address outside kAddrCount");
+        return;
+    }
+    nodes_[node].forge_node_id = true;
+    nodes_[node].forged_node_id = node_id;
+}
+
+void MockL3Node::clear_answer_node_id(uint8_t node) {
+    if (node >= omgp::link::kAddrCount) {
+        record_fault("MockL3Node::clear_answer_node_id: address outside kAddrCount");
+        return;
+    }
+    nodes_[node].forge_node_id = false;
 }
 
 size_t MockL3Node::requests_seen() const {
