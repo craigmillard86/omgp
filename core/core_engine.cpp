@@ -951,8 +951,16 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             // The report's refusal is NOT carried over here, unlike the drop above: this item can
             // never be issued, so holding it for room would hold the ring for ever. One item at
             // most, and only on a branch argued unreachable.
+            // A refused report here is GIVEN UP, not carried over, so a Get's id is released with
+            // it (R-10 as ruled 2026-12-20, #1125) rather than retired. report_param_dropped()
+            // tests for room and pushes nothing when there is none, so enqueue_param_result()'s
+            // own release never runs for it. Unreachable, as argued above: by construction, not
+            // demonstrated.
             // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
-            (void)report_param_dropped(dropped);
+            if (!report_param_dropped(dropped) && dropped.kind == ParamOpItem::Kind::Get) {
+                // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
+                release_request_id(dropped.request_id);
+            }
             continue;
         }
         // ONE comparison for both, and not only to avoid repeating it: derived from one `is_set`,
@@ -1342,8 +1350,8 @@ void CoreEngine::drain_callbacks(size_t max_deliveries) {
     // two, so the cross-ring order is this engine's choice — but "all of one ring, then the
     // other" is not a free choice: under a bounded drain whose budget is at or below one ring's
     // arrival rate, the second ring is reached NEVER, and its deliveries are then destroyed by
-    // the drop-newest rule (per R-10 a ParamRequestId is only released when its result is
-    // delivered, so a permanently starved result ring is how the get_param id pool would wedge).
+    // the drop-newest rule (a refused delivery releases its ParamRequestId since the 2026-12-20
+    // R-10 ruling, so the pool no longer wedges, but every refusal is still a lost result).
     // Alternating bounds each stream's starvation at one delivery behind the other instead.
     // Nothing should be built on WHICH ring a given drain starts with; the guarantee here is
     // per-ring FIFO plus this fairness, not a fixed interleaving.
@@ -2302,13 +2310,10 @@ void CoreEngine::report_param_outcome(TxKind kind, const ParamResult& result) {
         // dropped_deliveries_ rather than evicting an older delivery — the one way an outcome
         // does not reach the application, and a counted one.
         //
-        // A STATED CONSEQUENCE of that refusal, not a property this code establishes (CLAUDE.md
-        // rule 11): R-10 releases a request id when its result is DELIVERED, and a refused
-        // delivery never is, so this id is retired for the life of the engine. 128 such refusals
-        // (LIMIT_max_nodes) would leave get_param() answering RequestIdReused for ever. Left as
-        // §8a's literal behaviour rather than fixed here, because releasing the id on a refusal
-        // is a rule no artefact states; recorded with its recommendation in
-        // docs/OPEN-QUESTIONS.md (2026-11-24).
+        // A refusal ENDS the request and gives its id back: enqueue_param_result() releases it
+        // (R-10 as ruled 2026-12-20, #1125), so a refused delivery is a counted loss and never a
+        // retired id. Before that ruling LIMIT_max_nodes refusals wedged get_param() on
+        // RequestIdReused for the life of the engine (docs/OPEN-QUESTIONS.md 2026-11-24).
         (void)enqueue_param_result(tx_request_id_, result);
         return;
     }
@@ -2334,10 +2339,13 @@ bool CoreEngine::report_param_dropped(const ParamOpItem& item) {
     // report_param_outcome() produces, not a new kind of report: the application cannot act on
     // the difference between a write the module refused and a write whose module left first.
     //
-    // The Get's half is also what gives R-10 its id back — the id is released when its result is
-    // DELIVERED, so an unreported Get retires its id for the life of the engine (LIMIT_max_nodes
-    // of them wedge get_param()). Read from the ITEM, not from the tx_* correlation state, which
-    // belongs to whatever transaction is outstanding and has nothing to do with this one.
+    // The Get's half is also what gives R-10 its id back: the id is released when its result is
+    // delivered, or when that delivery is refused (ruling 2026-12-20, #1125). A report this
+    // function declines for want of room is neither, which is why the caller that PARKS the item
+    // keeps the id held (the parked item still names it, so releasing it would alias) and the
+    // caller that gives the item up releases it. Read from the ITEM, not from the tx_*
+    // correlation state, which belongs to whatever transaction is outstanding and has nothing to
+    // do with this one.
     //
     // Returns WHETHER the report was taken, and tests for room rather than attempting the push:
     // §8a's drop-newest rule counts a refused push in dropped_deliveries_, which is the right
@@ -2941,6 +2949,14 @@ bool CoreEngine::enqueue_param_result(ParamRequestId id, const ParamResult& resu
     delivery.result = result;
     if (!pending_param_results_.push(delivery)) {
         ++dropped_deliveries_; // §8a: one counter for both rings
+        // R-10 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 3; #1125): an id is released
+        // when its result is delivered OR WHEN THAT DELIVERY IS REFUSED. The request is over
+        // here: its outcome is lost and counted just above, and no queued record names the id
+        // (a Get's ParamOpItem left param_queue_ when it was issued or dropped), so handing it
+        // out again cannot alias a live request. Demonstrated by `R-10 (ruling 2026-12-20): a Get
+        // result the full ring refuses gives its id back ...` and `... an id released by a
+        // refusal and reused carries only the new request's result ...`.
+        release_request_id(id);
         return false;
     }
     return true;
