@@ -1,0 +1,45 @@
+# Scenario: a node answers ERR_BUSY to everything with an OVER-LONG detail (#157; red team round 2
+# on PR #1228, finding 2).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f01b-busy-forever.yaml and
+# f01c-busy-with-garbage.yaml say of themselves: tests/scenarios/ has no runner on main —
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner — so this file is checked for SHAPE only. The same outcomes are
+# pinned today by "#157 (trunk §7): an ERR_BUSY whose detail exceeds LIMIT_error_detail_max is still
+# an ERR_BUSY answer" in tests/unit/test_core_busy_budget.cpp, which was red before this fix. The
+# `override:` keys name virtual-backplane behaviours F4 does not have yet.
+#
+# Verifies (once the runner exists): the regression. bp1 answers every request with an OP_ERROR
+# whose code byte is ERR_BUSY and whose detail is 5 bytes — one past limits.error_detail_max, well
+# inside limits.max_l3_payload, so L2 accepts it and l3::decode_message() accepts it while
+# l3::decode_error_resp() refuses it. protocol-l3 §3.1 puts the code in byte 0 of the body, so this
+# IS an ERR_BUSY answer and trunk §7 counts it: bp1 is backed off and reported once, reaches SUSPECT
+# at its third exhaustion and OFFLINE TRUNK_offline_after_suspect_ms (1 s) later — identical to
+# f01b-busy-forever, which is the point. Before the fix the five extra bytes bought total immunity:
+# no count, no back-off, no report, ENROLLED for ever.
+name: f01d-busy-oversized-detail
+requirement: "#157 (trunk §7 ERR_BUSY budget; red team round 2 on PR #1228, finding 2)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+      # ERR_BUSY to every request, for ever, with a detail one byte past limits.error_detail_max.
+      override: {answer: busy, error_detail_bytes: 5}
+    - id: bp2
+      type: fx
+      slots: 4
+
+script:
+  - boot: {}
+  - advance_ms: 200
+  - expect_event: {source: bp1, type: NODE_BUSY_BACKOFF}
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF, count: 1}
+  # An over-long detail never made the answer a non-busy one, so nothing is ever "cleared".
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF_CLEARED, count: 0}
+  - advance_ms: 15000
+  - expect: {node: bp1, state: SUSPECT}
+  - advance_ms: 1000
+  - expect: {node: bp1, state: OFFLINE}
+  - expect: {node: bp2, state: ENROLLED}

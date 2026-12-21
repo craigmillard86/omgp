@@ -206,6 +206,33 @@ enum class DiscoveryState : uint8_t {
 
 struct DescriptorCacheEntry; // §5, below — NodeRecord holds a pointer to one
 
+// --- trunk §7 ERR_BUSY budget (#157, #110 F1b) ------------------------------------------------
+//
+// TRUNK_busy_budget consecutive ERR_BUSY answers to ONE request count as one failed transaction,
+// after which the host backs that node off exponentially (TRUNK_busy_backoff_base_ms doubling to
+// TRUNK_busy_backoff_ceiling_ms) and reports it. Rulings 2026-12-21 (#157): "the same request" is
+// the same opcode and payload to the same node, whatever its seq; any valid non-ERR_BUSY answer
+// from the node resets every count and the interval, and leaves back-off.
+struct BusyRequestCount {
+    bool used;
+    uint8_t opcode;
+    uint8_t payload_len;
+    uint16_t payload_crc; // CRC-16/CCITT-FALSE of the request payload (l3::descriptor_crc)
+    uint8_t count;        // consecutive ERR_BUSY answers to this request since its last reset
+};
+// Distinct requests whose busy counts one node keeps at once. A capacity, not a protocol value: the
+// requests this engine re-issues to one node are its status poll and slot map (backplane) or its
+// IDENTIFY / READ_DESC / GET_EVENT / one parameter or channel operation (module). When all are in
+// use the LOWEST count is replaced, so a request that keeps being refused keeps its count.
+inline constexpr size_t kBusyRequestSlots = 4;
+struct BusyState {
+    BusyRequestCount requests[kBusyRequestSlots] = {};
+    bool backoff = false;   // entered on a budget exhaustion; left on a valid non-busy answer
+    bool exhausted = false; // a budget was exhausted since the last valid non-busy answer
+    uint32_t interval_us = 0;
+    uint64_t until_us = 0; // while backoff: no host-initiated request to this node before this
+};
+
 // --- §3 Node record (module) ---------------------------------------------------------------
 
 // Fixed table, LIMIT_max_nodes entries, indexed by `node_id - ADDR_module_min` (R-05). The 16
@@ -285,6 +312,7 @@ struct NodeRecord {
     // IDENTIFY with a different one, and no re-insertion between, is a fault signal.
     bool attach_crc_known = false;
     uint16_t attach_crc = 0;
+    BusyState busy{}; // trunk §7 ERR_BUSY budget for this module's node id (#157)
     // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
     // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the
     // thing being tracked, and it is outstanding from the API call on. One per node, never a
@@ -374,6 +402,7 @@ struct NodeRecord {
 // separate from link::HealthTracker's own record: that one is L2's, this is discovery's.
 struct BackplaneRecord {
     bool enrolled = false;  // link::Notice::ENROLLED seen for this address
+    BusyState busy{};       // trunk §7 ERR_BUSY budget for this backplane's own address (#157)
     uint8_t slot_count = 0; // from the last BP_SLOT_MAP response (R-01)
     // slot -> module node id (0 = unassigned). Sized to LIMIT_bp_slot_map_max_slots, NOT to
     // slot_count, so a backplane cannot overrun this table by lying about its own slot_count
@@ -657,6 +686,12 @@ enum class LifecycleKind : uint8_t {
     // conditions host-core keeps and reports, not link-layer health states. APPENDED.
     NodeDescriptorUnreadable,
     NodeDescriptorChanged,
+    // trunk §7 (#157, #110 F1b): a node's ERR_BUSY budget for one request was exhausted and the
+    // host backed it off / the node gave a valid non-busy answer and the back-off ended. Each is
+    // reported once per episode. `node_id` is the module id or the backplane's trunk address.
+    // APPENDED, so no enumerator's value moves.
+    NodeBusyBackoff,
+    NodeBusyBackoffCleared,
 };
 
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file

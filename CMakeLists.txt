@@ -126,6 +126,8 @@ omgp_add_catch_test(test_core_lifecycle tests/unit/test_core_lifecycle.cpp)
 # Accept-then-settle SELECT_CHANNEL, the descriptor-declared settle timeout and CHANNEL_SETTLED
 # handling (spec 003 T033-T036, User Story 3).
 omgp_add_catch_test(test_core_channel tests/unit/test_core_channel.cpp)
+# trunk §7's ERR_BUSY budget, back-off and report (#157).
+omgp_add_catch_test(test_core_busy_budget tests/unit/test_core_busy_budget.cpp)
 # The trunk §5 / protocol-l3 §2 receiver rule: response node_id bound to the answering src (#158).
 omgp_add_catch_test(test_core_response_filter tests/unit/test_core_response_filter.cpp)
 omgp_add_catch_test(test_core_response_filter_property
