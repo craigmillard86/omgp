@@ -25,6 +25,7 @@ literals. `research.md` decisions are cited as `R-NN`.
 enum class DiscoveryState : uint8_t {
     Undiscovered, Identifying, ReadingDescriptor, Discovered,
     DescriptorUnreadable, // #161 amendment, below
+    DescriptorRejected,   // #160 amendment, below
 };
 ```
 
@@ -49,6 +50,15 @@ for this attach. Whether trunk §7's "recovers … on its first valid response" 
 read for a node whose `READ_DESC` answers were *valid but busy* (trunk §8's mandated `ERR_BUSY`)
 is a conflict between that sentence and §4's "not read again until it is physically re-attached";
 it is recorded in `docs/OPEN-QUESTIONS.md` (2026-12-21, #161) and is not decided here.
+
+*(Amended 2026-12-21, #160; protocol-l3 §4 "Host admission rules", #110 F7(4); name ruled
+2026-12-21 in `docs/OPEN-QUESTIONS.md`.)* `DescriptorRejected`: the node's descriptor was read
+completely and passed its CRC check, but failed the referential-integrity pass
+(`core/descriptor_admission.hpp`): a `PARAM_ENUM.param_id` or a `PARAM.scope` names something
+the descriptor does not declare. Every node reading that cache entry enters this state and is
+reported once (`NodeDescriptorRejected`, §7). The entry is freed, never cached, so a re-attach
+reads and checks the descriptor again. As with `DescriptorUnreadable`, nothing further is sent
+to the node until the slot is vacated and re-occupied; only the cause differs.
 
 ## 3. Node record (module)
 
@@ -260,6 +270,10 @@ enum class LifecycleKind : uint8_t {
                                                              // back-off; once per episode.
                                                              // node_id: module id, or the
                                                              // backplane's trunk address
+    NodeDescriptorRejected,                                 // #160 (amended 2026-12-21): a
+                                                             // node entered DescriptorRejected
+                                                             // (§2); once per attach; carries
+                                                             // rejected_status
 };
 
 struct LifecycleEvent {
@@ -271,6 +285,8 @@ struct LifecycleEvent {
     uint8_t failed_param_id = 0, failed_reason = 0;              // ParamSetFailed
     bool demoted_is_backplane = false;  // Demoted/DemotionCleared: node_id names a module, or
                                          // (this true) a backplane whose MODULES were demoted
+    AdmissionStatus rejected_status = AdmissionStatus::Ok;  // NodeDescriptorRejected: which
+                                         // reference dangled (never Ok on that kind; #160)
 };
 ```
 
