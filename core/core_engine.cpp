@@ -2753,6 +2753,10 @@ bool CoreEngine::screen_response(const link::FrameFields& response) {
     // (param_answer_payload()). Demonstrated by `#158 receiver rule: the L3 response flag does NOT
     // exempt an answer from the rule ...`, its acceptable-id control, and the arbitrary-bytes
     // property case, whose oracle now judges every header-length buffer on its node_id alone.
+    // #158's acceptance row "a frame without FLAG_response is not subject to the check" is NOT met
+    // as written by this line; the divergence from the row, its options and a recommendation are
+    // recorded in docs/OPEN-QUESTIONS.md (2026-12-21, "the receiver rule is scoped by the answering
+    // frame, not by the L3 direction bit") — ruling pending, human.
     if (response_node_id_acceptable(response.src, hdr.node_id)) {
         return true;
     }
