@@ -328,7 +328,10 @@ def test_only_catch_binaries_reach_core_today(project):
     reaching = sorted(n for n in project.targets
                       if n != CORE_LIB and project.reaches_core(n))
     via_catch = [n for n in reaching if project.targets[n]["via"] != CATCH_FN]
-    assert via_catch == [], f"non-Catch2 targets now reach core/: {via_catch}"
+    # #160 (maintainer ruling 2026-12-21, option (a)): fuzz_descriptor feeds every blob
+    # validate_descriptor accepts into core/'s referential-integrity pass, so it reaches core/
+    # by design. An explicit allow-list: any OTHER non-Catch2 target reaching core/ still fails.
+    assert via_catch == ["fuzz_descriptor"], f"non-Catch2 targets now reach core/: {via_catch}"
     assert reaching, "no target reaches core/ at all — the scanner found nothing, not the tree"
 
 

@@ -1,0 +1,922 @@
+// Unit tests for host-core's descriptor referential-integrity pass and the descriptor-rejected node
+// state (#160; protocol-l3 §4 "Host admission rules", amended 2026-09-06 under #110 F7(4)).
+//
+// §4: "Before admitting a descriptor the host runs a second pass over it and rejects one in which a
+// PARAM_ENUM names a param_id no PARAM declares, or a PARAM is scoped to a channel no CHANNEL.index
+// declares. This pass is deliberately outside the streaming validator, which is single-pass with
+// O(1) memory and cannot see a cross-record reference."
+//
+// Two halves. The first drives core::admit_descriptor directly. Every blob it builds is also run
+// through l3::validate_descriptor and asserted Ok, so each rejection below is one the streaming
+// validator demonstrably lets through: the gap this pass exists to close. The second drives the
+// real CoreEngine against the mock link (tests/support/mock_l3_node.hpp), which is the accepted
+// rig-level evidence until F4's scenario_runner exists (maintainer evidence ruling 2026-12-20, on
+// #160). tests/scenarios/f7-descriptor-dangling-ref.yaml states the same outcomes and is linted
+// only.
+//
+// Each TEST_CASE is named after the #160 acceptance criterion it falsifies.
+//
+// The rig, the recorder and the transcript are tests/unit/test_core_descriptor_read.cpp's, copied
+// and cut down, as every test_core_*.cpp file carries its own.
+
+#include "core/core_engine.hpp"
+#include "core/descriptor_admission.hpp"
+
+#include "catch_amalgamated.hpp"
+#include "fake_clock.hpp"
+#include "heap_guard.hpp"
+#include "l3/l3_descriptor.hpp"
+#include "l3/l3_payload.hpp"
+#include "l3/l3_types.hpp"
+#include "link/link_types.hpp"
+#include "mock_l3_node.hpp"
+#include "omgp_protocol.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <type_traits>
+#include <vector>
+
+using omgp::core::AdmissionStatus;
+using omgp::core::admit_descriptor;
+using omgp::core::CoreCallbacks;
+using omgp::core::CoreEngine;
+using omgp::core::CoreStatus;
+using omgp::core::DiscoveryState;
+using omgp::core::kModuleOfflineAfterSuspectUs;
+using omgp::core::LifecycleEvent;
+using omgp::core::LifecycleKind;
+using omgp::core::ParamRequestId;
+using omgp::core::ParamResult;
+using omgp::core::TranscriptEntry;
+using omgp_test::DescChunkStep;
+using omgp_test::FakeClock;
+using omgp_test::IdentifyStep;
+using omgp_test::L3Step;
+using omgp_test::MockL3Node;
+using omgp_test::ParamStep;
+using omgp_test::SilenceStep;
+using omgp_test::SlotMapStep;
+using omgp_test::StatusStep;
+
+namespace omgp::core {
+struct CoreEngineTestSeam {
+    static void set_transcript(CoreEngine& engine, TranscriptFn fn, void* ctx) {
+        engine.transcript_ = fn;
+        engine.transcript_ctx_ = ctx;
+    }
+    static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
+        return engine.nodes_[CoreEngine::node_index(node_id)];
+    }
+    static uint32_t superframe(CoreEngine& engine) {
+        return engine.superframe_;
+    }
+    static size_t cache_entries_in_use(CoreEngine& engine) {
+        size_t n = 0;
+        for (const DescriptorCacheEntry& e : engine.descriptors_) {
+            n += e.in_use ? 1u : 0u;
+        }
+        return n;
+    }
+};
+} // namespace omgp::core
+
+using Bk = omgp::core::CoreEngineTestSeam;
+
+namespace {
+
+// =================================================================================================
+// Descriptor building: raw TLV records, so a case controls record ORDER exactly
+// =================================================================================================
+
+struct Rec {
+    uint8_t type;
+    std::vector<uint8_t> value;
+};
+
+void put_u16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    v.push_back(static_cast<uint8_t>(x >> 8));
+}
+void put_str(std::vector<uint8_t>& v, const char* s) {
+    v.insert(v.end(), s, s + std::strlen(s));
+}
+
+constexpr uint8_t kModuleScope = 0xFF; // protocol-l3 §4.1 PARAM.scope: 0xFF = module-scoped
+constexpr uint8_t kKindContinuous = 0;
+constexpr uint8_t kKindEnum = 2;
+// Not a protocol-l3 §4.1 record type, nor in protocol/omgp-protocol.yaml's tlv_types: an unknown
+// record, skipped by length (§4, CLAUDE.md rule 7).
+constexpr uint8_t kUnknownType = 0x60;
+
+Rec channel(uint8_t index) {
+    Rec r{omgp::TLV_CHANNEL, {index}};
+    put_str(r.value, "ch");
+    return r;
+}
+Rec param(uint8_t id, uint8_t scope, uint8_t kind = kKindContinuous, const char* name = "p") {
+    Rec r{omgp::TLV_PARAM, {id, scope, kind}};
+    put_u16(r.value, 0);
+    put_str(r.value, name);
+    return r;
+}
+Rec param_enum(uint8_t id, uint8_t index) {
+    Rec r{omgp::TLV_PARAM_ENUM, {id, index}};
+    put_str(r.value, "e");
+    return r;
+}
+Rec unknown(uint8_t fill) {
+    // Its value deliberately LOOKS like a PARAM_ENUM naming param 0xEE and a PARAM scoped to
+    // channel 0xEE — if the pass ever interpreted an unknown record, these would dangle.
+    return Rec{kUnknownType, {0xEE, 0xEE, fill}};
+}
+
+// Every record protocol-l3 §4.1 marks required except CHANNEL and PARAM, which each case supplies.
+std::vector<Rec> required_base() {
+    std::vector<Rec> r;
+    r.push_back(Rec{omgp::TLV_PROTOCOL, {1, 0}});
+    r.push_back(Rec{omgp::TLV_MODULE_TYPE, {omgp::MODULE_TYPE_CODES[0]}});
+    Rec name{omgp::TLV_NAME, {}};
+    put_str(name.value, "admission-under-test");
+    r.push_back(name);
+    Rec mfr{omgp::TLV_MANUFACTURER, {}};
+    put_str(mfr.value, "omgp");
+    r.push_back(mfr);
+    Rec model{omgp::TLV_MODEL_ID, {}};
+    put_u16(model.value, 0x5150);
+    put_u16(model.value, 7);
+    put_u16(model.value, 1);
+    r.push_back(model);
+    Rec sw{omgp::TLV_SWITCHING, {0}};
+    put_u16(sw.value, 10);
+    r.push_back(sw);
+    Rec audio{omgp::TLV_AUDIO, {0x01, 0}};
+    put_u16(audio.value, 1000);
+    put_u16(audio.value, 1000);
+    r.push_back(audio);
+    Rec lv{omgp::TLV_POWER_LV, {}};
+    for (int i = 0; i < 4; ++i) {
+        put_u16(lv.value, 10);
+    }
+    r.push_back(lv);
+    return r;
+}
+
+std::vector<uint8_t> serialise(const std::vector<Rec>& recs) {
+    std::vector<uint8_t> out;
+    for (const Rec& r : recs) {
+        REQUIRE(r.value.size() <= 255u);
+        out.push_back(r.type);
+        out.push_back(static_cast<uint8_t>(r.value.size()));
+        out.insert(out.end(), r.value.begin(), r.value.end());
+    }
+    REQUIRE(out.size() <= omgp::LIMIT_max_descriptor_bytes);
+    return out;
+}
+
+// The required base followed by `tail`, serialised — and asserted to pass the STREAMING validator,
+// so every verdict below is about what that validator cannot see.
+std::vector<uint8_t> blob_of(const std::vector<Rec>& tail) {
+    std::vector<Rec> all = required_base();
+    all.insert(all.end(), tail.begin(), tail.end());
+    std::vector<uint8_t> b = serialise(all);
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(b.data(), b.size(), report) == omgp::l3::Status::Ok);
+    return b;
+}
+
+AdmissionStatus admit(const std::vector<uint8_t>& b) {
+    return admit_descriptor(b.data(), b.size());
+}
+
+// The honest descriptor of #110 F7: two channels; a module-scoped enum parameter with two labels,
+// and one parameter scoped to each channel. Every PARAM_ENUM.param_id is declared and every
+// PARAM.scope resolves.
+std::vector<Rec> honest_tail() {
+    std::vector<Rec> t;
+    t.push_back(channel(0));
+    t.push_back(channel(1));
+    t.push_back(param(1, kModuleScope, kKindEnum));
+    t.push_back(param_enum(1, 0));
+    t.push_back(param_enum(1, 1));
+    t.push_back(param(2, 0));
+    t.push_back(param(3, 1));
+    return t;
+}
+
+// The same, with a PARAM_ENUM naming param 9, which nothing declares.
+std::vector<Rec> dangling_enum_tail() {
+    std::vector<Rec> t = honest_tail();
+    t.push_back(param_enum(9, 0));
+    return t;
+}
+
+// The same, with a PARAM scoped to channel 5, which nothing declares.
+std::vector<Rec> dangling_scope_tail() {
+    std::vector<Rec> t = honest_tail();
+    t.push_back(param(4, 5));
+    return t;
+}
+
+// A random byte, or (half the time) one of the three record types the pass interprets.
+uint8_t biased_byte(uint8_t r) {
+    if (r & 0x80u) {
+        return r;
+    }
+    if (r % 3u == 0u) {
+        return omgp::TLV_CHANNEL;
+    }
+    return r % 3u == 1u ? omgp::TLV_PARAM : omgp::TLV_PARAM_ENUM;
+}
+
+// `recs` with an unknown record before, between and after every one of them.
+std::vector<Rec> interleave_unknown(const std::vector<Rec>& recs) {
+    std::vector<Rec> out;
+    uint8_t fill = 0;
+    out.push_back(unknown(fill++));
+    for (const Rec& r : recs) {
+        out.push_back(r);
+        out.push_back(unknown(fill++));
+    }
+    return out;
+}
+
+} // namespace
+
+// =================================================================================================
+// The pass itself
+// =================================================================================================
+
+TEST_CASE("#160: the honest descriptor from #110 F7 is admitted Ok") {
+    CHECK(admit(blob_of(honest_tail())) == AdmissionStatus::Ok);
+}
+
+TEST_CASE("#160: a PARAM_ENUM whose param_id matches no PARAM is rejected DanglingParamEnum") {
+    CHECK(admit(blob_of(dangling_enum_tail())) == AdmissionStatus::DanglingParamEnum);
+    // The minimal shape: one channel, one parameter, one enum label for a different id.
+    CHECK(admit(blob_of({channel(0), param(1, 0), param_enum(2, 0)})) ==
+          AdmissionStatus::DanglingParamEnum);
+}
+
+TEST_CASE("#160: a PARAM whose scope is neither 0xFF nor a declared CHANNEL.index is rejected "
+          "DanglingParamScope") {
+    CHECK(admit(blob_of(dangling_scope_tail())) == AdmissionStatus::DanglingParamScope);
+    CHECK(admit(blob_of({channel(0), param(1, 1)})) == AdmissionStatus::DanglingParamScope);
+    // 0xFE is one below the module-scope sentinel: an ordinary channel index, undeclared here.
+    CHECK(admit(blob_of({channel(0), param(1, 0xFE)})) == AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160: the two rejection statuses are distinct from each other, from Ok, and from every "
+          "l3::Status") {
+    // Distinct from every l3::Status by construction: AdmissionStatus is its own enum class, so no
+    // value of it IS an l3::Status and none converts to one implicitly (the language, not a
+    // convention). Asserted here so a later `using AdmissionStatus = l3::Status` fails to compile.
+    STATIC_REQUIRE_FALSE(std::is_same<AdmissionStatus, omgp::l3::Status>::value);
+    STATIC_REQUIRE_FALSE(std::is_convertible<AdmissionStatus, omgp::l3::Status>::value);
+    CHECK(AdmissionStatus::DanglingParamEnum != AdmissionStatus::DanglingParamScope);
+    CHECK(AdmissionStatus::DanglingParamEnum != AdmissionStatus::Ok);
+    CHECK(AdmissionStatus::DanglingParamScope != AdmissionStatus::Ok);
+}
+
+TEST_CASE("#160: module scope 0xFF resolves with or without a CHANNEL of that index") {
+    CHECK(admit(blob_of({channel(0), param(1, kModuleScope)})) == AdmissionStatus::Ok);
+    // A CHANNEL may itself carry index 0xFF; a 0xFF-scoped PARAM is admitted either way.
+    CHECK(admit(blob_of({channel(kModuleScope), param(1, kModuleScope)})) == AdmissionStatus::Ok);
+}
+
+TEST_CASE("#160: the edges of the u8 key space resolve — param_id 0 and 255, channel index 0 and "
+          "254") {
+    CHECK(admit(blob_of({channel(0), channel(0xFE), param(0, 0), param(0xFF, 0xFE),
+                         param_enum(0, 0), param_enum(0xFF, 0)})) == AdmissionStatus::Ok);
+    // ...and only when declared: drop each declaration in turn and the reference dangles.
+    CHECK(admit(blob_of({channel(0), param(0, 0), param_enum(0xFF, 0)})) ==
+          AdmissionStatus::DanglingParamEnum);
+    CHECK(admit(blob_of({channel(0xFE), param(0xFF, 0xFE), param_enum(0, 0)})) ==
+          AdmissionStatus::DanglingParamEnum);
+    CHECK(admit(blob_of({channel(0xFE), param(1, 0)})) == AdmissionStatus::DanglingParamScope);
+    CHECK(admit(blob_of({channel(0), param(1, 0xFE)})) == AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160: a reference resolves only against its OWN key space — a CHANNEL.index never "
+          "declares a param_id, nor a param_id a channel") {
+    // channel 3 exists, param 3 does not: an enum for param 3 dangles.
+    CHECK(admit(blob_of({channel(3), param(1, 3), param_enum(3, 0)})) ==
+          AdmissionStatus::DanglingParamEnum);
+    // param 3 exists, channel 3 does not: a param scoped to channel 3 dangles.
+    CHECK(admit(blob_of({channel(0), param(3, 0), param(4, 3)})) ==
+          AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160: an enum LABEL index is not a reference — PARAM_ENUM.index needs no declaration") {
+    CHECK(admit(blob_of({channel(0), param(1, 0, kKindEnum), param_enum(1, 200)})) ==
+          AdmissionStatus::Ok);
+}
+
+TEST_CASE("#160: with both kinds of dangling reference, the verdict names the FIRST in blob "
+          "order") {
+    CHECK(admit(blob_of({channel(0), param(1, 0), param_enum(9, 0), param(2, 7)})) ==
+          AdmissionStatus::DanglingParamEnum);
+    CHECK(admit(blob_of({channel(0), param(1, 0), param(2, 7), param_enum(9, 0)})) ==
+          AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160 order-independence: a PARAM_ENUM before its PARAM, and a PARAM before its CHANNEL, "
+          "are both admitted") {
+    // This is what makes it a second pass: a single pass that checked each reference against what
+    // it had seen SO FAR would reject both of these.
+    CHECK(admit(blob_of({channel(0), param_enum(1, 0), param(1, 0, kKindEnum)})) ==
+          AdmissionStatus::Ok);
+    CHECK(admit(blob_of({param(1, 2), channel(2)})) == AdmissionStatus::Ok);
+    // The whole honest descriptor reversed: every reference precedes what it names.
+    std::vector<Rec> rev = honest_tail();
+    std::vector<Rec> reversed(rev.rbegin(), rev.rend());
+    CHECK(admit(blob_of(reversed)) == AdmissionStatus::Ok);
+    // ...and ordering does not rescue a reference that dangles everywhere.
+    std::vector<Rec> bad = dangling_enum_tail();
+    CHECK(admit(blob_of(std::vector<Rec>(bad.rbegin(), bad.rend()))) ==
+          AdmissionStatus::DanglingParamEnum);
+    bad = dangling_scope_tail();
+    CHECK(admit(blob_of(std::vector<Rec>(bad.rbegin(), bad.rend()))) ==
+          AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160 rule 7: unknown TLV types interleaved with the referenced records do not change "
+          "the verdict") {
+    struct Case {
+        const char* name;
+        std::vector<Rec> tail;
+        AdmissionStatus want;
+    };
+    const std::vector<Case> cases = {
+        {"honest", honest_tail(), AdmissionStatus::Ok},
+        {"dangling enum", dangling_enum_tail(), AdmissionStatus::DanglingParamEnum},
+        {"dangling scope", dangling_scope_tail(), AdmissionStatus::DanglingParamScope},
+    };
+    for (const Case& c : cases) {
+        INFO(c.name);
+        CHECK(admit(blob_of(c.tail)) == c.want);
+        CHECK(admit(blob_of(interleave_unknown(c.tail))) == c.want);
+    }
+}
+
+TEST_CASE("#160: a descriptor with no CHANNEL, PARAM or PARAM_ENUM at all references nothing and "
+          "is admitted — including the empty blob") {
+    // Not a validate_descriptor-accepted blob (CHANNEL is required); the pass is not the place
+    // that says so (out of scope: #154 / the streaming validator).
+    CHECK(admit_descriptor(nullptr, 0) == AdmissionStatus::Ok);
+    const std::vector<uint8_t> base = serialise(required_base());
+    CHECK(admit(base) == AdmissionStatus::Ok);
+}
+
+TEST_CASE("#160: a known record that does not decode neither declares nor references") {
+    // A 1-byte PARAM (malformed: the shortest legal one is 5 bytes) does not declare param 1, so
+    // the well-formed PARAM_ENUM for param 1 dangles. A 1-byte PARAM_ENUM references nothing.
+    std::vector<Rec> recs = required_base();
+    recs.push_back(channel(0));
+    recs.push_back(Rec{omgp::TLV_PARAM, {1}});
+    recs.push_back(param_enum(1, 0));
+    CHECK(admit(serialise(recs)) == AdmissionStatus::DanglingParamEnum);
+    recs = required_base();
+    recs.push_back(channel(0));
+    recs.push_back(Rec{omgp::TLV_PARAM_ENUM, {9}});
+    CHECK(admit(serialise(recs)) == AdmissionStatus::Ok);
+    // A malformed CHANNEL (empty value) declares no channel 0.
+    recs = required_base();
+    recs.push_back(Rec{omgp::TLV_CHANNEL, {}});
+    recs.push_back(param(1, 0));
+    CHECK(admit(serialise(recs)) == AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160 rule 7: arbitrary and truncated bytes never crash, hang or over-read") {
+    // A record whose length runs past the end: the walk stops at it. Everything before it still
+    // counts, so a dangling reference before the overrun is still found.
+    std::vector<uint8_t> b = blob_of({channel(0), param(1, 0), param_enum(9, 0)});
+    b.push_back(omgp::TLV_PARAM);
+    b.push_back(200); // claims 200 value bytes; none follow
+    CHECK(admit(b) == AdmissionStatus::DanglingParamEnum);
+    // Every prefix of an honest and a dangling blob, read through an exact-size heap copy so ASan
+    // sees any read past its end.
+    for (const std::vector<uint8_t>& whole :
+         {blob_of(honest_tail()), blob_of(dangling_enum_tail()), blob_of(dangling_scope_tail())}) {
+        for (size_t n = 0; n <= whole.size(); ++n) {
+            std::unique_ptr<uint8_t[]> copy(new uint8_t[n == 0 ? 1 : n]);
+            std::memcpy(copy.get(), whole.data(), n);
+            (void)admit_descriptor(copy.get(), n);
+        }
+    }
+    // A deterministic pseudo-random sweep (xorshift32, fixed seed — no wall clock, rule 3).
+    uint32_t x = 0x1600A11Du;
+    for (int round = 0; round < 2000; ++round) {
+        const size_t n = 1u + (x % omgp::LIMIT_max_descriptor_bytes);
+        std::unique_ptr<uint8_t[]> buf(new uint8_t[n]);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            // Bias towards the three record types the pass interprets, so the sweep reaches its
+            // declare/check paths rather than only skipping unknown records.
+            buf[i] = biased_byte(static_cast<uint8_t>(x));
+        }
+        const AdmissionStatus a = admit_descriptor(buf.get(), n);
+        CHECK(admit_descriptor(buf.get(), n) == a); // a function of the bytes alone
+    }
+}
+
+TEST_CASE("#160 rule 5: the pass allocates nothing — HEAP_FREE_SCOPE around the call") {
+    const std::vector<uint8_t> honest = blob_of(interleave_unknown(honest_tail()));
+    const std::vector<uint8_t> bad_enum = blob_of(dangling_enum_tail());
+    const std::vector<uint8_t> bad_scope = blob_of(dangling_scope_tail());
+    AdmissionStatus a = AdmissionStatus::DanglingParamEnum;
+    AdmissionStatus b = AdmissionStatus::Ok;
+    AdmissionStatus c = AdmissionStatus::Ok;
+    HEAP_FREE_SCOPE({
+        a = admit_descriptor(honest.data(), honest.size());
+        b = admit_descriptor(bad_enum.data(), bad_enum.size());
+        c = admit_descriptor(bad_scope.data(), bad_scope.size());
+    });
+    // The guard would pass vacuously if the calls had not run.
+    CHECK(a == AdmissionStatus::Ok);
+    CHECK(b == AdmissionStatus::DanglingParamEnum);
+    CHECK(c == AdmissionStatus::DanglingParamScope);
+}
+
+TEST_CASE("#160: the cap — a descriptor at limits.max_channels / max_params distinct keys, every "
+          "one referenced, is admitted Ok") {
+    // The working set is sized from LIMIT_max_channels / LIMIT_max_params (core/
+    // descriptor_admission.cpp). Each key is a u8, so at most 256 distinct ones exist; at the cap
+    // every bit of each bitmap is set and read. 256 CHANNEL records of 4 bytes are 1024 bytes and
+    // 256 PARAMs of 7 more would not fit in 2048 alongside them, so the two key spaces are filled
+    // in separate blobs (both validate_descriptor-accepted).
+    static_assert(omgp::LIMIT_max_channels == 256u && omgp::LIMIT_max_params == 256u,
+                  "this case fills exactly the u8 key space; revisit if the YAML cap changes");
+    std::vector<Rec> chans;
+    for (unsigned i = 0; i < omgp::LIMIT_max_channels; ++i) {
+        chans.push_back(channel(static_cast<uint8_t>(i)));
+    }
+    std::vector<Rec> all_channels = chans;
+    // One parameter scoped to the top channel index (0xFF is also the module sentinel, so 0xFE is
+    // the top channel a scope can only reach by declaration) and one to channel 0.
+    all_channels.push_back(param(1, 0xFE));
+    all_channels.push_back(param(2, 0));
+    CHECK(admit(blob_of(all_channels)) == AdmissionStatus::Ok);
+
+    std::vector<Rec> params = {channel(0)};
+    for (unsigned i = 0; i < omgp::LIMIT_max_params; ++i) {
+        // Unnamed: the minimum 7-byte PARAM (protocol-l3 §4.1), so 256 of them fit in 2048 bytes.
+        params.push_back(param(static_cast<uint8_t>(i), kModuleScope, kKindContinuous, ""));
+    }
+    params.push_back(param_enum(0, 0));
+    params.push_back(param_enum(0xFF, 0));
+    CHECK(admit(blob_of(params)) == AdmissionStatus::Ok);
+}
+
+// =================================================================================================
+// The engine: the rejected state, its report, and re-attach
+// =================================================================================================
+
+namespace {
+
+uint64_t byte_us() {
+    return omgp::link::byte_time_us(omgp::TRUNK_bit_rate);
+}
+
+struct Transcript {
+    std::vector<TranscriptEntry> lines;
+
+    static void record(void* ctx, const TranscriptEntry& e) {
+        static_cast<Transcript*>(ctx)->lines.push_back(e);
+    }
+    size_t count_for(uint8_t opcode, uint8_t node_id) const {
+        size_t n = 0;
+        for (const TranscriptEntry& l : lines) {
+            if (l.opcode == opcode && l.node_id == node_id) {
+                ++n;
+            }
+        }
+        return n;
+    }
+    size_t count_op(uint8_t opcode) const {
+        size_t n = 0;
+        for (const TranscriptEntry& l : lines) {
+            n += l.opcode == opcode ? 1u : 0u;
+        }
+        return n;
+    }
+    uint32_t last_superframe() const {
+        return lines.empty() ? 0u : lines.back().superframe;
+    }
+};
+
+struct Recorder {
+    std::vector<LifecycleEvent> events;
+    std::vector<ParamRequestId> result_ids;
+
+    static void on_lifecycle(void* ctx, LifecycleEvent ev) {
+        static_cast<Recorder*>(ctx)->events.push_back(ev);
+    }
+    static void on_param_result(void* ctx, ParamRequestId id, ParamResult) {
+        static_cast<Recorder*>(ctx)->result_ids.push_back(id);
+    }
+    size_t count(LifecycleKind kind) const {
+        size_t n = 0;
+        for (const LifecycleEvent& e : events) {
+            n += e.kind == kind ? 1u : 0u;
+        }
+        return n;
+    }
+    size_t count_for(LifecycleKind kind, uint8_t node_id) const {
+        size_t n = 0;
+        for (const LifecycleEvent& e : events) {
+            n += (e.kind == kind && e.node_id == node_id) ? 1u : 0u;
+        }
+        return n;
+    }
+    LifecycleEvent first(LifecycleKind kind, uint8_t node_id) const {
+        for (const LifecycleEvent& e : events) {
+            if (e.kind == kind && e.node_id == node_id) {
+                return e;
+            }
+        }
+        FAIL("no delivery of the requested kind for that node");
+        return LifecycleEvent{};
+    }
+};
+
+struct Served {
+    std::vector<uint8_t> bytes;
+    uint16_t crc = 0;
+};
+
+Served served(const std::vector<uint8_t>& blob) {
+    Served s;
+    s.bytes = blob;
+    s.crc = omgp::l3::descriptor_crc(blob.data(), blob.size());
+    return s;
+}
+
+omgp::l3::StatusBlock ready() {
+    omgp::l3::StatusBlock b{};
+    b.state = omgp::STATE_READY;
+    b.uptime_s = 1;
+    return b;
+}
+
+// One backplane, one slot, occupied (or not), answering IDENTIFY for `d`, every READ_DESC from
+// `d`, and parameter operations successfully (so an honest module's SET_PARAM completes).
+std::vector<L3Step> slot_script(uint32_t occupied, const Served& d) {
+    omgp::l3::IdentifyResp r{};
+    r.major = 1;
+    r.minor = 0;
+    r.module_type = omgp::MODULE_TYPE_CODES[0];
+    r.desc_len = static_cast<uint16_t>(d.bytes.size());
+    r.desc_crc = d.crc;
+    std::vector<L3Step> s;
+    s.push_back(L3Step::of(SlotMapStep{1, occupied, 0x01u}));
+    s.push_back(L3Step::of(StatusStep{ready()}));
+    s.push_back(L3Step::of(IdentifyStep{r}));
+    s.push_back(L3Step::of(DescChunkStep{d.bytes.data(), static_cast<uint16_t>(d.bytes.size())}));
+    s.push_back(L3Step::of(ParamStep{true, 1, 0}));
+    return s;
+}
+
+// ONE MODULE PER BACKPLANE, for the reason test_core_descriptor_read.cpp's rig gives.
+class Rig {
+  public:
+    Rig() : node_(clock_) {
+        callbacks_.ctx = &recorder_;
+        callbacks_.on_lifecycle = &Recorder::on_lifecycle;
+        callbacks_.on_param_result = &Recorder::on_param_result;
+        engine_ = std::make_unique<CoreEngine>(node_, clock_, omgp::ADDR_host, callbacks_);
+        Bk::set_transcript(*engine_, &Transcript::record, &transcript_);
+        for (uint8_t addr = omgp::ADDR_backplane_min; addr <= omgp::ADDR_backplane_max; ++addr) {
+            absent_[addr] = L3Step::of(SilenceStep{});
+            node_.set_script(addr, &absent_[addr], 1);
+        }
+    }
+
+    void install(uint8_t addr, const std::vector<L3Step>& steps) {
+        scripts_[addr] = steps;
+        node_.set_script(addr, scripts_[addr].data(), scripts_[addr].size());
+    }
+
+    void step() {
+        now_us_ += byte_us();
+        node_.advance_to(now_us_);
+        engine_->run_superframe(now_us_);
+        if (drain_each_step_) {
+            engine_->drain_callbacks();
+        }
+    }
+    void step_bare() {
+        now_us_ += byte_us();
+        node_.advance_to(now_us_);
+        engine_->run_superframe(now_us_);
+    }
+    void set_drain_each_step(bool on) {
+        drain_each_step_ = on;
+    }
+    void detach_transcript() {
+        Bk::set_transcript(*engine_, nullptr, nullptr);
+    }
+
+    template <typename Done> void run_until(Done done, uint32_t horizon) {
+        uint32_t last = transcript_.last_superframe();
+        const uint32_t limit = last + horizon;
+        uint64_t idle = 0;
+        for (;;) {
+            step();
+            if (done()) {
+                return;
+            }
+            const uint32_t sf = transcript_.last_superframe();
+            if (sf != last) {
+                last = sf;
+                idle = 0;
+            } else if (++idle >= kStallSteps) {
+                FAIL("the engine opened no superframe after " << last << " within " << kStallSteps
+                                                              << " steps");
+            }
+            if (sf > limit) {
+                FAIL("superframe " << limit << " passed before the condition held");
+            }
+        }
+    }
+    void run_superframes(uint32_t n) {
+        const uint32_t target = transcript_.last_superframe() + n;
+        run_until([&] { return transcript_.last_superframe() >= target; }, n + 2u);
+    }
+    void run_for(uint64_t span_us) {
+        const uint64_t until = now_us_ + span_us;
+        while (now_us_ < until) {
+            step();
+        }
+    }
+
+    // The module id assigned to `bp`'s slot, or 0 if none is.
+    uint8_t node_behind(uint8_t bp) {
+        for (unsigned id = omgp::ADDR_module_min; id <= omgp::ADDR_module_max; ++id) {
+            const omgp::core::NodeRecord& n = Bk::node(*engine_, static_cast<uint8_t>(id));
+            if (n.in_use && n.backplane_addr == bp) {
+                return static_cast<uint8_t>(id);
+            }
+        }
+        return 0;
+    }
+
+    CoreEngine& engine() {
+        return *engine_;
+    }
+    Transcript& transcript() {
+        return transcript_;
+    }
+    Recorder& recorder() {
+        return recorder_;
+    }
+    uint64_t now_us() const {
+        return now_us_;
+    }
+
+  private:
+    static constexpr uint64_t kStallSteps = 1200;
+
+    FakeClock clock_;
+    MockL3Node node_;
+    Transcript transcript_;
+    Recorder recorder_;
+    CoreCallbacks callbacks_{};
+    std::unique_ptr<CoreEngine> engine_;
+    std::vector<L3Step> scripts_[omgp::link::kAddrCount];
+    L3Step absent_[omgp::link::kAddrCount];
+    uint64_t now_us_ = 0;
+    bool drain_each_step_ = true;
+};
+
+constexpr uint8_t kBp = omgp::ADDR_backplane_min;
+constexpr uint8_t kBp2 = omgp::ADDR_backplane_min + 1u;
+constexpr uint8_t kNode = omgp::ADDR_module_min; // the first id R-06 hands out
+constexpr size_t kChunk = omgp::LIMIT_max_l3_payload - 3u;
+
+size_t chunks_for(const Served& d) {
+    return (d.bytes.size() + kChunk - 1u) / kChunk;
+}
+
+size_t rejections(Rig& rig) {
+    return rig.recorder().count(LifecycleKind::NodeDescriptorRejected);
+}
+
+bool rejected(Rig& rig, uint8_t node) {
+    return rig.engine().discovery_state(node) == DiscoveryState::DescriptorRejected;
+}
+
+// Runs until `node` has been reported rejected at least once.
+void run_to_rejection(Rig& rig, uint8_t node = kNode) {
+    rig.run_until(
+        [&] { return rig.recorder().count_for(LifecycleKind::NodeDescriptorRejected, node) >= 1u; },
+        400u);
+}
+
+} // namespace
+
+TEST_CASE("#160: a module serving a dangling PARAM_ENUM enters the rejected state and is reported "
+          "once, naming DanglingParamEnum") {
+    const Served d = served(blob_of(dangling_enum_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::DanglingParamEnum);
+    // Never reported present: a rejected descriptor is not "fully identified and described".
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    // The whole descriptor was read — rejection is about content, not the read.
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == chunks_for(d));
+    // Not cached: a rejected descriptor holds no cache entry for a later hit to reuse.
+    CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+    CHECK(Bk::node(rig.engine(), kNode).descriptor == nullptr);
+}
+
+TEST_CASE("#160: a module serving a PARAM scoped to an undeclared channel enters the rejected "
+          "state, reported once, naming DanglingParamScope") {
+    const Served d = served(blob_of(dangling_scope_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::DanglingParamScope);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+}
+
+TEST_CASE("#160: the honest descriptor is admitted by the engine — Discovered, no rejection") {
+    const Served d = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.run_until([&] { return rig.engine().discovery_state(kNode) == DiscoveryState::Discovered; },
+                  400u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+}
+
+TEST_CASE("#160: in the rejected state the node receives no SET_PARAM, no SELECT_CHANNEL and no "
+          "further READ_DESC, and is reported exactly once") {
+    const Served d = served(blob_of(dangling_enum_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    const size_t reads = rig.transcript().count_for(omgp::OP_READ_DESC, kNode);
+    const size_t identifies = rig.transcript().count_for(omgp::OP_IDENTIFY, kNode);
+
+    // The application asks anyway: refused at the API, nothing queued.
+    CHECK(rig.engine().set_param(kNode, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+    CHECK(rig.engine().select_channel(kNode, 1) == CoreStatus::NotDiscovered);
+    ParamRequestId id = 0;
+    CHECK(rig.engine().get_param(kNode, 1, kModuleScope, id) == CoreStatus::NotDiscovered);
+
+    rig.run_superframes(100u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, kNode) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, kNode) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == reads);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == identifies);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rejected(rig, kNode));
+}
+
+TEST_CASE("#160 rule 3: elapsed time alone triggers no retry — the injected clock is advanced "
+          "across a whole SUSPECT-to-OFFLINE window") {
+    const Served d = served(blob_of(dangling_scope_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    const size_t reads = rig.transcript().count_for(omgp::OP_READ_DESC, kNode);
+    const size_t identifies = rig.transcript().count_for(omgp::OP_IDENTIFY, kNode);
+    const uint64_t start = rig.now_us();
+    // trunk §7's SUSPECT -> OFFLINE window (kModuleOfflineAfterSuspectUs), twice over, plus margin.
+    rig.run_for(2u * kModuleOfflineAfterSuspectUs + 10u * omgp::TRUNK_T_poll_us);
+    REQUIRE(rig.now_us() - start > kModuleOfflineAfterSuspectUs);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == reads);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == identifies);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rejected(rig, kNode));
+}
+
+TEST_CASE("#160: re-attach clears the rejected state and permits exactly one further "
+          "read-and-admit attempt; a still-dangling descriptor is rejected and reported once "
+          "more, then never again") {
+    const Served d = served(blob_of(dangling_enum_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    const size_t first_reads = rig.transcript().count_for(omgp::OP_READ_DESC, kNode);
+
+    // Physically removed...
+    rig.install(kBp, slot_script(0x00u, d));
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
+    CHECK_FALSE(rejected(rig, kNode));
+
+    // ...and re-inserted, still serving the dangling descriptor: one full read, one more report.
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.run_until([&] { return rejections(rig) == 2u; }, 400u);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) - first_reads == chunks_for(d));
+
+    // And that attempt is the only one this attach gets.
+    rig.run_superframes(100u);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) - first_reads == chunks_for(d));
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 2u);
+}
+
+TEST_CASE("#160: re-attach with a corrected descriptor is admitted — the rejection is not "
+          "remembered against the node id") {
+    const Served bad = served(blob_of(dangling_scope_tail()));
+    const Served good = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, bad));
+    run_to_rejection(rig);
+    rig.install(kBp, slot_script(0x00u, bad));
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
+    rig.install(kBp, slot_script(0x01u, good));
+    rig.run_until([&] { return rig.engine().discovery_state(kNode) == DiscoveryState::Discovered; },
+                  400u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+}
+
+TEST_CASE("#160: a module serving a dangling reference is reported once and never receives "
+          "SET_PARAM; an honest module in the same rig operates normally") {
+    // The rig-level shape of tests/scenarios/f7-descriptor-dangling-ref.yaml.
+    const Served bad = served(blob_of(dangling_enum_tail()));
+    const Served good = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, bad));
+    rig.install(kBp2, slot_script(0x01u, good));
+    rig.run_until(
+        [&] {
+            const uint8_t b = rig.node_behind(kBp);
+            const uint8_t g = rig.node_behind(kBp2);
+            return b != 0 && g != 0 && rejected(rig, b) &&
+                   rig.engine().discovery_state(g) == DiscoveryState::Discovered;
+        },
+        600u);
+    const uint8_t bad_id = rig.node_behind(kBp);
+    const uint8_t good_id = rig.node_behind(kBp2);
+    REQUIRE(bad_id != good_id);
+
+    CHECK(rig.engine().set_param(bad_id, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+    REQUIRE(rig.engine().set_param(good_id, 1, kModuleScope, 1) == CoreStatus::Ok);
+    rig.run_until([&] { return rig.transcript().count_for(omgp::OP_SET_PARAM, good_id) >= 1u; },
+                  100u);
+    rig.run_superframes(50u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, bad_id) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, good_id) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDescriptorRejected, bad_id) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDescriptorRejected, good_id) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, good_id) == 1u);
+    CHECK(rig.engine().discovery_state(good_id) == DiscoveryState::Discovered);
+}
+
+TEST_CASE("#160: every node reading the SAME rejected descriptor is rejected and reported once "
+          "each — a waiter is not left reading nor handed a Discovered state") {
+    // Two modules serving byte-identical (so identically keyed) dangling descriptors. Whether the
+    // second waits on the first's read (on_identify()'s shared-entry path) or reads its own after
+    // the first's entry is freed, each must end rejected, reported once.
+    const Served d = served(blob_of(dangling_enum_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.install(kBp2, slot_script(0x01u, d));
+    rig.run_until([&] { return rejections(rig) == 2u; }, 600u);
+    const uint8_t a = rig.node_behind(kBp);
+    const uint8_t b = rig.node_behind(kBp2);
+    REQUIRE(a != 0);
+    REQUIRE(b != 0);
+    CHECK(rejected(rig, a));
+    CHECK(rejected(rig, b));
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDescriptorRejected, a) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDescriptorRejected, b) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+    rig.run_superframes(50u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 2u);
+}
+
+TEST_CASE("#160 rule 5: reaching the rejected state, and its report, allocate nothing after init") {
+    const Served d = served(blob_of(dangling_enum_tail()));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.set_drain_each_step(false);
+    rig.detach_transcript();
+    rig.recorder().events.reserve(256u);
+    // Enough steps for enrolment, IDENTIFY and the whole read at one superframe each, with margin.
+    const int steps = static_cast<int>(200u * omgp::TRUNK_T_poll_us / byte_us());
+    HEAP_FREE_SCOPE({
+        for (int i = 0; i < steps; ++i) {
+            rig.step_bare();
+        }
+        rig.engine().drain_callbacks(64);
+    });
+    // The guard would pass vacuously if nothing had happened.
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+}

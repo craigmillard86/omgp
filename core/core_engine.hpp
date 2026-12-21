@@ -388,6 +388,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Enters DescriptorUnreadable and reports `why` once. Frees an incomplete cache entry this
     // node keyed, as every other abandoned read does.
     void enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why);
+    // protocol-l3 §4 "Referential integrity" (#160): the just-completed `entry` failed the
+    // integrity pass with `verdict`. Every node reading it enters DescriptorRejected and is
+    // reported once; the entry is freed, never cached.
+    void reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict);
     // Records the outstanding request's identity for the ERR_BUSY budget (#157).
     void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
     // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:

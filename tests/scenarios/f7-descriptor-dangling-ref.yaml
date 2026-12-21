@@ -1,0 +1,50 @@
+# Scenario: a module serves a descriptor with a dangling reference, beside an honest control
+# (#160; protocol-l3 §4 "Referential integrity", #110 F7(4)).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only and asserts nothing about the
+# host-core today. The same outcomes are pinned by tests/unit/test_core_descriptor_admission.cpp,
+# "#160: a module serving a dangling reference is reported once and never receives SET_PARAM; an
+# honest module in the same rig operates normally", and its neighbours (maintainer evidence ruling
+# 2026-12-20, on #160). The `override:` keys below name module behaviours F4's virtual modules do
+# not have yet; they are configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): bp1/slot0 serves a well-formed, CRC-correct descriptor whose
+# PARAM_ENUM names a param_id no PARAM declares — l3::validate_descriptor accepts it; the host's
+# second pass does not. The host reads it once, rejects it, reports NODE_DESCRIPTOR_REJECTED once,
+# and sends that node no SET_PARAM (and no further READ_DESC) however long the rig runs. bp2/slot0
+# is the honest control: the same module file, unmodified, is discovered and its SET_PARAM completes.
+# The rejected state's name is pending a ruling (docs/OPEN-QUESTIONS.md 2026-12-21, #160).
+name: f7-descriptor-dangling-ref
+requirement: "#160 (protocol-l3 §4 host admission rules: referential integrity; #110 F7(4))"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {descriptor_append: {param_enum: {param_id: 0xEE, index: 0, label: "x"}}}  # 0xEE undeclared
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json            # honest control
+
+script:
+  - boot: {}
+  - advance_ms: 200                                     # enrolment, IDENTIFY and the full read
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, status: DANGLING_PARAM_ENUM}
+  - expect: {node: bp2/slot0, state: READY}
+  - set_param: {node: bp1/slot0, param: 1, value: 100}  # refused by the host: not discovered
+  - set_param: {node: bp2/slot0, param: 1, value: 100}
+  - advance_ms: 1500                                    # past a whole SUSPECT -> OFFLINE window
+  - expect_request_count: {target: bp1/slot0, opcode: SET_PARAM, count: 0}
+  - expect_request_count: {target: bp2/slot0, opcode: SET_PARAM, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, count: 1}
+  - expect_no_event: {source: bp2/slot0, type: NODE_DESCRIPTOR_REJECTED}

@@ -2,6 +2,12 @@
 // The input is the raw blob. Invariants checked: the cursor never reads past the blob
 // (ASan), a validated blob re-emits byte-identically through DescriptorWriter::add_raw,
 // and every typed decoder accepts or rejects each record without crashing.
+// Since #160 every blob is also fed to host-core's referential-integrity pass
+// (core::admit_descriptor, protocol-l3 §4), whether validate_descriptor accepted it or not, so the
+// blobs it accepts are a subset of what this covers. Checked: no crash, hang or read outside the
+// blob (ASan/UBSan), and the verdict depends on the bytes alone (the same blob twice gives the
+// same answer).
+#include "core/descriptor_admission.hpp"
 #include "l3/l3_descriptor.hpp"
 #include "omgp_protocol.h"
 
@@ -45,6 +51,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         (void)decode_vendor(v, l);
         (void)check_record(v.type, v.value, v.len);
     }
+
+    const omgp::core::AdmissionStatus admitted = omgp::core::admit_descriptor(data, size);
+    if (omgp::core::admit_descriptor(data, size) != admitted)
+        __builtin_trap(); // the verdict is a function of the blob
 
     if (st == Status::Ok) {
         static uint8_t out[omgp::DESC_MAX_BYTES];

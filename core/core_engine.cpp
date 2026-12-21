@@ -2513,8 +2513,55 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         }
         break;
     }
+    // protocol-l3 §4 "Referential integrity" (#110 F7(4), #160): "Before admitting a descriptor
+    // the host runs a second pass over it and rejects one in which a PARAM_ENUM names a param_id
+    // no PARAM declares, or a PARAM is scoped to a channel no CHANNEL.index declares." Run here,
+    // on the one path that completes a fresh read, and BEFORE the entry is marked complete — so a
+    // rejected descriptor never becomes a cache entry, and a later cache hit (on_identify(),
+    // resume_desc_read()) can only ever hand a node a descriptor that passed. The desc_len == 0
+    // path in on_identify() skips it: zero bytes hold no reference, so the pass would return Ok.
+    const AdmissionStatus verdict = admit_descriptor(entry->blob, entry->len);
+    if (verdict != AdmissionStatus::Ok) {
+        reject_descriptor(*entry, verdict);
+        return;
+    }
     entry->complete = true;
     attach_descriptor(*entry);
+}
+
+void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict) {
+    // Every node waiting on this entry (on_identify()'s shared-read path) is served the same bytes
+    // under the same key, so every one of them is rejected — the same set attach_descriptor()
+    // would have marked Discovered. Not a trunk §7 health state (ruling 2026-12-20, #1136): link
+    // health and the backplane's own polling are untouched. The node draws no further trunk
+    // traffic because every module-addressed pass is gated on Discovered (as for
+    // DescriptorUnreadable — see enter_descriptor_unreadable()), and scan_identify() only takes
+    // Undiscovered / Identifying nodes, so no IDENTIFY or READ_DESC follows either.
+    // Reported once per attach by construction: a node is moved here only from ReadingDescriptor,
+    // and only a new NodeRecord (attach, R-06) ever moves it out.
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        NodeRecord& node = nodes_[node_index(id)];
+        if (!node.in_use || node.discovery != DiscoveryState::ReadingDescriptor) {
+            continue;
+        }
+        if (node.module_type != entry.module_type || node.desc_len != entry.len ||
+            node.desc_crc != entry.desc_crc) {
+            continue;
+        }
+        node.discovery = DiscoveryState::DescriptorRejected;
+        LifecycleEvent ev{};
+        ev.kind = LifecycleKind::NodeDescriptorRejected;
+        ev.node_id = id;
+        ev.rejected_status = verdict;
+        // The state is set whether or not the report is accepted (§8a drop-newest), as for
+        // DescriptorUnreadable: the defence must not depend on the application having room.
+        (void)enqueue_lifecycle(ev);
+    }
+    // Freed, never cached: a re-attach of the same module (same key) must read it afresh — §4's
+    // "one full read per physical attach" — rather than hit a cached rejection or, worse, a cached
+    // descriptor that was never admitted.
+    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    entry.in_use = false;
 }
 
 // --- parameter reporting (spec FR-023/FR-024, protocol-l3 §3.1) --------------------------------

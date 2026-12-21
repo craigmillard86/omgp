@@ -12,6 +12,7 @@
 //       specs/003-host-core-engine/contracts/core-cpp.md "Types".
 #pragma once
 
+#include "descriptor_admission.hpp"
 #include "omgp_protocol.h"
 
 #include <cstddef>
@@ -196,12 +197,20 @@ enum class CoreStatus : uint8_t {
 // DescriptorUnreadable (#161; protocol-l3 §4 "Read budget", #110 F8): the node spent its READ_DESC
 // budget for this attach, or its desc_crc changed without a re-insertion. It is not read again
 // until it is physically re-attached. APPENDED, so no existing enumerator's value moves.
+// DescriptorRejected (#160; protocol-l3 §4 "Referential integrity", #110 F7(4)): the descriptor
+// read at this attach was served whole and CRC-correct, but the referential-integrity pass
+// (core/descriptor_admission.hpp) rejected it. Like DescriptorUnreadable it is a host-side
+// condition, not a trunk §7 health state (ruling 2026-12-20, #1136), and it ends only at a physical
+// re-attach. §4 says the host "rejects" the descriptor but names no node state: the NAME is this
+// story's recommendation, recorded for a ruling in docs/OPEN-QUESTIONS.md (2026-12-21, #160), not
+// a spec term. APPENDED.
 enum class DiscoveryState : uint8_t {
     Undiscovered,
     Identifying,
     ReadingDescriptor,
     Discovered,
     DescriptorUnreadable,
+    DescriptorRejected,
 };
 
 struct DescriptorCacheEntry; // §5, below — NodeRecord holds a pointer to one
@@ -692,6 +701,10 @@ enum class LifecycleKind : uint8_t {
     // APPENDED, so no enumerator's value moves.
     NodeBusyBackoff,
     NodeBusyBackoffCleared,
+    // #160 (protocol-l3 §4 "Referential integrity", #110 F7(4)): a node entered
+    // DiscoveryState::DescriptorRejected, reported once per attach. LifecycleEvent::rejected_status
+    // names which reference dangled. A host-side fault in the 2026-12-20 sense (#1136). APPENDED.
+    NodeDescriptorRejected,
 };
 
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file
@@ -739,6 +752,10 @@ struct LifecycleEvent {
     // Demoted/DemotionCleared: node_id names a module, or (this true) a backplane whose MODULES
     // were demoted.
     bool demoted_is_backplane = false;
+    // NodeDescriptorRejected: the referential-integrity pass's verdict (never Ok on that kind).
+    // Meaningless for every other kind. Not a data-model.md §7 field — added with
+    // NodeDescriptorRejected, as `slot` and `refused_error` were added with theirs.
+    AdmissionStatus rejected_status = AdmissionStatus::Ok;
 };
 
 // --- §8a Pending-delivery element ----------------------------------------------------------

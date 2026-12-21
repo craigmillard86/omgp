@@ -10,6 +10,7 @@
 # link/responder.hpp, link/frame.hpp, link/byte_wire.hpp, sim/, cli/ or a platform header.
 add_library(omgp_core STATIC
   core_engine.cpp
+  descriptor_admission.cpp # #160: protocol-l3 §4's referential-integrity pass
 )
 # Both, since T020-T022 (#691-#693): core_engine.cpp needs link::Master and link::HealthTracker,
 # and now also l3/'s header, payload and descriptor codecs for IDENTIFY, READ_DESC, BP_SLOT_MAP

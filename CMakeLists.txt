@@ -134,6 +134,8 @@ omgp_add_catch_test(test_core_response_filter_property
                     tests/property/test_core_response_filter_property.cpp)
 # The READ_DESC response rule, the per-attach read budget and descriptor-unreadable (#161).
 omgp_add_catch_test(test_core_descriptor_read tests/unit/test_core_descriptor_read.cpp)
+# protocol-l3 §4's referential-integrity pass and the descriptor-rejected node state (#160).
+omgp_add_catch_test(test_core_descriptor_admission tests/unit/test_core_descriptor_admission.cpp)
 
 # --- host-only tools ---
 add_executable(crc_helper tools/crc_helper.cpp)
