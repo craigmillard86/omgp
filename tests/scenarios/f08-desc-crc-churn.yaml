@@ -1,0 +1,43 @@
+# Scenario: a module changes desc_crc on every IDENTIFY without being re-inserted (#110 F8; #161).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_descriptor_read.cpp, "#161 (protocol-l3 §4): a desc_crc that changes without a re-insertion is a fault signal,
+# reported once, and schedules ZERO further reads" and "... a detach then an attach resets the
+# read state and permits exactly one full read" (maintainer evidence ruling 2026-12-20,
+# on #161). The `override:` keys below name module behaviours F4's virtual modules do not have yet;
+# they are configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): "a desc_crc that changes without a re-insertion is itself a
+# fault signal, not a cue to re-read" (protocol-l3 §4). The host reports the change once and
+# schedules no read for the new crc. Unplugging and re-inserting the module resets its descriptor
+# state, and the host then performs exactly one full read.
+name: f08-desc-crc-churn
+requirement: "#161 (protocol-l3 §4 read budget, one read per physical attach; #110 F8)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {identify: crc_churn}              # a new desc_crc on every IDENTIFY
+
+script:
+  - boot: {}
+  - advance_ms: 500
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_CHANGED}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_CHANGED, count: 1}
+  - advance_ms: 1000
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_CHANGED, count: 1}
+  # Physically removed and re-inserted, now serving one stable descriptor: one full read.
+  - remove: {backplane: bp1, slot: 0}
+  - advance_ms: 100
+  - insert: {backplane: bp1, slot: 0, module: virtual-modules/dual-drive.json}
+  - advance_ms: 500
+  - expect_event: {source: bp1/slot0, type: NODE_REDISCOVERED}
+  - expect: {node: bp1/slot0, state: READY}

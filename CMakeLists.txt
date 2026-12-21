@@ -130,6 +130,8 @@ omgp_add_catch_test(test_core_channel tests/unit/test_core_channel.cpp)
 omgp_add_catch_test(test_core_response_filter tests/unit/test_core_response_filter.cpp)
 omgp_add_catch_test(test_core_response_filter_property
                     tests/property/test_core_response_filter_property.cpp)
+# The READ_DESC response rule, the per-attach read budget and descriptor-unreadable (#161).
+omgp_add_catch_test(test_core_descriptor_read tests/unit/test_core_descriptor_read.cpp)
 
 # --- host-only tools ---
 add_executable(crc_helper tools/crc_helper.cpp)

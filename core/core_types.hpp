@@ -193,7 +193,16 @@ enum class CoreStatus : uint8_t {
 // ReadingDescriptor: cache miss; READ_DESC chunks (R-09) in flight, bytes_received < desc_len.
 // Discovered: descriptor known (fresh read or cache hit); channel/parameter operations and
 // status polling begin.
-enum class DiscoveryState : uint8_t { Undiscovered, Identifying, ReadingDescriptor, Discovered };
+// DescriptorUnreadable (#161; protocol-l3 §4 "Read budget", #110 F8): the node spent its READ_DESC
+// budget for this attach, or its desc_crc changed without a re-insertion. It is not read again
+// until it is physically re-attached. APPENDED, so no existing enumerator's value moves.
+enum class DiscoveryState : uint8_t {
+    Undiscovered,
+    Identifying,
+    ReadingDescriptor,
+    Discovered,
+    DescriptorUnreadable,
+};
 
 struct DescriptorCacheEntry; // §5, below — NodeRecord holds a pointer to one
 
@@ -267,6 +276,15 @@ struct NodeRecord {
     // the node stays in ReadingDescriptor and is resumed at the bytes its cache entry already
     // holds. A stated divergence from R-07's ring order (docs/OPEN-QUESTIONS.md, 2026-09-28).
     uint32_t desc_stalled_superframe = 0;
+    // protocol-l3 §4 "Read budget" (#161, #110 F8): READ_DESC requests this engine has begun for
+    // this node since it was attached, against LIMIT_desc_read_attempt_budget. One per
+    // begin_request(), so an L2 retry of the same seq (trunk §7, below begin_request()) is never
+    // counted. Reset only with the record itself, i.e. on a physical attach or detach (R-06).
+    uint16_t desc_requests = 0;
+    // protocol-l3 §4: the desc_crc the first IDENTIFY answer of this attach carried. A later
+    // IDENTIFY with a different one, and no re-insertion between, is a fault signal.
+    bool attach_crc_known = false;
+    uint16_t attach_crc = 0;
     // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
     // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the
     // thing being tracked, and it is outstanding from the API call on. One per node, never a
@@ -622,6 +640,14 @@ enum class LifecycleKind : uint8_t {
     // `refused_channel` the channel asked for and `refused_error` the ERROR's own code. APPENDED
     // after every existing member, as NodeIdPoolExhausted was, so no enumerator's value moves.
     ChannelSwitchRefused,
+    // #161 (protocol-l3 §4 "Read budget", §3.1 READ_DESC response rule; #110 F8): a node entered
+    // DiscoveryState::DescriptorUnreadable, reported once per entry. Unreadable: its READ_DESC
+    // budget (LIMIT_desc_read_attempt_budget) ran out. Changed: an IDENTIFY answered a desc_crc
+    // different from the one recorded at this attach, with no re-insertion between ("itself a
+    // fault signal, not a cue to re-read"). Host-side faults in the 2026-12-20 sense (#1136):
+    // conditions host-core keeps and reports, not link-layer health states. APPENDED.
+    NodeDescriptorUnreadable,
+    NodeDescriptorChanged,
 };
 
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file
