@@ -412,7 +412,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     };
     BusyVerdict account_busy(const link::FrameFields& response, uint64_t now_us);
     BusyState* busy_state(uint8_t node_id);
-    // True while `node_id` is backed off: no host-initiated request is issued to it.
+    // True while `node_id` is backed off. What that actually gates, stated narrowly (rule 11; red
+    // team round 2 on #1228 found the wider wording this replaces overstated it): the four call
+    // sites in core_engine.cpp — a backplane's status poll / slot map, a module's IDENTIFY, a
+    // stalled READ_DESC retry, and an event drain. NOT gated, both deliberately: FR-003's
+    // enrolment probe, which is unconditional by spec and is the route back for a node this
+    // back-off helped drive OFFLINE; and application parameter/channel requests, which are not
+    // held and whose busy answer is reported to the application at once.
     bool busy_backoff_holds(uint8_t node_id, uint64_t now_us) const;
     // Encodes one L3 request (protocol-l3 §3) into request_buf_ and hands it to
     // link::Master::begin() addressed to `dst` (trunk §5). Records the transcript line and the
