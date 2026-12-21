@@ -57,9 +57,21 @@ struct EventStep {
 };
 // Accepts immediately (protocol-l3 §3.2); CHANNEL_SETTLED becomes drainable settle_delay_us
 // later, or never if !settles.
+//
+// `refuse_code` nonzero REFUSES the switch instead: the SELECT_CHANNEL is answered with a
+// protocol-l3 §3.1 ERROR carrying that code, and no CHANNEL_SETTLED is ever queued for it
+// (`settles`/`settle_delay_us` are then ignored). This is the one way a script makes a
+// SELECT_CHANNEL — and only a SELECT_CHANNEL — answer ERROR: a wildcard ErrorStep is taken by the
+// first request of ANY class that reaches it, which on a polled backplane is its status poll
+// (issue #1123). ERR_BUSY here models trunk §8's bridged answer, which on the wire is the same
+// ERROR frame from the same backplane address. Not part of contracts/mock-l3-node.md's step list,
+// in the same way set_answer_delay() is not: a test-double extension. No default member
+// initialiser: L3Step holds this in a union, which needs it trivially default-constructible, so
+// every script spells the third field out (0 = accept).
 struct ChannelStep {
     bool settles;
     uint64_t settle_delay_us;
+    uint8_t refuse_code;
 };
 struct ParamStep {
     bool ok;

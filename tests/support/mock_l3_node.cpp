@@ -449,6 +449,14 @@ void MockL3Node::answer(uint8_t node, const omgp::l3::Header& req, const omgp::l
             st = omgp::l3::encode_status_block(step->status.status, out, kPayloadCap, n);
             break;
         case L3Step::Kind::Channel:
+            if (step->channel.refuse_code != 0) {
+                // The switch is REFUSED (mock_l3_node.hpp's ChannelStep note): protocol-l3 §3.1's
+                // ERROR with the scripted code, and no CHANNEL_SETTLED is ever queued for it. An
+                // invalid code is refused by the codec and lands on the named-fault path below.
+                is_error = true;
+                st = build_error(step->channel.refuse_code, out, n);
+                break;
+            }
             st = build_channel(ns, step->channel, req, payload, tx_end, bad_request);
             break;
         case L3Step::Kind::Param:
