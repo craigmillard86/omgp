@@ -135,8 +135,21 @@ omgp::core::CoreEngine g_engine(g_wire, g_clock, omgp::ADDR_host, make_callbacks
 // from libmain.a and none of the below is linked at all. Returns an accumulator over the
 // engine's observable outputs so no call can be elided.
 extern "C" uint16_t omgp_core_smoke(void) {
-    // R-03: link::HealthTracker's listener seat. ENROLLED makes the backplane a status-poll
-    // target for run_superframe() (spec FR-002).
+    // R-03: link::HealthTracker's listener seat. This is the only use of link::HealthListener&
+    // here, so it is what forces the virtual dispatch the -fno-rtti vtable carries — which is the
+    // whole of what this call contributes to the link, and is true by construction.
+    //
+    // What it does NOT do, stated exactly (CLAUDE.md rule 11), because an earlier draft of this
+    // comment claimed it: it does not make the backplane a status-poll target for the loop below.
+    // It sets this engine's own BackplaneRecord::enrolled — read back by backplane_enrolled() at
+    // the end — which is only ONE of the two conditions FR-002's poll phase tests
+    // (core_engine.cpp, issue_next() Phase::Poll). The other is health_.poll_due(), and the
+    // tracker's own record for this address leaves UNENROLLED only on a VALID response
+    // (link/health.cpp, on_result()'s UNENROLLED case; trunk §6: "UNENROLLED never counts
+    // failures"). SmokeWire never answers, so poll_due() stays false and no status poll is ever
+    // issued, for any loop bound. Proved by reading those two functions; measured independently
+    // on PR #1229 (identical trunk bytes with and without this call), which is why the claim is
+    // corrected here rather than discharged by raising kSuperframes.
     omgp::link::HealthListener& listener = g_engine;
     listener.on_notice(omgp::link::Notice::ENROLLED, kBackplane);
 
