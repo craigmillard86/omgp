@@ -693,6 +693,63 @@ TEST_CASE("#158 receiver rule: only RESPONSES are screened — a header without 
     }
 }
 
+TEST_CASE("#158 receiver rule: a payload_len past LIMIT_max_l3_payload does not exempt a response "
+          "from the rule — the node_id byte is present and is judged; only a buffer shorter than "
+          "HEADER_LEN has no node_id to read") {
+    // decode_header() (l3/l3_header.cpp) fails for two different reasons and the rule must not
+    // treat them alike. Truncated: fewer than HEADER_LEN bytes arrived, so in[1] does not exist
+    // and there is no claim to judge. OutOfRange: the whole header is present and only
+    // payload_len is out of range, so the node_id byte is right there. L2 never interprets a
+    // payload (trunk §4), so a hostile backplane picks payload_len freely — if both reasons meant
+    // "accept", one byte would turn the rule off for every forged id. These headers are
+    // hand-written because encode_header() refuses to emit payload_len > LIMIT_max_l3_payload.
+    Rig rig;
+    const uint8_t mine = rig.bring_up(kBp1);
+    REQUIRE(mine != omgp::ADDR_module_max);
+    REQUIRE_FALSE(Bk::node(rig.engine(), omgp::ADDR_module_max).in_use);
+    uint8_t msg[omgp::l3::HEADER_LEN] = {};
+    msg[0] = omgp::OP_ERROR;
+    msg[1] = omgp::ADDR_module_max; // foreign: assigned to no slot of kBp1
+    msg[2] = 1;
+    msg[3] = static_cast<uint8_t>(omgp::FLAG_response);
+
+    omgp::link::FrameFields f{};
+    f.dst = omgp::ADDR_host;
+    f.src = kBp1;
+    f.response = true;
+    f.len = static_cast<uint8_t>(sizeof msg);
+    f.payload = msg;
+
+    SECTION("a foreign node_id is discarded and counted whatever payload_len says") {
+        // 0 and LIMIT_max_l3_payload are the control: the same answer with a legal payload_len,
+        // so that byte is the only variable across the four cases. LIMIT_max_l3_payload + 1 is
+        // the smallest value that leaves the legal range, so this is not an 0xFF curiosity.
+        const uint8_t plen =
+            GENERATE(uint8_t{0}, static_cast<uint8_t>(omgp::LIMIT_max_l3_payload),
+                     static_cast<uint8_t>(omgp::LIMIT_max_l3_payload + 1u), uint8_t{0xFF});
+        INFO("payload_len " << static_cast<unsigned>(plen));
+        msg[4] = plen;
+        CHECK_FALSE(Bk::screen_response(rig.engine(), f));
+        CHECK(rig.engine().discarded_responses(kBp1) == 1u);
+        CHECK(total_discards(rig.engine()) == 1u);
+    }
+    SECTION("an acceptable node_id stays accepted with an over-long payload_len: the rule judges "
+            "who answered, and the payload remains the per-opcode decoders' to refuse") {
+        msg[1] = mine;
+        msg[4] = 0xFF;
+        CHECK(Bk::screen_response(rig.engine(), f));
+        CHECK(total_discards(rig.engine()) == 0u);
+    }
+    SECTION("fewer than HEADER_LEN bytes: no node_id exists, so this rule does not judge it") {
+        const uint8_t len = GENERATE(uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4});
+        INFO("len " << static_cast<unsigned>(len));
+        msg[4] = 0xFF;
+        f.len = len;
+        CHECK(Bk::screen_response(rig.engine(), f));
+        CHECK(total_discards(rig.engine()) == 0u);
+    }
+}
+
 TEST_CASE("#158 receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT after "
           "TRUNK_suspect_after_failures discarded answers — each is a failed transaction, never a "
           "success, and no new health state") {

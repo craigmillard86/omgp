@@ -9,6 +9,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "fake_clock.hpp"
+#include "l3/l3_header.hpp"
 #include "link/link_types.hpp"
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
@@ -90,11 +91,19 @@ TEST_CASE("#158 property: response_node_id_acceptable() agrees with the rule on 
     SUCCEED("every (src, node_id) pair agreed over 48 tables");
 }
 
-TEST_CASE("#158 property: screen_response() never crashes or over-reads on arbitrary bytes") {
+TEST_CASE("#158 property: screen_response() never crashes or over-reads on arbitrary bytes, and "
+          "its VERDICT on them is the rule's") {
     omgp_test::FakeClock clock;
     omgp_test::MockL3Node wire(clock);
     CoreCallbacks cb{};
     CoreEngine engine(wire, clock, omgp::ADDR_host, cb);
+    // No slot is assigned on a freshly constructed engine, so the oracle's table is all -1 and
+    // "accepted" reduces to node_id == src. Asserted rather than assumed, because the oracle
+    // below is only independent of the engine if this holds.
+    for (unsigned id = omgp::ADDR_module_min; id <= omgp::ADDR_module_max; ++id) {
+        REQUIRE_FALSE(Bk::node(engine, static_cast<uint8_t>(id)).in_use);
+    }
+    const std::vector<int> unassigned(256, -1);
     std::mt19937 rng(158);
     for (uint32_t i = 0; i < 20000; ++i) {
         // An exactly-sized heap buffer per case, so ASan reports a read one byte past it.
@@ -109,7 +118,21 @@ TEST_CASE("#158 property: screen_response() never crashes or over-reads on arbit
         f.response = true;
         f.len = static_cast<uint8_t>(len);
         f.payload = bytes.empty() ? nullptr : bytes.data();
-        (void)Bk::screen(engine, f);
+        // The rule restated over RAW bytes: a buffer too short to hold a header carries no
+        // node_id to judge and is let through; so is a message without FLAG_response; anything
+        // else is judged on its node_id byte, whatever the remaining header bytes say. Written
+        // this way on purpose, so that a header defect that is not about node_id — an out-of-
+        // range payload_len, a reserved flag bit, an unknown opcode — cannot exempt a forged id.
+        const bool want = len < omgp::l3::HEADER_LEN
+                              ? true
+                              : ((bytes[3] & omgp::FLAG_response) == 0u
+                                     ? true
+                                     : oracle(unassigned, f.src, bytes[1]));
+        const bool got = Bk::screen(engine, f);
+        if (want != got) {
+            FAIL("case " << i << " len " << len << " src " << static_cast<unsigned>(f.src)
+                         << ": rule says " << want << ", engine says " << got);
+        }
     }
-    SUCCEED("20000 arbitrary responses screened");
+    SUCCEED("20000 arbitrary responses screened, every verdict the rule's");
 }
