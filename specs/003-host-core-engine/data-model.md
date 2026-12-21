@@ -80,6 +80,8 @@ struct NodeRecord {
     uint64_t last_measured_duration_us = 0;  // 0 = never measured; seeded conservatively on use
     uint8_t consecutive_overrun_superframes = 0;
     bool demoted = false;             // demand items drop to the back of their FIFO (R-07)
+    // trunk §7 ERR_BUSY budget (#157, amended 2026-12-21): see BusyState below.
+    BusyState busy{};
 };
 ```
 
@@ -89,6 +91,26 @@ state is SUSPECT/OFFLINE or the trunk is `bus_fault()` (R-03), independent of
 backplane's own forwarded notice. `event_faulted` and `demoted` are independent flags: a
 flooding node is not necessarily an expensive one, and vice versa; each has its own lifecycle
 report (§7).
+
+`BusyState` (#157, amended 2026-12-21; trunk §7, values ruled 2026-12-20 #1128): per node id,
+busy answers are counted per request, where the same request is the same opcode and payload
+(ruling 2026-12-21). It is held by `NodeRecord` for a module and by `BackplaneRecord` for a
+backplane's own requests:
+
+```cpp
+struct BusyRequestCount { bool used; uint8_t opcode; uint8_t payload_len;
+                          uint16_t payload_crc; uint8_t count; };
+inline constexpr size_t kBusyRequestSlots = 4;   // assumed sufficient; lowest count gives way
+struct BusyState {
+    BusyRequestCount requests[kBusyRequestSlots] = {};
+    bool backoff = false;     // backed off: no host-initiated request is issued to the node
+    bool exhausted = false;   // a budget was spent and no valid answer has come since
+    uint32_t interval_us = 0; // TRUNK_busy_backoff_base_ms, doubling, capped at the ceiling
+    uint64_t until_us = 0;    // back-off holds while now < until_us
+};
+```
+
+Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21).
 
 ## 4. Backplane record
 
@@ -114,6 +136,8 @@ struct BackplaneRecord {
     bool demoted = false;   // demotes only this backplane's MODULES' demand-item priority
                              // (R-07); the backplane's own status poll (FR-002) and the
                              // enrolment probe (FR-003) are never affected — see FR-028
+    BusyState busy{};       // #157 (amended 2026-12-21): the backplane's OWN requests' ERR_BUSY
+                             // budget (§3); a bridged busy charges the module, not this
 };
 ```
 
@@ -208,6 +232,13 @@ enum class LifecycleKind : uint8_t {
                                                              // budget spent / desc_crc changed
                                                              // without re-insertion; once per
                                                              // entry
+    NodeBusyBackoff, NodeBusyBackoffCleared,                // #157 (amended 2026-12-21): trunk
+                                                             // §7 — a node's ERR_BUSY budget
+                                                             // was spent and it is backed off /
+                                                             // a valid non-busy answer ended the
+                                                             // back-off; once per episode.
+                                                             // node_id: module id, or the
+                                                             // backplane's trunk address
 };
 
 struct LifecycleEvent {
