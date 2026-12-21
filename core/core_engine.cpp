@@ -1442,6 +1442,7 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
         return false;
     }
     ++l3_seq_;
+    note_request_signature(opcode, payload, len);
     tx_kind_ = kind;
     tx_addr_ = dst;
     tx_node_ = node_id;
@@ -1451,6 +1452,12 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
         transcript_(transcript_ctx_, entry);
     }
     return true;
+}
+
+void CoreEngine::note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len) {
+    tx_opcode_ = opcode;
+    tx_payload_len_ = len;
+    tx_payload_crc_ = len == 0u ? 0u : l3::descriptor_crc(payload, len);
 }
 
 void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us) {

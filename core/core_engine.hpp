@@ -382,6 +382,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Resume retry_stalled_desc(uint64_t now_us); // nodes whose last chunk made no progress
     // One READ_DESC for `node_id` at `offset`, at the R-09 chunk size (protocol-l3 §3.1).
     bool begin_desc_chunk(uint8_t node_id, uint16_t offset, uint64_t now_us);
+    // Records the outstanding request's identity for the ERR_BUSY budget (#157).
+    void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
     // Encodes one L3 request (protocol-l3 §3) into request_buf_ and hands it to
     // link::Master::begin() addressed to `dst` (trunk §5). Records the transcript line and the
     // outstanding-transaction state on success; returns false, having changed neither, when the
@@ -829,9 +831,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // --- the one outstanding transaction (trunk §3) -----------------------------------------
     TxKind tx_kind_ = TxKind::None;
-    uint8_t tx_addr_ = 0;       // trunk address the frame went to (a backplane, §5)
-    uint8_t tx_node_ = 0;       // L3 node id inside it (§8: the backplane bridges by node id)
-    uint16_t tx_offset_ = 0;    // ReadDesc only: the offset this chunk asked for (R-09)
+    uint8_t tx_addr_ = 0;    // trunk address the frame went to (a backplane, §5)
+    uint8_t tx_node_ = 0;    // L3 node id inside it (§8: the backplane bridges by node id)
+    uint16_t tx_offset_ = 0; // ReadDesc only: the offset this chunk asked for (R-09)
+    // trunk §7 ERR_BUSY budget (#157): what identifies the outstanding request as "the same
+    // request" (ruling 2026-12-21: opcode and payload, not seq). Set by begin_request().
+    uint8_t tx_opcode_ = 0;
+    uint8_t tx_payload_len_ = 0;
+    uint16_t tx_payload_crc_ = 0;
     uint64_t tx_issued_us_ = 0; // for FR-027's measurement — never a wall clock (rule 3)
     uint8_t l3_seq_ = 0;        // protocol-l3 §3: request/response correlation tag
     // ParamSet/ParamGet only: the operation this transaction carries, kept so its answer can be
