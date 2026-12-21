@@ -582,6 +582,15 @@ def test_core_has_one_translation_unit_or_this_guard_is_incomplete():
     # second lands, it needs its own entry point named from core_smoke.cpp — otherwise it is
     # dropped from the image silently, which is the whole failure mode this file guards.
     units = sorted(p.name for p in CORE_DIR.glob("*.cpp"))
-    assert units == ["core_engine.cpp"], (
+    # descriptor_admission.cpp (#160): its entry point admit_descriptor() is named from
+    # core_smoke.cpp, pinned by test_core_smoke_names_an_entry_point_of_every_core_unit below.
+    assert units == ["core_engine.cpp", "descriptor_admission.cpp"], (
         f"core/ now holds {units}: core_smoke.cpp must name an entry point from each new "
         "translation unit, and this assertion must be updated to list them")
+
+
+# One entry point per core/ translation unit the list above names. CoreEngine's are pinned by the
+# tests above; descriptor_admission.cpp's is its one public function (#160).
+@pytest.mark.parametrize("call", ["admit_descriptor"])
+def test_core_smoke_names_an_entry_point_of_every_core_unit(smoke, call):
+    assert declares(smoke, call), f"core_smoke.cpp never calls {call}()"
