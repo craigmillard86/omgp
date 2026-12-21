@@ -397,10 +397,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // 2026-12-20 #1132).
     enum class BusyVerdict : uint8_t {
         NotBusy,
-        // An answer L2 accepted whose L3 message, or whose ERROR body, the codecs reject. trunk
-        // §6/§7 key every recovery on a "valid response" and this is not one, so it resets no
-        // busy count and ends no back-off; nor is it one of §7's failed transactions (a timeout,
-        // a CRC failure, an exhausted budget), so it is scored as NEITHER.
+        // An answer L2 accepted that no reader can make an L3 message of: a buffer shorter than a
+        // header, a payload_len that does not match, or an OP_ERROR with no body to hold a code.
+        // trunk §6/§7 key every recovery on a "valid response" and this is not one, so it resets
+        // no busy count and ends no back-off; nor is it one of §7's failed transactions (a
+        // timeout, a CRC failure, an exhausted budget), so it is scored as NEITHER. An ERROR whose
+        // code is merely unallocated, or whose detail is over-long, IS an answer and is not this
+        // (rule 7; red team round 2 on #1228) — see account_busy().
         Undecodable,
         Untracked,
         WithinBudget,

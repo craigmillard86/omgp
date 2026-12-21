@@ -1585,20 +1585,37 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
     // every recovery ("recovers ... on its first valid response"). decode_message() is
     // opcode-agnostic, so an answer carrying an opcode this build does not know still decodes and
     // is valid — CLAUDE.md rule 7's forward compatibility is untouched; what fails here is bytes
-    // the codecs reject: a buffer shorter than a header, a payload_len that does not match, or an
-    // OP_ERROR whose error body does not decode. screen_response() cannot have filtered those: it
-    // reads node_id and nothing else, and exempts a buffer too short to hold a header (#158).
+    // no reader can make a message of: a buffer shorter than a header, a payload_len that does not
+    // match, or an OP_ERROR with no body to hold an error code. screen_response() cannot have
+    // filtered those: it reads node_id and nothing else, and exempts a buffer too short to hold a
+    // header (#158).
     bool decoded =
         l3::decode_message(response.payload, response.len, hdr, payload) == l3::Status::Ok;
     if (decoded && hdr.opcode == OP_ERROR) {
-        l3::ErrorResp err{};
-        decoded = l3::decode_error_resp(payload.data, payload.len, err) == l3::Status::Ok;
-        is_busy = decoded && err.code == ERR_BUSY;
+        // NOT l3::decode_error_resp(). That codec is right for a caller which must name the code it
+        // hands on — it is closed over the generated ERROR_CODES table and caps the detail at
+        // LIMIT_error_detail_max — and WRONG as §7's oracle, because §7 asks only whether the node
+        // ANSWERED. Red team round 2 on #1228 found both halves of that: an ERROR whose code is
+        // merely unallocated (the first value a future revision assigns) was scored "no answer at
+        // all", so a node answering every poll promptly stayed SUSPECT and went OFFLINE — a
+        // regression against main and against rule 7, whose unknown-is-ignored rule covers an
+        // unknown error code exactly as it covers an unknown opcode; and an ERR_BUSY with a detail
+        // over four bytes took the same path, so appending five bytes evaded §7's persistent-busy
+        // bound outright — no count, no back-off, no failed transaction, for ever.
+        //
+        // protocol-l3 §3.1 puts the error code in byte 0 of the body, so the code byte alone
+        // settles both questions this function asks. Read from the length-checked view
+        // decode_message() produced and only after its length is tested, so it is total for any
+        // bytes a node can send (rule 7) — the same shape as settle_completes_switch()'s read of a
+        // decoded detail. A body of zero bytes names no code and is not an ERROR message at all;
+        // that is the one OP_ERROR shape still scored Undecodable.
+        decoded = payload.data != nullptr && payload.len >= 1u;
+        is_busy = decoded && payload.data[0] == ERR_BUSY;
     }
     if (!decoded) {
         // Red team round 1 on #1228: taking the reset branch here wiped every count, the interval
-        // and the back-off, so one malformed or truncated frame per budget window made §7's
-        // persistent-busy bound unreachable — never backed off, never SUSPECT, never OFFLINE.
+        // and the back-off, so one unreadable frame per budget window made §7's persistent-busy
+        // bound unreachable — never backed off, never SUSPECT, never OFFLINE.
         // Nothing is touched instead, and complete_request() scores it as neither. §7 defines
         // "valid response" nowhere and its failed-transaction list is closed, so this reading is
         // recorded in docs/OPEN-QUESTIONS.md 2026-12-21 (option (a), ruling pending, taken as the

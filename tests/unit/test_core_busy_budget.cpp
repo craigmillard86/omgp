@@ -758,16 +758,20 @@ TEST_CASE("#157: one busy then one valid answer leaves the count at zero — a n
 //
 // trunk §7 conditions every recovery on a "valid response": "Such a node recovers as any OFFLINE
 // node does, on its first valid response", and §6's enrolment rule says the same. An answer L2
-// accepted, whose L3 node id passes the §5 receiver rule (#158), but whose message or error body
-// the codecs reject is not one — so it resets no busy count, ends no back-off, and is not a failed
+// accepted, whose L3 node id passes the §5 receiver rule (#158), but of which no reader can make an
+// L3 message at all, is not one — so it resets no busy count, ends no back-off, and is not a failed
 // transaction either (trunk §7 lists those: a timeout, a CRC failure, an exhausted busy budget).
 // It is therefore scored as NEITHER, exactly as a busy past an exhaustion is (#1132).
+//
+// "No reader can make a message of it" is narrow on purpose: a bad header, a payload_len that does
+// not match, or an OP_ERROR with no body to hold a code. An ERROR whose code is merely unallocated,
+// or whose detail runs past LIMIT_error_detail_max, IS an answer — see the next section.
 // =================================================================================================
 
 namespace {
-// A well-formed header naming the answering node whose PAYLOAD the codecs reject: an OP_ERROR
-// response with no error body at all. The shape a merely buggy module produces, not only a
-// hostile one.
+// A well-formed header naming the answering node whose payload is no message: an OP_ERROR response
+// with no error body at all, so there is not even a code byte. The shape a merely buggy module
+// produces, not only a hostile one.
 Msg undecodable_from(uint8_t node) {
     return response(node, omgp::OP_ERROR, nullptr, 0);
 }
@@ -872,6 +876,141 @@ TEST_CASE("#157 (CLAUDE.md rule 7): an answer carrying an UNKNOWN opcode still d
     poll(b.rig, future, t++);
     CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
     CHECK_FALSE(bp_busy(b.rig).backoff);
+}
+
+// =================================================================================================
+// What makes an ERROR answer READABLE for §7 (red team round 2 on PR #1228, findings 1 and 2)
+//
+// §7's "valid response" asks whether the NODE ANSWERED, and protocol-l3 §3.1 puts the error code
+// in byte 0 of an ERROR body — so that question is settled by the code byte alone. It is NOT
+// settled by whether this build's generated ERROR_CODES table allocates the value (CLAUDE.md rule
+// 7: an unallocated code is a FUTURE code, exactly as an unknown opcode is a future opcode), nor
+// by whether the detail fits LIMIT_error_detail_max. l3::decode_error_resp() enforces both —
+// correctly, for an SDK that must not hand a caller a code it cannot name — which makes it the
+// wrong oracle here. Using it, a node answering every poll promptly with a future error code was
+// scored "no answer at all" and driven to OFFLINE, and an ERR_BUSY with a five-byte detail evaded
+// §7's bound outright.
+// =================================================================================================
+
+namespace {
+// The lowest value this build's ERROR_CODES table does not allocate — what a future protocol
+// revision assigns. Derived from the generated table so that allocating 0x07 in the YAML moves
+// these cases to the next free value instead of silently making them test a known code.
+uint8_t unallocated_error_code() {
+    for (unsigned c = 1u; c <= 0xFFu; ++c) {
+        bool known = false;
+        for (const uint8_t k : omgp::ERROR_CODES) {
+            known = known || k == static_cast<uint8_t>(c);
+        }
+        if (!known) {
+            return static_cast<uint8_t>(c);
+        }
+    }
+    return 0u; // unreachable: ERROR_CODES has 6 entries and cannot cover 1..255
+}
+// A structurally PERFECT ERROR body — one code byte, no detail — carrying that future code. Built
+// by hand because l3::encode_error_resp() refuses, by design, to emit a code this build cannot
+// name.
+Msg future_error_code_from(uint8_t node) {
+    const uint8_t p[1] = {unallocated_error_code()};
+    return response(node, omgp::OP_ERROR, p, sizeof p);
+}
+// ERR_BUSY with a detail longer than LIMIT_error_detail_max (4) and well inside
+// LIMIT_max_l3_payload (59): an ERR_BUSY answer in substance that decode_error_resp() refuses.
+Msg fat_busy_from(uint8_t node) {
+    uint8_t p[1u + omgp::LIMIT_error_detail_max + 1u] = {};
+    p[0] = omgp::ERR_BUSY;
+    for (size_t i = 1; i < sizeof p; ++i) {
+        p[i] = static_cast<uint8_t>(i);
+    }
+    return response(node, omgp::OP_ERROR, p, sizeof p);
+}
+} // namespace
+
+TEST_CASE("#157 (CLAUDE.md rule 7): an ERROR carrying a code this build does not allocate is a "
+          "valid non-busy answer — it resets the budget and ends the back-off") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    poll(b.rig, future_error_code_from(kBp), t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+
+    // And it ends an ACTIVE back-off, reported once, as any other valid non-busy answer does.
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(bp_busy(b.rig).backoff);
+    poll(b.rig, future_error_code_from(kBp), t++);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    CHECK(bp_busy(b.rig).interval_us == 0u);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 1u);
+}
+
+TEST_CASE("#157 (trunk §7): a SUSPECT node that answers every poll with a future error code "
+          "recovers on the first of them and never reaches OFFLINE") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        poll_times_out(b.rig, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t suspect_at = t - 1u;
+    // trunk §7: "recovers as any OFFLINE node does, on its first valid response". A well-formed
+    // ERROR with an unallocated code is an answer, so §7's closed failed-transaction list (a
+    // timeout, a CRC failure, an exhausted budget) does not cover it either.
+    poll(b.rig, future_error_code_from(kBp), t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    for (uint32_t i = 0; i < 20u; ++i) {
+        poll(b.rig, future_error_code_from(kBp), t++);
+    }
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    const uint64_t offline_at =
+        suspect_at + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at + 1u);
+    CHECK(bp_health(b.rig) != omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#157 CONTROL: the same shape with an ALLOCATED code (ERR_INTERNAL) recovers the SUSPECT "
+          "node too — the only difference between the two frames is one payload byte") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        poll_times_out(b.rig, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint8_t known[1] = {omgp::ERR_INTERNAL};
+    poll(b.rig, response(kBp, omgp::OP_ERROR, known, sizeof known), t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+}
+
+TEST_CASE("#157 (trunk §7): an ERR_BUSY whose detail exceeds LIMIT_error_detail_max is still an "
+          "ERR_BUSY answer — it is counted, backed off, and reaches SUSPECT") {
+    BusyRig b;
+    const Msg fat = fat_busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, fat, t++);
+    }
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    poll(b.rig, fat, t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+    // §7's bound is reached by this answer exactly as it is by a bare ERR_BUSY: the remaining two
+    // exhaustions declare SUSPECT, and the dwell then runs to OFFLINE.
+    for (uint32_t i = 0; i < 2u * kBudget; ++i) {
+        poll(b.rig, fat, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t offline_at =
+        (t - 1u) + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
 }
 
 TEST_CASE("#157 [timing:busy_backoff]: the back-off holds up to, and not at, the instant its "
