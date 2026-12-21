@@ -75,6 +75,12 @@ NON_SECTION_9_KEYS = {
     "suspect_after_failures": "§7 node health threshold; §9 tabulates neither health threshold",
     "offline_after_suspect_ms": "§7 node health threshold (tests tag it [timing:offline_after_suspect] "
                                 "voluntarily; §9 does not list it, so this file does not require it)",
+    # #110 F1(b), values ruled 2026-12-20 (#1128). §7's ERR_BUSY budget is counted by host-core,
+    # which reads L3 answers; link/ never inspects a payload, so no `test_link_*` case can carry a
+    # boundary tag for these. Their boundary tests belong to #157 under tests/unit/test_core_*.
+    "busy_budget": "§7 ERR_BUSY budget; enforced in core/ (#157), not link/; §9 does not list it",
+    "busy_backoff_base_ms": "§7 ERR_BUSY back-off base; enforced in core/ (#157), not link/",
+    "busy_backoff_ceiling_ms": "§7 ERR_BUSY back-off ceiling; enforced in core/ (#157), not link/",
 }
 
 TAG_BY_SYMBOL = {**LINK_TRUNK_TAGS, **LIMIT_TAGS}

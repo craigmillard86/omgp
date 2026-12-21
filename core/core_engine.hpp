@@ -294,9 +294,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // ring's capacity (core_types.hpp's static_assert ties ParamRequestId's width to it), so a
     // fixed array is the whole pool and claiming is a first-free scan — no counter that could
     // hand out an id already outstanding, and no allocation (CLAUDE.md rule 5). An id is
-    // claimed by get_param() and released only when its result is DELIVERED, which is why
-    // drain_callbacks() starving the param ring would wedge the pool (the alternation there
-    // exists partly for this).
+    // claimed by get_param() and released when its result is DELIVERED or when that delivery
+    // is REFUSED by the full §8a ring (R-10 as ruled 2026-12-20, #1125).
     bool claim_request_id(ParamRequestId& out_id);
     void release_request_id(ParamRequestId id);
     // Shared admission check for both parameter calls: the node must be in use and Discovered.
@@ -732,8 +731,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
-    // delivered. Sized by the ring's capacity, which is also the id space (core_types.hpp's
-    // static_assert), so every id a first-free scan can return is addressable here.
+    // delivered or its delivery refused. Sized by the ring's capacity, which is also the id space
+    // (core_types.hpp's static_assert), so every id a first-free scan can return is addressable
+    // here.
     bool request_id_used_[LIMIT_max_nodes];
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe()'s producers

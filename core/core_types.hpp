@@ -442,9 +442,12 @@ struct DescriptorCacheEntry {
 // --- §8 Parameter request result (R-10) ----------------------------------------------------
 // Declared ahead of §6 because ParamOpItem carries a ParamRequestId.
 
-// Opaque; scoped to outstanding requests only and reused once its result has been delivered —
-// NOT a monotonically increasing global counter, which is why it stays a uint8_t sized against
-// the parameter FIFO's own fixed capacity rather than an unbounded value (R-10).
+// Opaque; scoped to outstanding requests only and reused once its result has been delivered, or
+// once that delivery has been refused by the full §8a ring (amended by maintainer ruling
+// 2026-12-20, docs/OPEN-QUESTIONS.md "Maintainer rulings on seven pending entries" item 3; a
+// refused delivery loses the result, so the id is released rather than held for ever) — NOT a
+// monotonically increasing global counter, which is why it stays a uint8_t sized against the
+// parameter FIFO's own fixed capacity rather than an unbounded value (R-10).
 using ParamRequestId = uint8_t;
 
 struct ParamResult {

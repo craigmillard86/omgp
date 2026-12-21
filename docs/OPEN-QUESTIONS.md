@@ -7912,3 +7912,209 @@ and none of the artefact amendments named in items 1, 3, 4 and 5 has landed with
 
 **Amends:** none. **Supersedes:** none. **Rules:** the entries named in items 1–6, to the extent
 stated. **Related:** #1112, #1113, #1114, #1116, #155, #156, #157.
+
+---
+
+## 2026-12-20 — #155: the 2026-09-06 #110 document amendments are enacted; trunk §6's poll regime is ruled
+
+**Context.** #155 is the document half of the #110 rulings of 2026-09-06 (entries "#110 F1" to
+"#110 F11" above). It sat unreleased as T3 human-directed work; the maintainer directed in session
+on 2026-12-20 that it be drafted as a pull request for maintainer review and merge. This entry
+records what that PR enacts, one new ruling it needed, and where it departs from #155's own text.
+
+**Enacted, each with its `(Amended …, #110 F<n>)` marker:**
+- `docs/trunk-link-layer.md` — §3 babble containment (F4); §5 receiver rule (F5); §6 status-poll
+  capacity and staleness (F2(b)); §7 definition of a failed transaction and the 8-answer `ERR_BUSY`
+  budget (F1(b)); §8 mandatory slot recovery (F1(a)), unforwardable module message (F10), per-slot
+  IRQ# (F11); §10.5 marked ruled.
+- `docs/protocol-l3.md` — §2 receiver rule (F5); §3 reserved flag bits (residue, FR-012); §3.1
+  `READ_DESC` response rule (F8); §3.4 drain policy (F6) and the unallocated-event-type narrowing
+  (ruling 2026-12-20, item 5 of the rulings entry above); §4 host admission rules (F7(4), F8);
+  §4.1 the cache is not a trust boundary (F3); §6 open question 4 marked ruled.
+- `docs/omgp-spec-v0.7.md` — §8 preset recall deadline and partial-completion report (F1(c)); §16
+  rail approval and the eFuse (F3, F7(5)); §18 class wins (F7(3)); §28 slot recovery and per-slot
+  IRQ# (F1(a), F11).
+
+**New ruling this PR needed — trunk §6.** F2(b) says status polls are "round-robin with a stated
+staleness bound". Host-core as built (spec 003 FR-002) polls every enrolled backplane every
+superframe. #110's arithmetic gives 480 µs per status poll and 380 µs per probe at the reference
+rate, so poll-all fits only up to 3 backplanes in a 2 ms superframe. **Ruling:** human, 2026-12-20,
+in session — every enrolled backplane is polled each superframe while that fits (P = 3 at the
+reference rate); above P, polls rotate, P per superframe, and each backplane is polled at least
+every ⌈N / P⌉ superframes. The options not taken: always round-robin (contradicts the engine even
+on a small rig) and keep poll-all with a 3-backplane cap (the specification's own example rig has
+4 to 5). Host-core implements the first regime only; the rotation is tracked in #1127 and is a
+recorded divergence until it lands (CLAUDE.md rule 11).
+
+**Departures from #155's own text, stated rather than silent:**
+1. *F4 is not re-amended.* Trunk §7, `specs/002-trunk-link-layer/data-model.md` §7 and
+   `contracts/link-cpp.md` were amended on 2026-09-13, and that ruling withdrew F4's "re-probes the
+   reference rate on a fixed cadence" and "returns when a quorum answers" clauses. So no
+   `T_rate_reprobe` symbol is introduced and neither `specs/002` file is touched. Only F4's §3
+   babble-containment sentence was still missing; it is added here.
+2. *No per-finding entries are added.* #155's acceptance asks for "one dated entry per finding".
+   Those entries already exist, dated 2026-09-06, directly above the backplane-class entry; adding
+   twelve more would duplicate them. This single entry records the enactment instead.
+3. *F9 is not touched.* `protocol-l3.md` §3.4 already carries the `CHANNEL_SETTLED` detail and host
+   rule (landed with #154).
+4. *Two values are left as named gaps, not invented:* the `ERR_BUSY` back-off base and ceiling
+   (trunk §7) and the descriptor read attempt budget (protocol §4). Each needs a symbol in
+   `protocol/omgp-protocol.yaml`, tracked in #1128.
+
+**Claim label (CLAUDE.md rule 11).** This PR changes prose only. No test, scenario or pipeline run
+demonstrates anything about it, and a green pipeline is not evidence for the amendments. Several of
+them state behaviour no code implements yet: the round-robin regime (#1127), the `ERR_BUSY` budget
+(#157), the receiver rule (#158), the integrity pass (#160), the read budget (#161), and every
+backplane-side rule, for which no backplane firmware exists. `protocol-l3.md` §4.1's "rail approval
+is re-derived from a descriptor read at this insertion" also sits beside spec 003 FR-008, which
+skips the descriptor read on a cache hit; host-core makes no power decision today, so nothing
+conflicts yet, but the first power-policy story must reconcile the two.
+
+**Ruling:** human — the F-rulings 2026-09-06 (via #110); the §6 regime and the direction to draft,
+2026-12-20, in session. **Amends:** none. **Supersedes:** none. **Related:** #110, #154, #155, #156,
+#157, #158, #160, #161, #1127, #1128.
+
+---
+
+## 2026-12-20 — Maintainer rulings: where a host-side FAULT lives, and persistent ERR_BUSY reaches OFFLINE
+
+**Context.** Both were raised by the review of PR #1130 (the #155 document amendments) and filed as
+#1136 and #1132. Stories #157 and #161 were released the same day and both depend on the answers.
+
+1. **#1136 — "the host marks the node `FAULT`" named no host-side state.** Trunk §8, spec §28 and
+   protocol §3.4 use the phrase; the link health states are UNENROLLED, ENROLLED, SUSPECT and
+   OFFLINE, and the only `FAULT` in the YAML is a module's self-reported status-block state.
+   **Options:** (a) a per-node fault condition kept in host-core and reported to the application as
+   a lifecycle event naming its cause, as host-core already does for an event flood
+   (`NodeEventFault`); (b) a fifth state in the link health tracker; (c) treat a faulted node as
+   OFFLINE. **Ruling:** (a). Not (b): most causes are known only from a payload, which `link/` never
+   reads. Not (c): the application could not tell a misbehaving node from a silent one.
+2. **#1132 — persistent `ERR_BUSY` reached SUSPECT but never OFFLINE.** The 8-answer budget makes
+   three exhaustions a SUSPECT node, but §7's node-dead rule is "1 s in SUSPECT without a valid
+   response" and a busy answer is a valid response, so a node answering only busy stayed SUSPECT for
+   ever while §10.5 was marked ruled. **Options:** (a) once a request's budget is exhausted, further
+   busy answers to it are not valid responses for the 1 s rule; (b) leave the node SUSPECT, backed
+   off and reported, for the application to act on. **Ruling:** (a). A single busy answer, and every
+   busy answer inside the budget, stays valid.
+
+**Enacted in the same PR:** `docs/trunk-link-layer.md` §7 gains both rules with their markers, and
+§10.5's ruled note is corrected to say the bound now reaches OFFLINE.
+
+**Claim label (CLAUDE.md rule 11).** Decisions, not demonstrations. No code implements either: the
+busy-to-OFFLINE rule is added to #157's acceptance criteria, and the fault report's shape (a
+lifecycle kind and its cause field) is left to the first story that needs one, #161, within
+`data-model.md` §7. `NodeEventFault` is cited as precedent **from reading `core/core_types.hpp`**,
+not as a design those stories must copy.
+
+**Ruling:** human, 2026-12-20, in session (question and answer). Both take the recommended option.
+**Amends:** the 2026-12-20 "#155: the 2026-09-06 #110 document amendments are enacted" entry — its
+trunk §7 text, to the extent stated. **Supersedes:** none. **Related:** #1132, #1136, #1130, #157,
+#161, #110 F1(b).
+
+---
+
+## 2026-12-21 — What the T_gap yield costs: the node gives up the last start instant the host's T_resp window accepts
+
+**Context:** #527 implements the 2026-09-14 ruling ("the node yields") as a one-microsecond node-side
+margin — the Responder's late transmission waits until strictly after `last activity + T_gap`. The
+round-1 red team on PR #1150 observed that the margin is not free: the Master accepts a response
+whose opening FLAG **starts** strictly before `request_end + T_resp` (`resp_open_us_ < deadline_`,
+`link/master.cpp:617`, with `resp_open_us_` assigned `ByteWire::receive`'s `start_us` — the START
+bit instant, `link/byte_wire.hpp` — at `:441`, and `deadline_ = tx_end + TRUNK_T_resp_us` at
+`:200`). So the last start instant the host accepts is `request_end + T_resp - 1`. Where the last
+byte of other traffic ends at exactly `request_end + T_resp - T_gap - 1`, the node used to key down
+on that instant and the host accepted the frame; it now keys down one microsecond later, **on** the
+deadline, the host concludes `Timeout`, and trunk §7 retries.
+
+*(The red team's own arithmetic put the loss one byte time earlier — it read `resp_open_us_` as the
+FLAG's END instant — so its reproducer's arrangement, last byte ending at `request_end + 139`, is
+still accepted with 9 µs to spare at the reference rate. The substance of the finding survives the
+correction; the single microsecond it names does not.)*
+
+**Recommendation:** accept the cost, and this entry is the record of it. The reasons: a tie-break
+implementable only as a node-side margin must give up the boundary instant by construction — any
+margin large enough to vacate the tie removes the instant it vacates; the window lost is one
+microsecond of a 200 µs window, reachable only when another station's last byte ends on that one
+instant; and trunk §7's retry carries the same `seq`, so the recovery is idempotent (golden rule 2)
+and costs one `T_resp` timeout plus one retry. The alternative — shrinking the margin to zero on the
+late path when `now + T_gap` would land inside the host's window — is rejected: the node cannot see
+the host's `deadline_` (it does not know when the host's own transmission ended relative to the
+traffic it saw), so it would have to guess, and guessing restores the collision #527 exists to
+remove.
+
+**Enacted in the same PR (#1150):** `tests/unit/test_link_responder.cpp` "the yield gives up exactly
+one late-response start instant: the one the host's T_resp window ends on" pins both instants, the
+`byte-wire-and-clock.md` late-response bullet states the cost, and `link/responder.hpp`'s
+`kGapYieldStepUs` comment names this entry.
+
+**Claim label (CLAUDE.md rule 11).** *Demonstrated:* at this head the node keys down at
+`request_end + T_resp` exactly (`request_end=1090`, `noise_end=1239`, `tx=1290`), and with
+`link/responder.cpp` reverted to `03fd9c2` under the same test it keys down at `1289` —
+`REQUIRE( tx_start == noise_end + T_gap + kGapYieldStepUs )`, `1289 == 1290`, run via
+`./pipeline.sh build unit`. So the instant lost is measured, not inferred. *Proved by construction:*
+that `request_end + T_resp` is outside the host's acceptance test, from `master.cpp:617`'s strict
+`<`. *Assumed:* that one `T_resp` timeout plus a trunk §7 retry is an acceptable recovery for this
+arrangement — a maintainer may rule otherwise, in which case #527's margin needs a different shape,
+not a different size. *Not examined:* whether any rig-level scenario reaches this arrangement; no
+scenario in `tests/scenarios/` places foreign traffic on a single chosen microsecond.
+
+**Ruling:** PENDING — human (accept the cost, or re-shape the margin). **Amends:** the 2026-09-14
+entry "T_gap tie-break: ruled, the node yields" — it states the rule and the capped-path carve-out
+but not this cost. **Supersedes:** none. **Related:** #527, #528, PR #1150.
+
+---
+
+## 2026-12-21 — Correction: what the T_gap yield costs is one POLL INTERVAL, not one microsecond
+
+**Context:** the entry above ("What the T_gap yield costs", same date) offers a maintainer three
+reasons to accept the cost, one of which reads: "the window lost is one microsecond of a 200 µs
+window, **reachable only when another station's last byte ends on that one instant**". The red team
+on PR #1150 @`7790448` (finding 1) showed that clause is false, and it is corrected here rather than
+edited there (entries are append-only). The same clause appeared in
+`tests/unit/test_link_responder.cpp` and in the `specs/002-trunk-link-layer/contracts/`
+`byte-wire-and-clock.md` bullet; both are corrected in the same commit, and the test case the entry
+cites is renamed so its "exactly one" is scoped to the grid it polls on — "the yield gives up the
+last late-response start instant the host's T_resp window accepts (one-microsecond poll grid)".
+
+**What is actually true.** The Responder keys down at a `poll()` instant, not at a microsecond.
+Where the node's poll grid **contains** `last activity + T_gap` — the instant the pre-#527 engine
+keyed down on — the yield pushes the key-down to the *next* poll, so the delay is one poll interval
+and the losing traffic-end instant is `deadline − T_gap − poll interval`. The named microsecond
+(`request_end + T_resp − T_gap − 1`) is the special case of a one-microsecond grid, which only a
+per-microsecond test loop produces. Where the grid **misses** `last activity + T_gap` nothing is
+given up: the first poll at or past `last activity + T_gap` is then the same poll this engine picks,
+so both forms of the expression make, or both miss, the host's deadline. The reachable set is
+therefore "one poll interval of delay, on a grid containing that instant", bounded in traffic-end
+terms by `T_resp − T_gap − T_turn_max` (= 50 µs at the generated values), since outside that span
+the response is not on the late path at all.
+
+**Recommendation:** accept the cost as corrected, and state it in these terms wherever it is
+recorded. The reasons for accepting it are unchanged in kind but weaker in degree, and a maintainer
+should rule on the corrected figure rather than the original: one poll interval of delay, on one
+traffic-end arrangement per poll phase, recovered by a trunk §7 retry with the same `seq` (golden
+rule 2) at a cost of one `T_resp` timeout. The alternative the entry above rejects — shrinking the
+margin when `now + T_gap` would land inside the host's window — is rejected for the same reason (the
+node cannot see the host's `deadline_`), and this correction does not change that. What it does
+change is the weight of the "one microsecond of 200 µs" argument: on a 10 µs poll grid it is 10 µs
+of 200, and on a slower poll loop proportionally more.
+
+**Claim label (CLAUDE.md rule 11).** *Demonstrated:* `tests/unit/test_link_responder.cpp` "on a
+coarser poll grid the yield costs one POLL INTERVAL …" is green at this head for poll steps 1, 2, 5
+and 10 µs — in each the node keys down exactly on `deadline` (`request_end=1090`, `deadline=1290`;
+`noise_end` 1239, 1238, 1235 and 1230 respectively). *Measured A/B, not inferred:* with
+`link::kGapYieldStepUs` forced to 0 (the pre-#527 expression) and nothing else changed, the same
+case keys down at 1289, 1288, 1285 and 1280 — all strictly inside `deadline_` — so all four
+arrangements were delivered before #527 and are timed out now, which is what refutes the "one
+instant" clause. Both runs via `./pipeline.sh build unit` on the review-fix runner. *Proved by
+construction:* that a grid missing `last activity + T_gap` gives up nothing, from the engine's
+single expression (`want_us = last_activity + T_gap [+ step]`, `link/responder.cpp`) and the
+deferral's "transmit at the first poll at or past `want_us`". *Not examined:* poll grids coarser
+than `T_gap` itself, and whether any rig-level scenario reaches any of these arrangements
+(unchanged from the entry above — no scenario in `tests/scenarios/` places foreign traffic on a
+chosen instant).
+
+**Ruling:** PENDING — human (the entry above's ruling, taken on the corrected figure). **Amends:**
+none. **Supersedes:** the one quoted clause of the 2026-12-21 entry "What the T_gap yield costs" —
+its "reachable only when another station's last byte ends on that one instant"; the rest of that
+entry, including its arithmetic for the one-microsecond grid, stands. **Related:** #527, #528,
+PR #1150.

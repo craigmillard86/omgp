@@ -21,6 +21,7 @@ L3 is the portability boundary: host-core, the simulator, the SDK and the compli
 - **Node ID**: 8-bit logical address assigned by the host. `0x00` = host, `0x01–0x0F` = backplane controllers, `0x10–0x7F` = modules, `0x80–0xFF` reserved (multicast/broadcast future).
 - Module node IDs are assigned at discovery: the backplane reports occupied slots (from SLOT_PRESENT# and SLOT_ID_0–2); the host maps `(backplane, slot)` → node ID. Modules never self-assign.
 - On the module bus, the backplane translates node ID ↔ I2C address (`0x20 + slot_id`, avoiding reserved I2C ranges). Modules require no address configuration.
+- **Receiver rule** *(Amended 2026-09-06, #110 F5)*: a response is acceptable only if its `node_id` is the L2 `src` that answered, or a node ID the host assigned to a slot of that `src` (trunk §5). The host discards and counts anything else. Nothing else binds a response's `node_id` to the station that sent it.
 
 ## 3. Message model
 
@@ -43,6 +44,8 @@ budget directly. The two are related but distinct (F10, `docs/OPEN-QUESTIONS.md`
 L3 message, header included; `limits.max_l3_payload` (59) is what remains for the payload once
 the 5-byte header above is subtracted. L2 code bounds against `max_l3_message`; this document
 and the L3 payload codecs bound against `max_l3_payload`.
+
+A receiver ignores the reserved flag bits (2–7) and preserves them: it neither rejects a message for carrying one nor clears it when storing or forwarding the message *(Amended 2026-09-06, #110 residue; FR-012)*.
 
 Integrity is an L2 concern (CRC-16 on trunk frames, SMBus PEC on the module bus); L3 assumes delivered messages are intact. Retries and timeouts are L2 policy with L3 idempotency: all operations below are safe to retry (SET operations are absolute, never relative).
 
@@ -67,6 +70,8 @@ Integrity is an L2 concern (CRC-16 on trunk frames, SMBus PEC on the module bus)
 Error codes (initial): `0x01` unknown opcode, `0x02` bad payload, `0x03` unknown param/channel, `0x04` busy/settling, `0x05` not permitted (e.g. rail not enabled), `0x06` internal fault.
 
 Responses to SELECT_CHANNEL, SET_BYPASS and SET_PARAM carry an empty payload (acceptance); failures arrive as ERROR. The response layouts above were ruled 2026-08-28 (`docs/OPEN-QUESTIONS.md`) and remain provisional until exercised in the simulator; `protocol/omgp-protocol.yaml` `l3_payloads` is the machine-readable form.
+
+**READ_DESC response rule** *(Amended 2026-09-06, #110 F8)*: a `READ_DESC` response MUST carry the requested `offset`, and MUST be non-empty (`len` ≥ 1) while descriptor bytes remain beyond that offset. A violation of either is a module fault, not a retry condition. The codec cannot check the echoed offset — it never sees the request — so this is a host rule; the host's read budget is in §4.
 
 `BP_SLOT_MAP`'s `occupied`/`changed` bitmaps (R-01, `docs/OPEN-QUESTIONS.md` 2026-09-21):
 bit `(i % 8)` of byte `i/8`, LSB first within the byte, corresponds to slot index *i*, `0 <= i < slot_count` (matching
@@ -120,11 +125,20 @@ the channel currently outstanding a switch on that node, and cross-check it agai
 own most recent GET_STATUS `active_channel` before un-muting — a stale or duplicated event for a
 channel the host is no longer waiting on MUST NOT be acted on.
 
+**Drain policy** *(Amended 2026-09-06, #110 F6; closes §6 open question 4)*: the host issues at most **K = 1** `GET_EVENT` per node per superframe. §3.1's "repeat until empty" describes how a queue is emptied over successive superframes, not a host loop. Each node has an event-rate budget (events per second over a window; the value is fixed with the host scheduler); a node that exceeds it is no longer drained, is marked `FAULT`, and is reported to L4. `remaining_count` is advisory: a host MUST NOT use it to size a buffer or to bound a loop.
+
+**Unallocated event types** *(Amended 2026-12-20, maintainer ruling)*: codes `0x05`–`0xEF` are unallocated in v1 and held for later versions. A host MAY ignore an event type outside the set above; the v1 codecs refuse it, so such an event does not reach the application. A conforming v1 module never sends one.
+
 ## 4. Descriptor format
 
 The descriptor is a read-only TLV blob served by the module, read in chunks via READ_DESC. TLV: `u8 type, u8 len, u8[len] value`. Unknown types MUST be skipped by length — this is the forward-compatibility mechanism. Multi-byte integers little-endian. Strings UTF-8, not NUL-terminated (length-delimited).
 
 Maximum descriptor size v1: 2048 bytes. Chunk size ≤ 28 bytes on the module bus (fits one SMBus block with headers); the trunk may use larger chunks.
+
+**Host admission rules** *(Amended 2026-09-06, #110 F7(4) and F8)*:
+
+- **Referential integrity.** Before admitting a descriptor the host runs a second pass over it and rejects one in which a `PARAM_ENUM` names a `param_id` no `PARAM` declares, or a `PARAM` is scoped to a channel no `CHANNEL.index` declares. This pass is deliberately outside the streaming validator, which is single-pass with O(1) memory and cannot see a cross-record reference.
+- **Read budget.** The host has a fixed attempt budget per descriptor read. When it is exhausted the node enters a `descriptor-unreadable` state, is reported, and is not read again until it is physically re-attached: the host performs one full read per physical attach. A `desc_crc` that changes without a re-insertion is itself a fault signal, not a cue to re-read. The budget is `limits.desc_read_attempt_budget` (128 `READ_DESC` requests per read: a full 2048-byte descriptor needs 37 at the largest trunk chunk and 74 at the module-bus chunk size, so 128 leaves margin for retries) *(value ruled 2026-12-20, #1128)*.
 
 ### 4.1 Record types
 
@@ -167,6 +181,8 @@ way `l3_payloads` is) — an out-of-range value on any of these fields is `OutOf
 
 The descriptor CRC-16 in IDENTIFY lets the host cache descriptors: same MODEL_ID + CRC = skip the read. This makes reinsertion and power-up fast on the slow module bus. The CRC is CRC-16/CCITT-FALSE (the trunk's `crc16_ccitt_false`) computed over the entire descriptor blob exactly as served by READ_DESC (ruled 2026-08-28).
 
+**The cache is a latency optimisation, never a trust boundary** *(Amended 2026-09-06, #110 F3)*: `desc_crc` detects corruption and staleness, not forgery — any module can present another module's `MODEL_ID` and `desc_crc` and inherit its cached descriptor. Nothing power- or safety-relevant is decided from a cache hit: rail approval is re-derived from a descriptor read at this insertion and enforced by the per-slot eFuse (Spec §16). Accepted risk, named: on an open platform any module can impersonate any other at the descriptor level. The hash is deliberately not strengthened, because a stronger hash without a key changes nothing about impersonation.
+
 ### 4.2 Versioning policy
 
 - **Major** mismatch: host refuses normal operation, module stays discoverable (IDENTIFY always works) so the host can report "module requires newer host".
@@ -182,5 +198,5 @@ The descriptor CRC-16 in IDENTIFY lets the host cache descriptors: same MODEL_ID
 1. Does BP_ROUTE belong at L3 or should routing be a normal parameter set on a Routing module class? (Leaning: normal parameters — fewer special cases.)
 2. Bulk parameter set for preset recall (one message, many params) — needed for recall speed on the module bus? Measure in simulation first.
 3. Firmware update opcodes — explicitly out of scope for draft 0.1; chunked-write design sketch needed before the opcode space fills up. Reserve 0x60–0x6F now.
-4. Should GET_EVENT drain multiple events per call? Decide from poll-loop latency in simulation.
+4. Should GET_EVENT drain multiple events per call? Decide from poll-loop latency in simulation. *(Ruled 2026-09-06, #110 F6: no — one event per call, and at most one call per node per superframe; §3.4.)*
 5. PARAM name strings inflate descriptors on parameter-heavy DSP modules — is 2048 bytes enough? Check against a worst-case virtual module.

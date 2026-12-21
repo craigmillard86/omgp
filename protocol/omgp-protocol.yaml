@@ -17,6 +17,11 @@ limits:
   max_l3_payload: 59          # derived: max_l3_message(64) - l3::HEADER_LEN(5)
   max_descriptor_bytes: 2048
   module_bus_chunk: 28        # READ_DESC max_len on module bus (SMBus block fit)
+  # #110 F8 (ruling 2026-09-06; value ruled 2026-12-20, #1128): the host's fixed budget of
+  # READ_DESC requests per descriptor read (protocol-l3 §4). 2048 bytes needs 37 requests at
+  # the largest trunk chunk and 74 at module_bus_chunk; 128 leaves margin for retries. On
+  # exhaustion the node is descriptor-unreadable until it is physically re-attached.
+  desc_read_attempt_budget: 128
   max_nodes: 128
   param_value_max: 4095       # 12-bit logical resolution
   error_detail_max: 4         # F2 (#110/#154): ERROR.detail cap, both directions
@@ -172,6 +177,13 @@ link_trunk:        # trunk spec §9 conformance timing
   retries: 2
   suspect_after_failures: 3
   offline_after_suspect_ms: 1000
+  # #110 F1(b) (ruling 2026-09-06; values ruled 2026-12-20, #1128): trunk §7's ERR_BUSY budget.
+  # busy_budget consecutive ERR_BUSY answers to ONE request count as one failed transaction;
+  # the host then backs that node off, doubling from the base and holding at the ceiling.
+  # Counted by host-core, which reads L3 answers - link/ never inspects a payload.
+  busy_budget: 8
+  busy_backoff_base_ms: 20       # = the SUSPECT poll cadence, 10 superframes of T_poll
+  busy_backoff_ceiling_ms: 1000  # = offline_after_suspect_ms
 
 module_bus:
   speed_hz: 400000

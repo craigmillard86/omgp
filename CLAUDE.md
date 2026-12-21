@@ -13,6 +13,7 @@ Authoritative documents (read before implementing anything in their area):
 - `docs/omgp-spec-v0.7.md` — system specification (extracted from the docx)
 - `docs/protocol-l3.md` — L3 message model & descriptor format (Draft 0.1)
 - `docs/trunk-link-layer.md` — L2 RS-485 trunk spec (Draft 0.1)
+- `docs/THREAT-MODEL.md` — trust boundary & accepted risks (Draft 0.1)
 - `protocol/omgp-protocol.yaml` — machine-readable protocol definition
 
 When a document and this file disagree, the documents win; flag the conflict
