@@ -1599,7 +1599,10 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         // Red team round 1 on #1228: taking the reset branch here wiped every count, the interval
         // and the back-off, so one malformed or truncated frame per budget window made §7's
         // persistent-busy bound unreachable — never backed off, never SUSPECT, never OFFLINE.
-        // Nothing is touched instead, and complete_request() scores it as neither.
+        // Nothing is touched instead, and complete_request() scores it as neither. §7 defines
+        // "valid response" nowhere and its failed-transaction list is closed, so this reading is
+        // recorded in docs/OPEN-QUESTIONS.md 2026-12-21 (option (a), ruling pending, taken as the
+        // safe default: it only narrows what counts as recovery evidence).
         return BusyVerdict::Undecodable;
     }
     BusyState* s = busy_state(tx_node_);

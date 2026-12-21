@@ -8325,3 +8325,62 @@ PR #1168's `5e9c9ff` and locally on the merged tree.
 that entry's text otherwise stands as the record of the question. **Related:** #161, #1171, #157,
 #1132, #1136, #1128, #110 F8, PR #1168, `docs/protocol-l3.md` §4,
 `docs/trunk-link-layer.md` §7/§8.
+
+---
+
+## 2026-12-21 — #157, red team round 1 on PR #1228: is an answer the L3 codecs reject a "valid response" for trunk §7?
+
+**Context.** trunk §7 keys every recovery on a *valid response* — "Such a node recovers as any
+OFFLINE node does, on its first valid response" — and §6 enrols on the same words, but neither
+defines the term at the L3-decode level, and §7's list of **failed transactions** is closed: "a
+timeout, a CRC failure, or exhaustion of the `ERR_BUSY` budget". That leaves a third kind of
+outcome undescribed: a frame L2 accepted (CRC good, inside `T_resp`) whose L3 node id passes the
+§5 receiver rule (#158) but whose message or `ERROR` body the codecs reject — a buffer shorter
+than a header, a `payload_len` that does not match the frame, an `OP_ERROR` with no error body.
+A merely buggy module produces these; so does a hostile one.
+
+As first implemented on PR #1228, `account_busy()` read such a frame as a valid non-busy answer
+and took the reset branch, wiping every busy count, the back-off interval and the `exhausted`
+flag; `complete_request()` scored it a health **success**. A wedged bridge emitting one such frame
+per budget window was therefore immune to §7-as-amended (#110 F1(b), #1132): never backed off,
+never charged a failed transaction, never SUSPECT, never OFFLINE.
+
+**Options.**
+
+- **(a)** An undecodable answer is **neither** a valid response nor a failed transaction: it
+  resets no busy count, ends no back-off, emits no `NodeBusyBackoffCleared`, and neither advances
+  nor clears the health tracker's failure run. The §7 clauses it rests on are the two already
+  quoted — the closed failed-transaction list, and "valid response" read as excluding bytes the
+  codecs reject. Identical in shape to the treatment #1132 already rules for a busy past an
+  exhausted budget.
+- **(b)** An undecodable answer is a **failed transaction** (a fourth entry in §7's list). Bounds
+  a garbage-only node as well as a busy one, but adds a failure cause §7 does not name, and would
+  charge a backplane for a payload it merely bridged.
+- **(c)** Leave it a valid response (the behaviour as first implemented). Rejected: it makes
+  §7-as-amended evadable, and contradicts the word "valid" in §7 and §6.
+
+**Recommendation: (a)** — the narrowest reading consistent with both §7 clauses, and the one that
+adds no accounting the document does not already contain. **Taken**, as the safe default
+CLAUDE.md's working agreements allow: it is a strict narrowing of what counts as recovery
+evidence, so it can only make a node's health worse-or-equal, never launder a fault.
+
+**What is NOT decided here, and stays open.** Under (a) a node that answers *nothing but*
+undecodable frames is still never declared SUSPECT — it is scored neither way for ever, where on
+`main` before PR #1228 such a frame was scored a success and likewise never produced a transition.
+Bounding an undecodable-only node is option (b)'s territory and is **not examined**: it needs a
+human ruling amending §7's failed-transaction list, which agents may not edit (OPERATING-POLICY
+§2).
+
+**Claim label (CLAUDE.md rule 11).** That the implementation takes (a) is **demonstrated by** the
+five `#157 (trunk §7)` / `(CLAUDE.md rule 7)` cases added to
+`tests/unit/test_core_busy_budget.cpp` on PR #1228 — four of them red at `2cb14a1` and green after
+the fix, the fifth (an unknown opcode still decodes, so it *does* reset) green both before and
+after, as the control that rule 7's forward compatibility is untouched. The claim that (a) can
+only make health worse-or-equal is **argued by construction** from the two call sites changed
+(`account_busy()` returns without writing, and the health branch omits one `on_result()` call),
+not separately tested. The residual gap in the paragraph above is **assumed**, from reading
+`link/health.cpp`'s `apply_result()`, not demonstrated by a test.
+
+**Ruling:** pending — human; proceeding on (a) as the safe default. **Amends:** none.
+**Supersedes:** none. **Related:** #157, #158, #1132, #1128, #110 F1(b), PR #1228 red team round
+1, `docs/trunk-link-layer.md` §6/§7/§8, `tests/unit/test_core_busy_budget.cpp`.
