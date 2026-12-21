@@ -8628,30 +8628,50 @@ otherwise stands. **Related:** #160, #161, #110 F7(4), `docs/protocol-l3.md` §4
 ## 2026-12-21 — T048 (#719): which mutation is quickstart 003 §4's SC-007 discriminating check?
 
 **Context.** Found while executing `specs/003-host-core-engine/quickstart.md` §4 for T048. The
-SC-007 discriminating check reads: "hardcode the worst-case-bound estimate instead of using
-`last_measured_duration_us` → the demotion never fires (or fires against the wrong target)". Two
-places in `core/core_engine.cpp` fit that wording, and they behave differently under the mutation:
+SC-007 discriminating check reads, in full (`quickstart.md:70-74`): "hardcode the worst-case-bound
+estimate instead of using `last_measured_duration_us` → the demotion never fires (or fires against
+the wrong target), and the transcript assertion naming which backplane got demoted, and by which
+superframe, fails." Two places in `core/core_engine.cpp` fit the mutation's wording, and **neither
+produces the predicted consequence in full**:
 
 - (a) `cost_estimate()` (`:717`), the only function that chooses between `last_measured_duration_us`
-  and the worst-case bound. Hardcoding the bound there fails budget-admission and ring-order cases
-  in `test_core_discovery` and `test_core_scheduler`. **The SC-007 case
-  (`test_core_scheduler.cpp:817`) still passes**, because demotion never reads `cost_estimate()`.
+  and the worst-case bound. Hardcoding the bound there fails 4 cases in `test_core_discovery` and
+  6 in `test_core_scheduler` (budget-admission and ring-order). **The SC-007 case
+  (`test_core_scheduler.cpp:817`) still passes**, because demotion never reads `cost_estimate()` —
+  so under (a) neither clause of the predicted consequence holds.
 - (b) the backplane demotion comparison in `account_overrun()` (`:1333`, `over = duration_us >
-  share`). Replacing `duration_us` with the worst-case bound fails the SC-007 case (`:838`) and the
-  honest-rig case (`:952`), which is the "fires against the wrong target" outcome the text
-  predicts.
+  share`). Replacing `duration_us` with the worst-case bound makes the comparison a constant (R-11's
+  fixed bound, 2910 µs on this rig) against a 500 µs share, so every status poll overruns and every
+  enrolled backplane is demoted; `test_core_scheduler`, `test_core_events`, `test_core_lifecycle`
+  and `test_core_channel` all go red. The SC-007 case fails at its healthy-rig **precondition**,
+  `REQUIRE(Bk::backplane(rig.engine(), expensive).demoted == false)` (`:838`), and a Catch2
+  `REQUIRE` aborts the case — so none of the assertions §4's second clause names is ever evaluated:
+  neither the "by which superframe" bound `CHECK(demoted_at - from <= 6u)` (`:852`), nor the "which
+  backplane" identity `CHECK(ev->node_id == expensive)` / `CHECK(ev->demoted_is_backplane == true)`
+  (`:857-858`), nor the per-superframe poll transcript in the `SECTION` at `:860`. The honest-rig
+  case fails at `:952`/`:956` for the same reason. So (b) does demote the wrong targets, but the
+  failure signature §4 predicts for it is not the one observed.
 
-**Recommendation:** (b). It is the only reading under which the quoted consequence happens. The
-§4 text should then name `account_overrun()` and the transaction's measured `duration_us`, not
-`last_measured_duration_us`.
+**Recommendation:** (b) is the site the first clause describes — the only one whose mutation makes
+the demotion misfire — but **both clauses of §4's prediction need amending, not just the site**: a
+human who rules "(b)" and renames the function alone leaves §4 asserting a failure signature that
+still cannot be observed, because under (b) the case dies at its precondition before reaching the
+transcript assertions. §4's existing name `last_measured_duration_us` is **not** wrong in value: at
+`:1333` the local `duration_us` is the value stored one statement earlier (`:1780`) as that same
+backplane's `last_measured_duration_us` — the same `backplane_index(tx_addr_)`, and `:1912` is the
+only `account_overrun()` call site — so the two quantities are identical at the comparison. The
+narrower true statement is that the comparison reads the local rather than the field.
 
 **Safe default taken:** none needed. T048 records the outcomes of both readings and changes no
 code and no quickstart text. The correction is tracked in #1293.
 
-**Claim label (CLAUDE.md rule 11).** **Demonstrated** in the T048 session at `977fde7` by
-`./pipeline.sh build unit` under each mutation, then a clean re-run (outputs are in the T048 PR
-body). That demotion does not read `cost_estimate()` is read off the current source, a control
-on today's code and not a guarantee.
+**Claim label (CLAUDE.md rule 11).** The per-reading outcomes above are **demonstrated** at
+`b5b3354` by `./pipeline.sh build unit` under each mutation in turn, each followed by a revert
+whose completeness is shown by an empty `git status --porcelain`; the failing-case counts and line
+numbers are from those runs. That the SC-007 case passes under (a) is demonstrated by its title
+being absent from that run's failure output. That demotion never reads `cost_estimate()`, and that
+`duration_us` equals `last_measured_duration_us` at `:1333`, are **by construction** from the
+current source — a control on today's code, not a guarantee.
 
 **Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #719, #1293,
 spec SC-007/FR-027/FR-028, research.md R-11.
