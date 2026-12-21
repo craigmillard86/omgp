@@ -291,6 +291,13 @@ struct NodeRecord {
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
     uint64_t switch_deadline_us = kSwitchDeadlineUnarmed;
+    // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2, option (b) of reading 2):
+    // whether the outstanding switch's SELECT_CHANNEL has reached the wire, and the L3 `seq` it
+    // carried when it did. protocol-l3 §3.4's CHANNEL_SETTLED echoes that `seq` as its second
+    // detail byte, and CoreEngine::settle_matches() accepts a settle only when the switch is
+    // issued AND both the channel and the `seq` byte match. Fixed storage in the record (rule 5).
+    bool switch_issued = false;
+    uint8_t switch_seq = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
