@@ -35,6 +35,7 @@
 // Contracts: specs/003-host-core-engine/contracts/core-cpp.md §Engine.
 #include "core/core_engine.hpp"
 #include "core/core_types.hpp"
+#include "core/descriptor_admission.hpp"
 #include "link/byte_wire.hpp"
 #include "link/clock.hpp"
 #include "link/health.hpp"
@@ -129,7 +130,8 @@ omgp::core::CoreEngine g_engine(g_wire, g_clock, omgp::ADDR_host, make_callbacks
 
 } // namespace
 
-// Links core_engine.cpp — every translation unit of the omgp_core component — into the firmware
+// Links core_engine.cpp and descriptor_admission.cpp — every translation unit of the omgp_core
+// component (tools/refimpl/test_esp32_core_smoke.py pins the list) — into the firmware
 // image and drives its public entry points, so the Xtensa link must resolve them (CLAUDE.md rule
 // 10). Called once from app_main() (main.c): WITHOUT that call this object file is itself dropped
 // from libmain.a and none of the below is linked at all. Returns an accumulator over the
@@ -167,6 +169,14 @@ extern "C" uint16_t omgp_core_smoke(void) {
     uint16_t acc = static_cast<uint16_t>(g_engine.set_param(module, 0, 0, 0));
     acc = static_cast<uint16_t>(acc + static_cast<uint8_t>(g_engine.get_param(module, 0, 0, id)));
     acc = static_cast<uint16_t>(acc + static_cast<uint8_t>(g_engine.select_channel(module, 0)));
+
+    // protocol-l3 §4 "Referential integrity" (#160): descriptor_admission.cpp's one entry point,
+    // named here so that translation unit has its own reference from the image (the engine only
+    // reaches it after a complete READ_DESC, which this silent wire never delivers). An empty
+    // blob is admitted (no references to dangle) — the call's result is folded in below.
+    static const uint8_t kEmptyDescriptor[1] = {0};
+    acc = static_cast<uint16_t>(
+        acc + static_cast<uint8_t>(omgp::core::admit_descriptor(kEmptyDescriptor, 0)));
 
     // §8a: the only place callbacks run (spec FR-021).
     g_engine.drain_callbacks();
