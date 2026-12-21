@@ -86,6 +86,13 @@ class CoreEngine {
     DiscoveryState discovery_state(uint8_t node_id) const;
     bool node_in_use(uint8_t node_id) const;
 
+    // trunk §5 / protocol-l3 §2 receiver rule (#158, added 2026-12-21): responses discarded
+    // because their L3 node_id is neither the answering src nor a module assigned to one of its
+    // slots, keyed by that src (0 for any address with no entry); a src outside 0x00..0x0F is
+    // counted at bus level. A discarded answer is a failed transaction for the health tracker.
+    uint32_t discarded_responses(uint8_t src) const;
+    uint32_t discarded_responses_unattributed() const;
+
   private:
     link::Master master_;
     link::HealthTracker health_;   // this engine IS the link::HealthListener (R-03)
@@ -106,6 +113,10 @@ class CoreEngine {
     Ring<LifecycleEvent, LIMIT_max_nodes> pending_lifecycle_;
     Ring<ParamResultDelivery, LIMIT_max_nodes> pending_param_results_;
     uint32_t dropped_deliveries_ = 0;
+
+    // #158: one discard counter per trunk address, and the bus-level one as the last entry
+    // (fixed size, rule 5).
+    uint32_t discarded_responses_[ADDR_backplane_max + 2] = {};
 
     SuperframeBudget budget_;
 

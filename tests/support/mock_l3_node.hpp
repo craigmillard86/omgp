@@ -226,6 +226,14 @@ class MockL3Node : public omgp::link::ByteWire {
     // (docs/OPEN-QUESTIONS.md 2026-10-08). The measured cost is the same thing either way.
     void set_answer_delay(uint8_t node, uint64_t extra_us);
 
+    // Makes trunk node `node` write `node_id` into the L3 header of EVERY answer it gives, in
+    // place of echoing the request's own (protocol-l3 §3: "source for responses"). Models a
+    // backplane answering as a node it is not, which is what the trunk §5 / protocol-l3 §2
+    // receiver rule exists to refuse (#110 F5, #158). clear_answer_node_id() restores the echo.
+    // Payloads are unchanged: only the header's node_id byte differs from a faithful answer.
+    void set_answer_node_id(uint8_t node, uint8_t node_id);
+    void clear_answer_node_id(uint8_t node);
+
     // Test helper: how many L3 requests this double has processed (answered, errored or
     // deliberately left unanswered). A SilenceStep case asserts through this that the double
     // SAW the requests it did not answer, rather than never having been addressed.
@@ -265,6 +273,8 @@ class MockL3Node : public omgp::link::ByteWire {
 
     struct NodeState {
         uint64_t answer_delay_us = 0; // set_answer_delay(); 0 = trunk §9's turnaround alone
+        bool forge_node_id = false;   // set_answer_node_id(); false = echo the request's
+        uint8_t forged_node_id = 0;
         const L3Step* steps = nullptr;
         size_t count = 0;
         bool consumed[kMaxScript] = {};
