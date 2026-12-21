@@ -8118,3 +8118,105 @@ none. **Supersedes:** the one quoted clause of the 2026-12-21 entry "What the T_
 its "reachable only when another station's last byte ends on that one instant"; the rest of that
 entry, including its arithmetic for the one-microsecond grid, stands. **Related:** #527, #528,
 PR #1150.
+
+---
+
+## 2026-12-21 — #158: a response discarded by the receiver rule cannot be retried at L2 with the same sequence
+
+**Context.** #158 implements the trunk §5 / protocol-l3 §2 receiver rule (#110 F5, ruled
+2026-09-06) in host-core. One of its acceptance criteria says a discarded response "does not complete
+the transaction (it proceeds to timeout per trunk §7, retry reusing the same L2 sequence)". Another
+says no file under `link/` changes. Both cannot hold. `link::Master` accepts an answer whose L2
+`src`, `dst` and `seq` match the open transaction and reports `MasterEvent::Answered`; by then the
+transaction is closed at L2. Only host-core can read the L3 `node_id`, so the discard happens after
+that, and there is no open L2 transaction left to retry with the same sequence.
+
+**What was done (safe default).** Host-core treats a discarded response exactly as a transaction
+that timed out. The health tracker records a failed transaction for the answering address, never a
+success, so three in a row reach `SUSPECT` on trunk §7's ordinary path. Nothing in the response is
+read or attributed to anyone, and the work it carried is handled as any failed transaction's is.
+The trunk §5 text that was ruled says only "discarded and counted", and this satisfies it.
+Demonstrated by `#158 receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT
+after TRUNK_suspect_after_failures discarded answers ...` in `tests/unit/test_core_response_filter.cpp`.
+
+**What is not done.** The same-sequence L2 retry. With it, a forged answer to a request the real node
+would have answered could still be followed, within the same transaction, by the real answer.
+Without it, that transaction fails, and what becomes of the work it carried is each transaction
+kind's own failure handling (`core/core_engine.cpp`, the `!answered` branch of
+`complete_request()`) — not a uniform re-issue. A parameter operation is reported FAILED to the
+application (spec FR-023); it is not re-issued, and what makes that safe is the application being
+told, not idempotency. A descriptor chunk is re-queued at the same offset, so the read resumes
+rather than restarting. A status poll, a slot-map read, a probe or an identify is reached again by
+the next superframe's own scan. For those re-issued kinds, idempotency (CLAUDE.md rule 2) is why a
+repeat costs one transaction and not correctness.
+
+**Options.** (a) Accept the safe default: a discard is a failed transaction, with no L2 retry.
+(b) Give `link::Master` a way for its owner to reject an answer it has accepted, for example a
+"not this answer" call that resumes waiting until `T_resp` and then retries with the same sequence.
+That is a `link/` change with its own contract and tests.
+
+**Recommendation:** (a). The forged-answer case is a misbehaving backplane, which the threat model
+places inside the trust boundary (`docs/THREAT-MODEL.md`), and (b) adds a payload-dependent path to
+an L2 engine that is opaque to payloads by architecture invariant.
+
+**Ruling:** pending — human. **Amends:** none. **Related:** #158, #110 F5, trunk §5, §7.
+
+---
+
+## 2026-12-21 — #158: the receiver rule is scoped by the answering frame, not by the L3 direction bit
+
+**Context.** #158 carries the acceptance row `- [ ] Responses only: a frame without FLAG_response
+is not subject to the check; the host's own requests are unaffected`. Read as written, that scopes
+the receiver rule on the L3 `flags` byte's bit0, and the first implementation did exactly that:
+`screen_response()` returned "not this rule's to judge" for any header with `FLAG_response` clear
+(`a57adc3`..`d862254`). Red team round 2 showed that is a hole, and `8f55284` removed the gate, so
+at this head **the row as written is not met**: a header with bit0 clear *is* judged on its
+`node_id` and discarded. The row's second clause is met — the host's own requests never reach
+`screen_response()`, which `complete_request()` calls only for a `MasterEvent::Answered`.
+
+The ambiguity is between the row and the ruled spec text. trunk §5 (`docs/trunk-link-layer.md:58`,
+amended 2026-09-06 #110 F5) conditions the rule on the answering frame — "applied where the L3
+header is read, against the L2 `src` the link layer reports for the answer" — and names no L3 flag.
+protocol-l3 §2 likewise defines `node_id` without scoping the rule by direction. So the row adds a
+condition the ruled text does not state, and the two readings differ on exactly the frames a
+hostile backplane controls.
+
+**Why the gate is a hole.** The L3 `flags` byte sits inside a payload L2 never interprets
+(trunk §4); `link::Master` accepts an answer on L2 fields alone (`link/master.cpp`: `f.response &&
+f.src == dst_ && f.dst == host_addr_ && f.seq == seq_`) and copies the payload opaquely. A station
+answering a request the host addressed to it therefore picks bit0 freely. With the gate, clearing
+that one bit turned the rule off for every forged `node_id`: the answer was not discarded, not
+counted, credited to the forging `src` as a healthy answer (so three in a row never reached
+`SUSPECT`), and acted on in full. Demonstrated by the RED commit `7541ad6` — three assertions
+failing in its `L3 flags 0` row only, its `L3 flags 1` row and the acceptable-id control beside it
+passing before the fix as after it.
+
+**What was done.** The `FLAG_response` test was removed from `screen_response()`
+(`core/core_engine.cpp`), so the rule judges every `Answered` event on its `node_id` and the
+answering `src` alone. The sole exemption is a buffer shorter than `l3::HEADER_LEN`, which carries
+no `node_id` byte. The unit case that had pinned the exemption was replaced, in the same commit,
+by one asserting the discard over **both** values of the `flags` byte with every other input held
+fixed (`tests/unit/test_core_response_filter.cpp`, "the L3 response flag does NOT exempt an answer
+from the rule ..."), plus an acceptable-id control; the property oracle lost the same exemption
+(`tests/property/test_core_response_filter_property.cpp`, the arbitrary-bytes case). Per-transaction
+L3 direction checks are unchanged and still run after the id is judged (`param_answer_payload()`).
+
+**Options.** (a) Treat the row's first clause as superseded by trunk §5: the rule's scope is "every
+answer L2 reports", and a frame "without FLAG_response" means one L2 never reported as an answer,
+not one whose payload has bit0 clear. (b) Restore the gate and meet the row literally, accepting
+that one attacker-chosen payload bit disables the rule. (c) Keep the gate but require bit0 only
+for *acceptance*, i.e. treat a cleared bit as itself a discard — a third behaviour, not in the row.
+
+**Recommendation:** (a). It is what the ruled trunk §5 text says, it is the only reading under which
+the rule constrains an attacker, and (b) reintroduces a demonstrated hole. If (a) is ruled, #158's
+row should be reworded to say "an event L2 did not report as an answer is not screened".
+
+**Claim label (CLAUDE.md rule 11).** That the gate is removed and the row unmet as written is read
+off `core/core_engine.cpp` at this head. That nothing conforming depended on the gate is
+demonstrated by the `unit` stage at `8f55284` (all 32 binaries green with it gone), not proved by
+construction. Whether the host must *also* reject an answer whose bit0 is clear (option (c)) is
+**not examined** — no case in the tree asserts either way.
+
+**Ruling:** pending — human. **Amends:** none. **Related:** #158, #110 F5, trunk §5, protocol-l3 §2,
+the 2026-12-21 "#158: a response discarded by the receiver rule cannot be retried at L2" entry
+above (the sibling divergence in the same PR).

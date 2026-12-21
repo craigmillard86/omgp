@@ -1,0 +1,45 @@
+# Scenario: a backplane answers as a module on ANOTHER backplane (#110 F5; #158).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_response_filter.cpp, "#158 receiver rule (#110 F5): a response naming
+# a module on ANOTHER backplane is discarded, counted against the answering src, and attributes
+# nothing to that module" (maintainer evidence ruling 2026-12-20, on #158).
+#
+# Verifies (once the runner exists): trunk §5 / protocol-l3 §2's receiver rule. bp1 answers one
+# status poll with the L3 node_id of the module behind bp2. The host discards that response, counts
+# exactly one discard against bp1, and attributes nothing to bp2's module: no status, no events,
+# no fault. Only answers whose node_id is the answering src, or a module in one of its own slots,
+# are accepted.
+name: f05-node-id-foreign
+requirement: "#158 (trunk §5 receiver rule, protocol-l3 §2; #110 F5)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp2/slot0, state: READY}
+  # bp1 answers its next status poll once, naming bp2/slot0's node id instead of its own address.
+  - inject: {source: bp1, answer_as: bp2/slot0, count: 1}
+  - advance_ms: 10
+  - expect_counter: {name: discarded_responses, source: bp1, value: 1}
+  - expect_counter: {name: discarded_responses, source: bp2, value: 0}
+  - expect_no_event: {source: bp2/slot0}
+  - expect: {node: bp2/slot0, state: READY}

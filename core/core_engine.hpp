@@ -228,6 +228,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // loop creates, and which tests/unit/test_core_params.cpp reaches through the seam.
     CoreStatus get_param(uint8_t node_id, uint8_t param_id, uint8_t scope, ParamRequestId& out_id);
 
+    // trunk §5 / protocol-l3 §2 receiver rule (#110 F5, #158): how many responses this engine
+    // DISCARDED because their L3 node_id was neither the answering L2 `src` itself nor a node id
+    // assigned to a slot of that `src`, keyed by the offending `src`. Zero for any address with
+    // no entry (every uint8_t is accepted, CLAUDE.md rule 7). A discard whose `src` has no entry
+    // in the per-address table is counted by discarded_responses_unattributed() instead, never
+    // dropped.
+    uint32_t discarded_responses(uint8_t src) const;
+    uint32_t discarded_responses_unattributed() const;
+
     // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2) --------------------
 
     // Requests a channel switch on `node_id` and does NOTHING else: the request is queued as a
@@ -290,6 +299,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
   private:
     friend struct CoreEngineTestSeam;
 
+    // trunk §5 / protocol-l3 §2 receiver rule (#158). screen_response() is the one place an
+    // answered transaction's response is checked: true lets it through to complete_request()'s
+    // ordinary path, false means it was discarded and counted against response.src.
+    // response_node_id_acceptable() is the rule alone, over this engine's slot table.
+    bool screen_response(const link::FrameFields& response);
+    bool response_node_id_acceptable(uint8_t src, uint8_t node_id) const;
     // R-10's id pool. One flag per id, indexed by the id itself; the id space IS the parameter
     // ring's capacity (core_types.hpp's static_assert ties ParamRequestId's width to it), so a
     // fixed array is the whole pool and claiming is a first-free scan — no counter that could
@@ -735,6 +750,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // (core_types.hpp's static_assert), so every id a first-free scan can return is addressable
     // here.
     bool request_id_used_[LIMIT_max_nodes];
+
+    // The receiver rule's discard counters (#158): one per trunk address 0x00..0x0F (trunk §5) and,
+    // as the LAST entry, the bus-level one for a src outside that range. Fixed size, allocated with
+    // the engine and never resized (CLAUDE.md rule 5). One array rather than a table plus a
+    // separate counter so the index that selects the bus-level entry IS the table's end: no
+    // comparison at that edge can then write past it.
+    static constexpr size_t kTrunkAddrCount = static_cast<size_t>(ADDR_backplane_max) + 1u;
+    uint32_t discarded_responses_[kTrunkAddrCount + 1u] = {};
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe()'s producers
     // enqueue, drain_callbacks() is the only reader.

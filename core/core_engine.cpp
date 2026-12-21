@@ -1453,11 +1453,55 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
     return true;
 }
 
-void CoreEngine::complete_request(const link::MasterEvent& ev, uint64_t now_us) {
+void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us) {
     const TxKind kind = tx_kind_;
     tx_kind_ = TxKind::None;
     if (kind == TxKind::None) {
         return; // a terminal event with nothing outstanding: not a path this engine creates
+    }
+    // trunk §5 / protocol-l3 §2 receiver rule (#110 F5, ruled 2026-09-06; #158): an answer whose
+    // L3 node_id is neither the answering src nor a module assigned to one of its slots is
+    // DISCARDED and counted, here, before anything below can read it. Everything below then sees
+    // exactly what a transaction that timed out shows it (trunk §7): a failed transaction for
+    // tx_addr_ in the health tracker, never a success, and no payload attributed to anyone. That
+    // is the whole of "a discarded response does not complete the transaction" this layer can
+    // keep: link::Master has already closed the transaction when it reports Answered, so its L2
+    // retry with the same sequence (#158's AC) is not available without a change to link/, which
+    // #158 excludes. Recorded in docs/OPEN-QUESTIONS.md 2026-12-21. Demonstrated by `#158
+    // receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT ...`.
+    link::MasterEvent ev = raw;
+    if (ev.kind == link::MasterEvent::Answered && !screen_response(ev.response)) {
+        // cxx_assign_const changes the constant this statement stores, and nothing else — not
+        // which statement runs, so the two mutants here are about what the local carries
+        // afterwards. For this one the mutant differs from the original only if the constant
+        // substituted is Answered itself, and THAT one is killed: an Answered here makes
+        // `answered` below true, so health_.on_result() records a SUCCESS for a discarded answer
+        // and no BackplaneSuspect ever arrives. DEMONSTRATED at binary granularity: storing
+        // Answered here turns test_core_response_filter red and leaves the other 31 binaries
+        // green (`./pipeline.sh build unit`; had the kill not happened the whole suite would
+        // have stayed green). Within it the case is `#158 receiver rule: a backplane answering
+        // ONLY with foreign ids reaches SUSPECT after TRUNK_suspect_after_failures discarded
+        // answers ...` — by construction of that test, whose run_until() on BackplaneSuspect
+        // cannot settle once the discarded answer is scored a success. Its SURVIVAL in CI run
+        // 50704134063 is therefore the evidence that the substituted constant is not Answered —
+        // the shape link/master.cpp's own cxx_assign_const labels use (#139, rule 11); no
+        // wording here asserts WHICH constant Mull picks. For every constant other than
+        // Answered, `answered` is false exactly as it is for Failed, and ev.kind has no other
+        // reader: ev is this function's own copy, its `answered` initialiser is the only read of
+        // the field in core/ besides run_superframe()'s test of the raw event (by construction
+        // for the copy; a control on core/'s current contents for "no other reader").
+        // mutant-ok(equivalent, cxx_assign_const): every read of ev.kind sees "not Answered".
+        ev.kind = link::MasterEvent::Failed;
+        // Nothing reads link::MasterEvent::reason at all: link::Master writes it, and core/'s
+        // only reads of a field named `reason` are ParamResult's L3 error code, a different
+        // type. So no constant this statement could store changes any behaviour, and no test can
+        // distinguish the mutant. A CONTROL on the current contents of core/ (rule 11), not a
+        // guarantee — the store is kept because it is what makes the local indistinguishable
+        // from a timed-out transaction for a future reader, and that reader is the moment this
+        // label stops holding.
+        // mutant-ok(equivalent, cxx_assign_const): nothing reads ev.reason, whatever it stores.
+        ev.reason = link::MasterEvent::Timeout;
+        ev.response = link::FrameFields{};
     }
     const bool answered = ev.kind == link::MasterEvent::Answered;
     // spec FR-027: the ACTUAL elapsed time of the transaction, from the injected time source
@@ -2671,6 +2715,95 @@ bool CoreEngine::param_target_ready(uint8_t node_id) const {
         return false;
     }
     return nodes_[idx].in_use && nodes_[idx].discovery == DiscoveryState::Discovered;
+}
+
+uint32_t CoreEngine::discarded_responses(uint8_t src) const {
+    return static_cast<size_t>(src) < kTrunkAddrCount ? discarded_responses_[src] : 0u;
+}
+
+uint32_t CoreEngine::discarded_responses_unattributed() const {
+    return discarded_responses_[kTrunkAddrCount];
+}
+
+bool CoreEngine::screen_response(const link::FrameFields& response) {
+    // The L3 HEADER only, through the codec (R-02): the rule reads node_id and nothing else, so a
+    // response whose payload is malformed is still screened by who it claims to be, and the
+    // per-opcode decoders below complete_request() keep refusing the payload exactly as before.
+    // decode_header() reads at most the header's own bytes and refuses a shorter buffer (CLAUDE.md
+    // rule 7); a null payload is refused before it is handed one. Demonstrated over arbitrary bytes
+    // under ASan/UBSan by `#158 property: screen_response() never crashes or over-reads on
+    // arbitrary bytes, and its VERDICT ...`.
+    //
+    // The ONLY exemption is a buffer too short to hold a header, which carries no node_id byte
+    // at all. A header that is present but otherwise malformed is still judged: decode_header()
+    // also returns OutOfRange when payload_len exceeds LIMIT_max_l3_payload, and in that case
+    // in[1] — the node_id — is present and already decoded. L2 never interprets a payload
+    // (trunk §4), so a hostile backplane picks payload_len freely; if an out-of-range one meant
+    // "not this rule's to judge", one byte would turn the rule off for every forged id. The
+    // length test is written here rather than inferred from the status so that this exemption
+    // is the buffer's size and nothing else — a future header status would not widen it.
+    // Demonstrated by `#158 receiver rule: a payload_len past LIMIT_max_l3_payload does not
+    // exempt a response from the rule ...`.
+    l3::Header hdr{};
+    if (response.payload == nullptr || response.len < l3::HEADER_LEN) {
+        return true; // fewer than a header's bytes: no node_id to read
+    }
+    const l3::Status hdr_status = l3::decode_header(response.payload, response.len, hdr);
+    // With HEADER_LEN bytes in hand decode_header() returns Ok or OutOfRange, and populates
+    // every header field before either; any other status would mean a field it did not write,
+    // so the rule declines to judge an id it cannot trust rather than read uninitialised state.
+    if (hdr_status != l3::Status::Ok && hdr_status != l3::Status::OutOfRange) {
+        return true;
+    }
+    // The L3 flags byte is NOT consulted. trunk §5 conditions the rule on the answering frame —
+    // "against the L2 src the link layer reports for the answer" — and everything reaching here is
+    // an answer by L2 construction: complete_request() only screens a MasterEvent::Answered, and
+    // link::Master accepts one on L2 fields alone (link/master.cpp: f.response && f.src == dst_ &&
+    // f.dst == host_addr_ && f.seq == seq_), copying the payload opaquely because L2 never
+    // interprets a payload (trunk §4). The L3 direction bit therefore sits inside a payload the
+    // answering station picks freely, so gating on it would let one bit turn this rule off for
+    // every forged node_id — the payload_len hole again, one byte over. Per-transaction L3
+    // direction checks stay where they already are, after the id has been judged
+    // (param_answer_payload()). Demonstrated by `#158 receiver rule: the L3 response flag does NOT
+    // exempt an answer from the rule ...`, its acceptable-id control, and the arbitrary-bytes
+    // property case, whose oracle now judges every header-length buffer on its node_id alone.
+    // #158's acceptance row "a frame without FLAG_response is not subject to the check" is NOT met
+    // as written by this line; the divergence from the row, its options and a recommendation are
+    // recorded in docs/OPEN-QUESTIONS.md (2026-12-21, "the receiver rule is scoped by the answering
+    // frame, not by the L3 direction bit") — ruling pending, human.
+    if (response_node_id_acceptable(response.src, hdr.node_id)) {
+        return true;
+    }
+    // Counted against the answering src, which link::Master only reports for a transaction this
+    // engine addressed to it (link/master.cpp: an answer is accepted only from the request's own
+    // dst), so it is always a trunk address in practice. The bus-level counter is for any src
+    // outside the table, so that no discard is ever dropped uncounted.
+    // At src == kTrunkAddrCount `<` and `<=` select the same entry, the bus-level one, which is
+    // why that entry sits at the table's end (the member's note).
+    // mutant-ok(equivalent, cxx_lt_to_le): at src == kTrunkAddrCount both pick the bus-level entry.
+    const size_t slot = static_cast<size_t>(response.src) < kTrunkAddrCount
+                            ? static_cast<size_t>(response.src)
+                            : kTrunkAddrCount;
+    ++discarded_responses_[slot];
+    return false;
+}
+
+bool CoreEngine::response_node_id_acceptable(uint8_t src, uint8_t node_id) const {
+    // trunk §5: "the answering frame's L2 src itself, or a module node ID the host assigned to a
+    // slot of that src". The assignment is this engine's own slot table (protocol-l3 §2: "the
+    // host maps (backplane, slot) to node ID"), read through node_index() so that the host's
+    // address, a backplane address and every reserved id name no record and are refused unless
+    // they ARE the src. Demonstrated exhaustively over all (src, node_id) pairs by `#158
+    // property: response_node_id_acceptable() agrees with the rule ...`.
+    if (node_id == src) {
+        return true;
+    }
+    const size_t idx = node_index(node_id);
+    if (idx == kNoNodeIndex) {
+        return false;
+    }
+    const NodeRecord& node = nodes_[idx];
+    return node.in_use && node.backplane_addr == src;
 }
 
 bool CoreEngine::claim_request_id(ParamRequestId& out_id) {
