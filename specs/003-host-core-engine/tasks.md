@@ -644,7 +644,7 @@ transition.
       enforcement, the superframe/demand-budget model in one paragraph, API pointer to
       `specs/003-host-core-engine/contracts/core-cpp.md`, and the R-02/R-03 architecture notes
       summarised (mirrors `link/README.md`'s own shape)
-- [ ] T047 [P] Run `clang-format -i` over `core/ tests/unit/test_core_*.cpp
+- [x] T047 [P] Run `clang-format -i` over `core/ tests/unit/test_core_*.cpp
       tests/support/mock_l3_node.*`; `./pipeline.sh quality` clean including clang-tidy over
       `core/`
 - [ ] T048 Execute every step of `specs/003-host-core-engine/quickstart.md` on the cmake path;
