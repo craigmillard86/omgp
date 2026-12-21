@@ -49,9 +49,15 @@ in full at `run_superframe()`'s declaration; unsent items carry over, never trun
 
 Callbacks are never invoked from `run_superframe()`: outcomes are queued on the fixed
 pending-delivery rings (data-model.md §8a, R-04) and delivered only by `drain_callbacks()`, so
-an application that is slow to handle a callback cannot stall the scheduler. That is true by
-the structure of the code, not by a convention the caller must keep (FR-021;
-`tests/unit/test_core_callback_queue.cpp`).
+an application that is slow to handle a callback cannot stall the scheduler (FR-021). What
+makes that true, labelled per CLAUDE.md rule 11: both invocations of a `CoreCallbacks` function
+pointer in `core_engine.cpp` sit inside `drain_callbacks()`, and no call site exists anywhere
+in the superframe path. That is a control over the current contents of the file — `callbacks_`
+is an ordinary member, reachable from non-`const` `run_superframe()`, so nothing in the
+language forbids a future call site there — held by review and by
+`tests/unit/test_core_callback_queue.cpp`, whose "`run_superframe()` invokes no callback"
+case demonstrates it for a receive-only superframe and says in its own header comment that it
+is not a standing guard for later bodies, which re-assert it in their own tests.
 
 ## Architecture notes (stated decisions, not oversights)
 
@@ -77,12 +83,28 @@ names.
 ## What this needs from `link/` and `l3/` (interface note)
 
 The list of `link::Master`, `link::HealthTracker` and `l3/` codec members this engine calls —
-and the three obligations it keeps on itself towards `HealthTracker` (probe-only traffic during
-a bus fault, one `next_probe()`/`mark_polled()` per request actually issued, both rate holders
-moved together) — is `contracts/core-cpp.md`'s "What this feature needs from `link/` and
-`l3/`", mirroring `link/README.md`'s "What F3 and F4 need" one layer down. No interface outside
-`contracts/core-cpp.md`, `contracts/bp-slot-map.md` and F2's `contracts/link-cpp.md` is
-required.
+and the three obligations it takes on towards `HealthTracker` (probe-only traffic during a bus
+fault, one `next_probe()`/`mark_polled()` per request actually issued, and any rate change
+going to both rate holders in the same step) — is `contracts/core-cpp.md`'s "What this feature
+needs from `link/` and `l3/`", mirroring `link/README.md`'s "What F3 and F4 need" one layer
+down. For member semantics that is the contract, with F2's `contracts/link-cpp.md` for the
+`link::` side; `core-cpp.md` names the `l3/` codecs only by header and gives no signature, so
+the `l3::` encoders and decoders `core_engine.cpp` calls are specified in F1's
+`specs/001-protocol-foundation/contracts/l3-codec-cpp.md`. Those three, plus
+`contracts/bp-slot-map.md` for the one wire format this feature defined, are the whole
+interface surface a reader coding against `core/` needs.
+
+One place where the contract is ahead of the code, so a reader coding against it is not
+surprised. Obligation (3) reads "any rate change goes to both `master_.set_bit_rate()` **and**
+`health_.set_bit_rate()` in the same step". `core/` calls `health_.set_bit_rate()` nowhere: the
+directory's only rate move is `master_.set_bit_rate(probe.bit_rate)` in `issue_next()`'s
+`Phase::Probe` block, putting a fault-time probe's own alternating rate on the wire, and the
+comment above it argues the tracker call would be wrong there — the tracker's rate is a rate
+*selection* made by the layer above (`link/health.hpp`), and moving it for a probe's
+alternation would clear-classify that alternation as a selection. So obligation (3) is kept
+only under the narrower reading "any rate **selection**", which the contract does not state,
+and `core/` exposes no rate selector in v1, so nothing here exercises the wider reading at all.
+Which of the contract and the comment is amended is a human ruling, not settled in this README.
 
 ## Files
 
@@ -95,6 +117,9 @@ required.
 - `CMakeLists.txt` — the `omgp_core` static library, its link to `omgp_link` and `omgp_l3`,
   and the note on why it carries `-fno-exceptions` but not `-fno-rtti`
 
-Tests: `tests/unit/test_core_*.cpp`, driven by the message-level test double
-`tests/support/mock_l3_node.{hpp,cpp}` (contract: `contracts/mock-l3-node.md`, R-08) and F2's
-`FakeClock`.
+Tests: `tests/unit/test_core_*.cpp` — eleven files at this head, nine of which drive an engine
+against the message-level test double `tests/support/mock_l3_node.{hpp,cpp}` (contract:
+`contracts/mock-l3-node.md`, R-08) and F2's `FakeClock`. The two that do not use the double are
+`test_core_callback_queue.cpp`, which drives the engine over a scriptless `MockWire` because
+the pending-delivery rings need no responses, and `test_core_types.cpp`, which exercises
+`Ring<T, N>` at container level with no engine at all.
