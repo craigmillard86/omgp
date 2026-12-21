@@ -8328,6 +8328,67 @@ that entry's text otherwise stands as the record of the question. **Related:** #
 
 ---
 
+## 2026-12-21 — #157, red team round 1 on PR #1228: is an answer the L3 codecs reject a "valid response" for trunk §7?
+
+**Context.** trunk §7 keys every recovery on a *valid response* — "Such a node recovers as any
+OFFLINE node does, on its first valid response" — and §6 enrols on the same words, but neither
+defines the term at the L3-decode level, and §7's list of **failed transactions** is closed: "a
+timeout, a CRC failure, or exhaustion of the `ERR_BUSY` budget". That leaves a third kind of
+outcome undescribed: a frame L2 accepted (CRC good, inside `T_resp`) whose L3 node id passes the
+§5 receiver rule (#158) but whose message or `ERROR` body the codecs reject — a buffer shorter
+than a header, a `payload_len` that does not match the frame, an `OP_ERROR` with no error body.
+A merely buggy module produces these; so does a hostile one.
+
+As first implemented on PR #1228, `account_busy()` read such a frame as a valid non-busy answer
+and took the reset branch, wiping every busy count, the back-off interval and the `exhausted`
+flag; `complete_request()` scored it a health **success**. A wedged bridge emitting one such frame
+per budget window was therefore immune to §7-as-amended (#110 F1(b), #1132): never backed off,
+never charged a failed transaction, never SUSPECT, never OFFLINE.
+
+**Options.**
+
+- **(a)** An undecodable answer is **neither** a valid response nor a failed transaction: it
+  resets no busy count, ends no back-off, emits no `NodeBusyBackoffCleared`, and neither advances
+  nor clears the health tracker's failure run. The §7 clauses it rests on are the two already
+  quoted — the closed failed-transaction list, and "valid response" read as excluding bytes the
+  codecs reject. Identical in shape to the treatment #1132 already rules for a busy past an
+  exhausted budget.
+- **(b)** An undecodable answer is a **failed transaction** (a fourth entry in §7's list). Bounds
+  a garbage-only node as well as a busy one, but adds a failure cause §7 does not name, and would
+  charge a backplane for a payload it merely bridged.
+- **(c)** Leave it a valid response (the behaviour as first implemented). Rejected: it makes
+  §7-as-amended evadable, and contradicts the word "valid" in §7 and §6.
+
+**Recommendation: (a)** — the narrowest reading consistent with both §7 clauses, and the one that
+adds no accounting the document does not already contain. **Taken**, as the safe default
+CLAUDE.md's working agreements allow: it is a strict narrowing of what counts as recovery
+evidence, so it can only make a node's health worse-or-equal, never launder a fault.
+
+**What is NOT decided here, and stays open.** Under (a) a node that answers *nothing but*
+undecodable frames is still never declared SUSPECT — it is scored neither way for ever, where on
+`main` before PR #1228 such a frame was scored a success and likewise never produced a transition.
+Bounding an undecodable-only node is option (b)'s territory and is **not examined**: it needs a
+human ruling amending §7's failed-transaction list, which agents may not edit (OPERATING-POLICY
+§2).
+
+**Claim label (CLAUDE.md rule 11).** That the implementation takes (a) is **demonstrated by** the
+five `#157 (trunk §7)` / `(CLAUDE.md rule 7)` cases added to
+`tests/unit/test_core_busy_budget.cpp` on PR #1228 — four of them red at `2cb14a1` and green after
+the fix, the fifth (an unknown opcode still decodes, so it *does* reset) green both before and
+after, as the control that rule 7's forward compatibility is untouched. The claim that (a) can
+only make health worse-or-equal is **argued by construction** from the two call sites changed
+(`account_busy()` returns without writing, and the health branch omits one `on_result()` call),
+not separately tested. The residual gap in the paragraph above is **assumed**, from reading
+`link/health.cpp`'s `apply_result()`, not demonstrated by a test.
+
+**Ruling:** pending — human; proceeding on (a) as the safe default. **Amends:** none.
+**Supersedes:** none. **Related:** #157, #158, #1132, #1128, #110 F1(b), PR #1228 red team round
+1, `docs/trunk-link-layer.md` §6/§7/§8, `tests/unit/test_core_busy_budget.cpp`, and the
+"Maintainer rulings on #157" entry below, whose "15 cases" count this entry's five cases raise
+to 20 (that entry otherwise stands; nothing in it is superseded).
+
+---
+
 ## 2026-12-21 — Maintainer rulings on #157: "the same request" for the trunk §7 ERR_BUSY budget, and what resets it
 
 **Context.** #157 (trunk §7's host-side `ERR_BUSY` budget, #110 F1b; values ruled 2026-12-20 in
@@ -8381,3 +8442,69 @@ maintainer-directed session. **Amends:** none. **Supersedes:** none (#157's ques
 its enrichment comment, not in an entry here). **Related:** #157, #1148, #1149, #1128, #1132,
 #1168, PR #1228, #110 F1b, `docs/trunk-link-layer.md` §7/§8, `docs/protocol-l3.md` §4,
 `specs/003-host-core-engine/data-model.md` §3/§4/§7.
+
+---
+
+## 2026-12-21 — #157, red team round 2 on PR #1228: "the codecs reject it" is the wrong test for trunk §7's "valid response"
+
+**Supersedes** this file's earlier 2026-12-21 entry *"#157, red team round 1 on PR #1228: is an
+answer the L3 codecs reject a 'valid response' for trunk §7?"* **in its definition of the class
+only.** That entry's question, its three options, its recommendation **(a)** and its still-open
+residue all stand unchanged; what this entry replaces is the phrase "whose message or `ERROR` body
+the codecs reject", which turned out to name a strictly larger class than the one §7 is about.
+
+**Context.** Round 1 implemented (a) by asking `l3::decode_error_resp()` whether an `OP_ERROR`
+answer was readable. That codec is deliberately strict — it is closed over the generated
+`ERROR_CODES` table, and it caps the detail at `limits.error_detail_max` (4) — which is right for
+an SDK caller that must name the code it hands on, and wrong as §7's oracle, because §7 asks only
+whether the node *answered*. Red team round 2 found both halves of the consequence:
+
+1. An `OP_ERROR` whose body is structurally perfect but whose code is merely **unallocated** — the
+   first value a future revision of `error_codes:` assigns — was scored "no answer at all". A node
+   driven SUSPECT by three timeouts that then answered *every* status poll promptly with such a
+   code stayed SUSPECT and was declared OFFLINE at the dwell. That is a regression against `main`
+   (where the health result was unconditional) and against CLAUDE.md rule 7, whose
+   unknown-is-ignored rule covers an unknown error code exactly as it covers an unknown opcode.
+2. An **`ERR_BUSY` whose detail exceeds four bytes** took the same path, so `is_busy` was never
+   consulted: no count, no back-off, no failed transaction, for ever. Any node could step outside
+   #157's whole bound by appending five bytes.
+
+**What this entry decides.** The class that is "neither a valid response nor a failed transaction"
+is **the answers of which no reader can make an L3 message at all**: a buffer shorter than a header,
+a `payload_len` that does not match the frame, an `OP_ERROR` with no body to hold a code. An
+`ERROR` whose code this build does not allocate, and an `ERROR` whose detail runs past
+`limits.error_detail_max`, are **answers** — they decode as far as §7 needs, because protocol-l3
+§3.1 puts the error code in byte 0 of the body and the code byte alone settles both questions
+`account_busy()` asks ("did it answer" and "did it say busy").
+
+**Why this is a narrowing and not a new ruling.** Option (a) was taken as a safe default because it
+"only narrows what counts as recovery evidence". Reading the *strict codec's* rejection as (a)'s
+class exceeded that: it narrowed recovery evidence past the point where a conforming future node
+could recover at all (1), and it simultaneously *widened* the escape from §7's bound (2). Both are
+outside what a safe default may do, so no further ruling is required to correct them — the correct
+reading of (a) is the one above.
+
+**Still open, unchanged.** A node that answers *nothing but* unreadable frames is still never
+declared SUSPECT; bounding it is option (b)'s territory and needs a human amendment to §7's closed
+failed-transaction list.
+
+**Claim label (CLAUDE.md rule 11).** That the implementation now treats both shapes as answers is
+**demonstrated by** four cases added to `tests/unit/test_core_busy_budget.cpp` on PR #1228 — "an
+ERROR carrying a code this build does not allocate is a valid non-busy answer", "a SUSPECT node that
+answers every poll with a future error code recovers ... and never reaches OFFLINE", "an `ERR_BUSY`
+whose detail exceeds `LIMIT_error_detail_max` ... is counted, backed off, and reaches SUSPECT", and
+a CONTROL sending the byte-identical frame with an **allocated** code (`ERR_INTERNAL`). Three of the
+four were red at `a5e315c` (11 assertions) and are green after the fix; the CONTROL was green before
+and after, which is what makes the other three evidence about the code byte rather than about the
+frame shape. That the earlier entry's five cases plus these four bring
+`tests/unit/test_core_busy_budget.cpp` to **24** cases is **demonstrated by** the `unit` stage's own
+count. That the rig-level consequence holds is **not demonstrated**: `f01d-busy-oversized-detail.yaml`
+is lint-only, as `f01b`/`f01c` say of themselves. That `l3::decode_error_resp()` itself is correct
+and unchanged is **by construction** — nothing in `l3/` was touched.
+
+**Ruling:** pending — human, as a correction to the reading of this file's round-1 entry, not a new
+question. **Amends:** none. **Supersedes:** the 2026-12-21 "red team round 1 on PR #1228" entry's
+*definition* of the undecodable class (only). **Related:** #157, #1132, #1128, #110 F1(b), PR #1228
+red team round 2 findings 1 and 2, `docs/trunk-link-layer.md` §6/§7, `docs/protocol-l3.md` §3.1 and
+§4, `protocol/omgp-protocol.yaml` `error_codes:`/`limits.error_detail_max`,
+`specs/003-host-core-engine/data-model.md` §3.

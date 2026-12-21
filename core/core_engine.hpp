@@ -388,6 +388,38 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Enters DescriptorUnreadable and reports `why` once. Frees an incomplete cache entry this
     // node keyed, as every other abandoned read does.
     void enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why);
+    // Records the outstanding request's identity for the ERR_BUSY budget (#157).
+    void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
+    // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:
+    // NotBusy (not an ERR_BUSY answer), Untracked (no record for that node id), WithinBudget,
+    // Exhausted (this busy completed a budget: one failed transaction), AfterExhaustion (a busy
+    // since an exhaustion with no valid answer between: not a valid response, ruling
+    // 2026-12-20 #1132).
+    enum class BusyVerdict : uint8_t {
+        NotBusy,
+        // An answer L2 accepted that no reader can make an L3 message of: a buffer shorter than a
+        // header, a payload_len that does not match, or an OP_ERROR with no body to hold a code.
+        // trunk §6/§7 key every recovery on a "valid response" and this is not one, so it resets
+        // no busy count and ends no back-off; nor is it one of §7's failed transactions (a
+        // timeout, a CRC failure, an exhausted budget), so it is scored as NEITHER. An ERROR whose
+        // code is merely unallocated, or whose detail is over-long, IS an answer and is not this
+        // (rule 7; red team round 2 on #1228) — see account_busy().
+        Undecodable,
+        Untracked,
+        WithinBudget,
+        Exhausted,
+        AfterExhaustion
+    };
+    BusyVerdict account_busy(const link::FrameFields& response, uint64_t now_us);
+    BusyState* busy_state(uint8_t node_id);
+    // True while `node_id` is backed off. What that actually gates, stated narrowly (rule 11; red
+    // team round 2 on #1228 found the wider wording this replaces overstated it): the four call
+    // sites in core_engine.cpp — a backplane's status poll / slot map, a module's IDENTIFY, a
+    // stalled READ_DESC retry, and an event drain. NOT gated, both deliberately: FR-003's
+    // enrolment probe, which is unconditional by spec and is the route back for a node this
+    // back-off helped drive OFFLINE; and application parameter/channel requests, which are not
+    // held and whose busy answer is reported to the application at once.
+    bool busy_backoff_holds(uint8_t node_id, uint64_t now_us) const;
     // Encodes one L3 request (protocol-l3 §3) into request_buf_ and hands it to
     // link::Master::begin() addressed to `dst` (trunk §5). Records the transcript line and the
     // outstanding-transaction state on success; returns false, having changed neither, when the
@@ -837,9 +869,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // --- the one outstanding transaction (trunk §3) -----------------------------------------
     TxKind tx_kind_ = TxKind::None;
-    uint8_t tx_addr_ = 0;       // trunk address the frame went to (a backplane, §5)
-    uint8_t tx_node_ = 0;       // L3 node id inside it (§8: the backplane bridges by node id)
-    uint16_t tx_offset_ = 0;    // ReadDesc only: the offset this chunk asked for (R-09)
+    uint8_t tx_addr_ = 0;    // trunk address the frame went to (a backplane, §5)
+    uint8_t tx_node_ = 0;    // L3 node id inside it (§8: the backplane bridges by node id)
+    uint16_t tx_offset_ = 0; // ReadDesc only: the offset this chunk asked for (R-09)
+    // trunk §7 ERR_BUSY budget (#157): what identifies the outstanding request as "the same
+    // request" (ruling 2026-12-21: opcode and payload, not seq). Set by begin_request().
+    uint8_t tx_opcode_ = 0;
+    uint8_t tx_payload_len_ = 0;
+    uint16_t tx_payload_crc_ = 0;
     uint64_t tx_issued_us_ = 0; // for FR-027's measurement — never a wall clock (rule 3)
     uint8_t l3_seq_ = 0;        // protocol-l3 §3: request/response correlation tag
     // ParamSet/ParamGet only: the operation this transaction carries, kept so its answer can be

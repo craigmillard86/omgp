@@ -1,0 +1,1292 @@
+// Unit tests for trunk §7's ERR_BUSY budget (#157, #110 F1b; values ruled 2026-12-20, #1128).
+//
+// trunk §7: "8 consecutive ERR_BUSY answers to the same request count as one failed transaction,
+// after which the host backs off exponentially for that node and reports it". Rulings 2026-12-21
+// on #157: "the same request" is the same opcode and payload to the same node, whatever its seq;
+// any valid non-ERR_BUSY answer from the node resets every count and the interval and leaves the
+// back-off. Ruling 2026-12-20 (#1132): once a request's budget is exhausted, further ERR_BUSY
+// answers are not valid responses for trunk §7's SUSPECT -> OFFLINE rule.
+//
+// Most cases feed complete_request() one transaction at a time through the seam (transact()), so
+// a count can be stepped exactly; the cadence case drives the real scheduler against the mock rig.
+// The scenario file tests/scenarios/f01b-busy-forever.yaml states the rig-level outcome; until F4's
+// scenario_runner exists it is linted only (maintainer evidence ruling 2026-12-20).
+//
+// The rig, the recorder and the descriptor helper are tests/unit/test_core_lifecycle.cpp's, copied,
+// as every test_core_*.cpp file carries its own.
+
+#include <algorithm>
+
+#include "core/core_engine.hpp"
+
+#include "catch_amalgamated.hpp"
+#include "fake_clock.hpp"
+#include "heap_guard.hpp"
+#include "l3/l3_descriptor.hpp"
+#include "l3/l3_header.hpp"
+#include "l3/l3_payload.hpp"
+#include "l3/l3_types.hpp"
+#include "link/link_types.hpp"
+#include "mock_l3_node.hpp"
+#include "omgp_protocol.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+using omgp::core::CoreCallbacks;
+using omgp::core::CoreEngine;
+using omgp::core::CoreStatus;
+using omgp::core::DiscoveryState;
+using omgp::core::kModuleOfflineAfterSuspectUs;
+using omgp::core::LifecycleEvent;
+using omgp::core::LifecycleKind;
+using omgp::core::ParamRequestId;
+using omgp::core::ParamResult;
+using omgp::core::TranscriptEntry;
+using omgp::link::Notice;
+using omgp_test::DescChunkStep;
+using omgp_test::ErrorStep;
+using omgp_test::FakeClock;
+using omgp_test::IdentifyStep;
+using omgp_test::L3Step;
+using omgp_test::MockL3Node;
+using omgp_test::ParamStep;
+using omgp_test::SilenceStep;
+using omgp_test::SlotMapStep;
+using omgp_test::StatusStep;
+
+// The private state these cases read. CoreEngineTestSeam is forward-declared and friended by
+// core_engine.hpp so a test can name it without a public setter existing; each test binary defines
+// the accessors it needs. Nothing here pushes onto a delivery ring: every event below is produced
+// by the production path from a scripted answer or from a real link::Notice.
+namespace omgp::core {
+struct CoreEngineTestSeam {
+    static void set_transcript(CoreEngine& engine, TranscriptFn fn, void* ctx) {
+        engine.transcript_ = fn;
+        engine.transcript_ctx_ = ctx;
+    }
+    static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
+        return engine.nodes_[CoreEngine::node_index(node_id)];
+    }
+    static BackplaneRecord& backplane(CoreEngine& engine, uint8_t addr) {
+        return engine.backplanes_[CoreEngine::backplane_index(addr)];
+    }
+    // #157: whether the scheduler would hold `node` off at `now_us`.
+    static bool backoff_holds(const CoreEngine& engine, uint8_t node, uint64_t now_us) {
+        return engine.busy_backoff_holds(node, now_us);
+    }
+    // #157: the health tracker the busy budget's hint reaches.
+    static omgp::link::HealthTracker& health(CoreEngine& engine) {
+        return engine.health_;
+    }
+    // #157: one transaction of `kind` to (addr, node) carrying `opcode`/`req`, completed with
+    // `msg` as its answer (or as a link failure when msg == nullptr) — the exact state
+    // begin_request() leaves and the exact call link::Master's terminal event makes. Lets a case
+    // count busy answers one by one instead of through the scheduler's cadence.
+    enum class Kind { StatusPoll, SlotMap, EventDrain };
+    static void transact(CoreEngine& engine, Kind kind, uint8_t addr, uint8_t node, uint8_t opcode,
+                         const uint8_t* req, uint8_t req_len, const uint8_t* msg, size_t msg_len,
+                         uint64_t now_us) {
+        engine.tx_kind_ = kind == Kind::StatusPoll ? CoreEngine::TxKind::StatusPoll
+                          : kind == Kind::SlotMap  ? CoreEngine::TxKind::SlotMap
+                                                   : CoreEngine::TxKind::EventDrain;
+        engine.tx_addr_ = addr;
+        engine.tx_node_ = node;
+        engine.tx_issued_us_ = now_us;
+        engine.note_request_signature(opcode, req, req_len);
+        omgp::link::MasterEvent ev{};
+        if (msg == nullptr) {
+            ev.kind = omgp::link::MasterEvent::Failed;
+            ev.reason = omgp::link::MasterEvent::Timeout;
+        } else {
+            ev.kind = omgp::link::MasterEvent::Answered;
+            ev.response.src = addr;
+            ev.response.dst = omgp::ADDR_host;
+            ev.response.response = true;
+            ev.response.payload = msg;
+            ev.response.len = static_cast<uint8_t>(msg_len);
+        }
+        engine.complete_request(ev, now_us);
+    }
+    static uint32_t superframe(CoreEngine& engine) {
+        return engine.superframe_;
+    }
+    // trunk §7's one time-only module transition (SUSPECT -> OFFLINE), driven directly at an
+    // EXACT instant. run_superframe() calls it once per superframe from open_superframe(), but
+    // only on a call that actually opens one — which no test can place on a chosen microsecond,
+    // since whether a superframe opens depends on what link::Master is doing. The boundary cases
+    // below therefore cross it on purpose here; that the production path calls it at all is
+    // demonstrated by the rig-level AS4 case, which never touches this accessor.
+    static void tick_liveness(CoreEngine& engine, uint64_t now_us) {
+        engine.tick_node_liveness(now_us);
+    }
+};
+} // namespace omgp::core
+
+using Bk = omgp::core::CoreEngineTestSeam;
+
+namespace {
+
+uint64_t byte_us() {
+    return omgp::link::byte_time_us(omgp::TRUNK_bit_rate);
+}
+
+// --- the transcript (T023) --------------------------------------------------------------------
+
+struct Transcript {
+    std::vector<TranscriptEntry> lines;
+
+    static void record(void* ctx, const TranscriptEntry& e) {
+        static_cast<Transcript*>(ctx)->lines.push_back(e);
+    }
+    size_t count_for(uint8_t opcode, uint8_t node_id) const {
+        size_t n = 0;
+        for (const TranscriptEntry& l : lines) {
+            if (l.opcode == opcode && l.node_id == node_id) {
+                ++n;
+            }
+        }
+        return n;
+    }
+    uint32_t last_superframe() const {
+        return lines.empty() ? 0u : lines.back().superframe;
+    }
+};
+
+// --- deliveries (data-model.md §8a: only drain_callbacks() ever calls back) ---------------------
+
+struct Delivery {
+    LifecycleEvent ev{};
+    uint32_t superframe = 0; // the superframe in force when it was DELIVERED
+};
+
+struct Recorder {
+    std::vector<Delivery> deliveries;
+    std::vector<ParamRequestId> result_ids;
+    const uint32_t* superframe = nullptr;
+
+    static void on_lifecycle(void* ctx, LifecycleEvent ev) {
+        Recorder* self = static_cast<Recorder*>(ctx);
+        Delivery d{};
+        d.ev = ev;
+        d.superframe = self->superframe == nullptr ? 0u : *self->superframe;
+        self->deliveries.push_back(d);
+    }
+    static void on_param_result(void* ctx, ParamRequestId id, ParamResult) {
+        static_cast<Recorder*>(ctx)->result_ids.push_back(id);
+    }
+    size_t count(LifecycleKind kind) const {
+        size_t n = 0;
+        for (const Delivery& d : deliveries) {
+            if (d.ev.kind == kind) {
+                ++n;
+            }
+        }
+        return n;
+    }
+    size_t count_for(LifecycleKind kind, uint8_t node_id) const {
+        size_t n = 0;
+        for (const Delivery& d : deliveries) {
+            if (d.ev.kind == kind && d.ev.node_id == node_id) {
+                ++n;
+            }
+        }
+        return n;
+    }
+    // Where `kind` first appears in the delivered stream, or deliveries.size() if it never does.
+    size_t index_of(LifecycleKind kind) const {
+        for (size_t i = 0; i < deliveries.size(); ++i) {
+            if (deliveries[i].ev.kind == kind) {
+                return i;
+            }
+        }
+        return deliveries.size();
+    }
+    Delivery first(LifecycleKind kind) const {
+        for (const Delivery& d : deliveries) {
+            if (d.ev.kind == kind) {
+                return d;
+            }
+        }
+        FAIL("no delivery of the requested kind");
+        return Delivery{};
+    }
+    // The kinds delivered so far, in order, as a vector a case can compare against the exact
+    // sequence AS1-AS3 require.
+    std::vector<LifecycleKind> kinds() const {
+        std::vector<LifecycleKind> out;
+        for (const Delivery& d : deliveries) {
+            out.push_back(d.ev.kind);
+        }
+        return out;
+    }
+    void clear() {
+        deliveries.clear();
+        result_ids.clear();
+    }
+};
+
+// --- the descriptor every module in this file answers with -------------------------------------
+
+struct Descriptor {
+    std::vector<uint8_t> bytes;
+    uint16_t crc = 0;
+};
+
+Descriptor make_descriptor() {
+    uint8_t buf[omgp::LIMIT_max_descriptor_bytes];
+    omgp::l3::DescriptorWriter writer(buf, sizeof buf);
+    REQUIRE(writer.add_protocol(omgp::l3::ProtocolRec{1, 0}) == omgp::l3::Status::Ok);
+    REQUIRE(writer.add_module_type(omgp::l3::ModuleTypeRec{omgp::MODULE_TYPE_CODES[0]}) ==
+            omgp::l3::Status::Ok);
+    const char* name = "lifecycle-under-test";
+    REQUIRE(writer.add_name(omgp::l3::Str{reinterpret_cast<const uint8_t*>(name),
+                                          static_cast<uint8_t>(__builtin_strlen(name))}) ==
+            omgp::l3::Status::Ok);
+    REQUIRE(writer.add_model_id(omgp::l3::ModelIdRec{0x5150, 7, 1}) == omgp::l3::Status::Ok);
+    Descriptor d;
+    d.bytes.assign(buf, buf + writer.size());
+    d.crc = omgp::l3::descriptor_crc(d.bytes.data(), d.bytes.size());
+    return d;
+}
+
+// The parameter this file drives module-addressed traffic with. Any id and scope will do: no case
+// here asserts anything about the parameter itself — the request is only a way to make the engine
+// address a transaction to a MODULE, which is the one thing a module's own liveness can be
+// derived from (R-03; trunk §5 — the host never addresses a module at L2).
+constexpr uint8_t kParamId = 7;
+constexpr uint8_t kParamScope = 0;
+constexpr uint16_t kParamValue = 1234;
+
+// --- the rig ------------------------------------------------------------------------------------
+//
+// ONE MODULE PER BACKPLANE in every case that scripts module answers, for the reason
+// contracts/mock-l3-node.md gives: a module is addressed through its backplane's own trunk
+// address, so two modules behind one backplane share one script and no case could then say which
+// of them answered.
+class Rig {
+  public:
+    Rig() : node_(clock_), descriptor_(make_descriptor()) {
+        recorder_.superframe = &delivered_superframe_;
+        callbacks_.ctx = &recorder_;
+        callbacks_.on_lifecycle = &Recorder::on_lifecycle;
+        callbacks_.on_param_result = &Recorder::on_param_result;
+        engine_ = std::make_unique<CoreEngine>(node_, clock_, omgp::ADDR_host, callbacks_);
+        Bk::set_transcript(*engine_, &Transcript::record, &transcript_);
+        // Every trunk address starts ABSENT. An unscripted MockL3Node answers ERR_UNKNOWN_OPCODE
+        // to everything (contracts/mock-l3-node.md's unset-class rule), which is a valid L2 answer
+        // and would enrol all fifteen addresses; {SilenceStep} is how the double models "there is
+        // nothing there".
+        for (uint8_t addr = omgp::ADDR_backplane_min; addr <= omgp::ADDR_backplane_max; ++addr) {
+            absent_[addr] = L3Step::of(SilenceStep{});
+            node_.set_script(addr, &absent_[addr], 1);
+        }
+    }
+
+    // A backplane with `occupied` as its slot bitmap over one slot, answering IDENTIFY and
+    // READ_DESC for whatever that bitmap says is there.
+    void install_live(uint8_t addr, uint32_t occupied) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, occupied, 0x01u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status()}));
+        steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
+        steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
+                                                 static_cast<uint16_t>(descriptor_.bytes.size())}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // trunk §8: the backplane keeps answering its OWN polls and answers `code` on its slot's
+    // behalf for everything else. With no step of their own kinds, every module-addressed class
+    // (events and parameters here) falls back to this wildcard once it has been consumed, for
+    // ever — contracts/mock-l3-node.md's "a wildcard is the NODE's disposition". That is how a
+    // module stops answering while its slot stays occupied and its backplane stays healthy at L2.
+    //
+    // Its status block reports a standing event_pending, which is what keeps the engine addressing
+    // GET_EVENTs to the slot (FR-015) — the request the failure cases below count, because
+    // GET_EVENT names no parameter and no channel and so has only trunk §8's reading of
+    // ERR_UNKNOWN_TARGET available to it (see this file's header note).
+    void arm_bridged_error(uint8_t addr, uint8_t code) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(1)}));
+        steps.push_back(L3Step::of(ErrorStep{code}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // A live backplane whose slot's MODULE answers parameter operations with ERROR/`code` and
+    // everything else normally: a ParamStep is the Param class's OWN step (not a wildcard), so no
+    // other opcode class is touched by it. The shape of an application asking a healthy module for
+    // something it does not have, as opposed to a backplane disowning the slot.
+    void arm_param_error(uint8_t addr, uint8_t code) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status()}));
+        steps.push_back(L3Step::of(ParamStep{false, 0, code}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // trunk §8 BROKEN THE OTHER WAY: the backplane answers its OWN polls for ever (its slot map and
+    // its status, the latter with a standing event_pending) and answers NOTHING AT ALL for its
+    // slot — every module-addressed request falls back to the wildcard SilenceStep and ends in
+    // link::Master's retry exhaustion. §8 forbids this of a working bridge ("MUST begin its
+    // response within T_turn ... otherwise ERR_BUSY ... or ERR_UNKNOWN_TARGET", "MUST NOT stall the
+    // trunk"), and the host can see which party is at fault: the bridge demonstrably answered for
+    // itself on both sides of the silence, so what produced nothing is the slot behind it.
+    // Distinct from go_silent(), where the backplane's own polls fail too and the silence is the
+    // trunk address's (the cascade case).
+    // `event_pending` is 1 by default, which is what keeps the ENGINE addressing GET_EVENTs to the
+    // slot with no application traffic at all; 0 instead leaves the application's own parameter
+    // operations as the only module-addressed traffic.
+    void arm_bridged_silence(uint8_t addr, uint8_t event_pending = 1) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(event_pending)}));
+        steps.push_back(L3Step::of(SilenceStep{}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // The module answers parameter operations again. Deliberately NO wildcard: a SilenceStep or
+    // ErrorStep is taken by the first request of ANY class, so the status poll that opens every
+    // superframe would consume it before a parameter request could.
+    void arm_answering(uint8_t addr) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status()}));
+        steps.push_back(L3Step::of(ParamStep{true, kParamValue, 0}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // Nothing at this address answers at all, so every transaction to it — its own polls and every
+    // request bridged to one of its slots — ends in link::Master's retry exhaustion (trunk §7).
+    void go_silent(uint8_t addr) {
+        scripts_[addr].assign(1, L3Step::of(SilenceStep{}));
+        node_.set_script(addr, scripts_[addr].data(), 1);
+    }
+
+    // #157: installs an arbitrary script at `addr`, kept alive by the rig.
+    void install(uint8_t addr, const std::vector<L3Step>& steps) {
+        scripts_[addr] = steps;
+        node_.set_script(addr, scripts_[addr].data(), scripts_[addr].size());
+    }
+
+    // Brings `addr`'s single slot all the way to Discovered and answers its module's node id.
+    uint8_t bring_up(uint8_t addr) {
+        install_live(addr, 0x01u);
+        const size_t before = discovered_ids().size();
+        run_until([&] { return discovered_ids().size() == before + 1u; }, 200u);
+        for (const uint8_t id : discovered_ids()) {
+            if (Bk::node(*engine_, id).backplane_addr == addr) {
+                return id;
+            }
+        }
+        FAIL("no discovered module behind backplane " << static_cast<unsigned>(addr));
+        return 0;
+    }
+
+    void step() {
+        now_us_ += byte_us();
+        node_.advance_to(now_us_);
+        engine_->run_superframe(now_us_);
+        delivered_superframe_ = Bk::superframe(*engine_);
+        if (drain_each_step_) {
+            engine_->drain_callbacks();
+        }
+    }
+
+    // Engine-only step: no callback drain and no transcript, for the rule-5 cases — the test's own
+    // instruments must not be charged to core/ by the counting heap guard.
+    void step_bare() {
+        now_us_ += byte_us();
+        node_.advance_to(now_us_);
+        engine_->run_superframe(now_us_);
+    }
+
+    void set_drain_each_step(bool on) {
+        drain_each_step_ = on;
+    }
+    void detach_transcript() {
+        Bk::set_transcript(*engine_, nullptr, nullptr);
+    }
+
+    // Drives until `done()` holds, failing at a stall rather than after a flat budget — the idiom
+    // tests/unit/test_core_scheduler.cpp's run_until() uses, for the same reason.
+    template <typename Done> void run_until(Done done, uint32_t horizon) {
+        uint32_t last = transcript_.last_superframe();
+        const uint32_t limit = last + horizon;
+        uint64_t idle = 0;
+        for (;;) {
+            step();
+            if (done()) {
+                return;
+            }
+            const uint32_t sf = transcript_.last_superframe();
+            if (sf != last) {
+                last = sf;
+                idle = 0;
+            } else if (++idle >= kStallSteps) {
+                FAIL("the engine opened no superframe after " << last << " within " << kStallSteps
+                                                              << " steps");
+            }
+            if (sf > limit) {
+                FAIL("superframe " << limit << " passed before the condition held");
+            }
+        }
+    }
+
+    void run_superframes(uint32_t n) {
+        const uint32_t target = transcript_.last_superframe() + n;
+        run_until([&] { return transcript_.last_superframe() >= target; }, n + 2u);
+    }
+
+    // Runs for `span_us` of simulated time, whatever the engine does in it — the idiom the cases
+    // waiting for a THRESHOLD to elapse need, where what is waited for is a span and not a
+    // transaction.
+    void run_for(uint64_t span_us) {
+        const uint64_t until = now_us_ + span_us;
+        while (now_us_ < until) {
+            step();
+        }
+    }
+
+    // ONE module-addressed transaction, driven to its conclusion: a GET_PARAM is used because its
+    // outcome is reported through on_param_result whether it succeeded or failed (spec FR-024,
+    // R-10), so the caller knows exactly how many module-addressed transactions have concluded —
+    // which is what the AS4 counting cases must know to assert "after EXACTLY
+    // TRUNK_suspect_after_failures failures".
+    // `horizon` is the stall budget in superframes. The default is the one every case against a
+    // HEALTHY backplane needs; a case driving one that is silent at L2 passes a larger one,
+    // because there every transaction of the superframe — the mandatory status poll included —
+    // spends trunk §7's whole retry window before concluding, so one parameter operation takes
+    // many more superframes to reach its result than it does on an answering trunk.
+    void module_transaction(uint8_t node_id, uint32_t horizon = 80u) {
+        ParamRequestId id = 0;
+        REQUIRE(engine_->get_param(node_id, kParamId, kParamScope, id) == CoreStatus::Ok);
+        const size_t before = recorder_.result_ids.size();
+        run_until([&] { return recorder_.result_ids.size() > before; }, horizon);
+    }
+
+    // ONE module-addressed GET_EVENT, driven to its conclusion — the request the FAILURE cases
+    // count, for the reason arm_bridged_error() gives. There is no on_param_result equivalent for
+    // an event drain, so the conclusion is read off the transcript instead: link::Master carries
+    // ONE transaction at a time, so the next transcript line after this GET_EVENT's own could not
+    // have been issued until it concluded. Exactly one conclusion per call — the engine issues at
+    // most one GET_EVENT per node per superframe (FR-025) and a new one only on the next poll that
+    // reports a count, so the line that follows is the next superframe's own poll, never a second
+    // drain of this node.
+    void module_drain_transaction(uint8_t node_id) {
+        const size_t before = transcript_.count_for(omgp::OP_GET_EVENT, node_id);
+        run_until([&] { return transcript_.count_for(omgp::OP_GET_EVENT, node_id) > before; }, 80u);
+        const size_t at_issue = transcript_.lines.size();
+        run_until([&] { return transcript_.lines.size() > at_issue; }, 80u);
+    }
+
+    std::vector<uint8_t> discovered_ids() const {
+        std::vector<uint8_t> ids;
+        for (unsigned id = omgp::ADDR_module_min; id <= omgp::ADDR_module_max; ++id) {
+            if (engine_->discovery_state(static_cast<uint8_t>(id)) == DiscoveryState::Discovered) {
+                ids.push_back(static_cast<uint8_t>(id));
+            }
+        }
+        return ids;
+    }
+
+    CoreEngine& engine() {
+        return *engine_;
+    }
+    Transcript& transcript() {
+        return transcript_;
+    }
+    Recorder& recorder() {
+        return recorder_;
+    }
+    MockL3Node& node() {
+        return node_;
+    }
+    uint64_t now_us() const {
+        return now_us_;
+    }
+
+  private:
+    static constexpr uint64_t kStallSteps = 1200;
+
+    // `event_pending` is what makes the engine address GET_EVENTs to this backplane's slot at all
+    // (spec FR-015/FR-002: one EventDrainItem per poll that reports a NONZERO count), which is the
+    // module-addressed traffic the failure cases below are counted from. Zero everywhere else, so
+    // a case that does not want background module traffic gets none.
+    static omgp::l3::StatusBlock ready_status(uint8_t event_pending = 0) {
+        omgp::l3::StatusBlock b{};
+        b.state = omgp::STATE_READY;
+        b.active_channel = 0;
+        b.bypass = 0;
+        b.fault_code = 0;
+        b.uptime_s = 1;
+        b.event_pending = event_pending;
+        return b;
+    }
+
+    static omgp::l3::IdentifyResp identify_for(const Descriptor& d) {
+        omgp::l3::IdentifyResp r{};
+        r.major = 1;
+        r.minor = 0;
+        r.module_type = omgp::MODULE_TYPE_CODES[0];
+        r.desc_len = static_cast<uint16_t>(d.bytes.size());
+        r.desc_crc = d.crc;
+        return r;
+    }
+
+    FakeClock clock_;
+    MockL3Node node_;
+    Descriptor descriptor_;
+    Transcript transcript_;
+    Recorder recorder_;
+    CoreCallbacks callbacks_{};
+    std::unique_ptr<CoreEngine> engine_;
+    std::vector<L3Step> scripts_[omgp::link::kAddrCount];
+    L3Step absent_[omgp::link::kAddrCount];
+    uint64_t now_us_ = 0;
+    uint32_t delivered_superframe_ = 0;
+    bool drain_each_step_ = true;
+};
+
+// --- this file's own helpers --------------------------------------------------------------------
+
+constexpr uint32_t kBudget = omgp::TRUNK_busy_budget;
+constexpr uint64_t kBaseUs = static_cast<uint64_t>(omgp::TRUNK_busy_backoff_base_ms) * 1000u;
+constexpr uint64_t kCeilingUs = static_cast<uint64_t>(omgp::TRUNK_busy_backoff_ceiling_ms) * 1000u;
+constexpr uint8_t kBp = omgp::ADDR_backplane_min;
+using Kind = Bk::Kind;
+
+// One L3 RESPONSE from `node`: opcode + payload, encoded by the real codecs.
+struct Msg {
+    uint8_t bytes[omgp::LIMIT_max_l3_message] = {};
+    size_t len = 0;
+};
+Msg response(uint8_t node, uint8_t opcode, const uint8_t* payload, size_t payload_len) {
+    Msg m;
+    omgp::l3::Header h{};
+    h.opcode = opcode;
+    h.node_id = node;
+    h.flags = omgp::FLAG_response;
+    h.payload_len = static_cast<uint8_t>(payload_len);
+    REQUIRE(omgp::l3::encode_header(h, m.bytes, sizeof m.bytes, m.len) == omgp::l3::Status::Ok);
+    for (size_t i = 0; i < payload_len; ++i) {
+        m.bytes[m.len + i] = payload[i];
+    }
+    m.len += payload_len;
+    return m;
+}
+Msg busy_from(uint8_t node) {
+    omgp::l3::ErrorResp e{};
+    e.code = omgp::ERR_BUSY;
+    uint8_t p[omgp::LIMIT_max_l3_payload];
+    size_t n = 0;
+    REQUIRE(omgp::l3::encode_error_resp(e, p, sizeof p, n) == omgp::l3::Status::Ok);
+    return response(node, omgp::OP_ERROR, p, n);
+}
+Msg status_from(uint8_t node) {
+    omgp::l3::StatusBlock b{};
+    b.state = omgp::STATE_READY;
+    b.uptime_s = 1;
+    uint8_t p[omgp::LIMIT_max_l3_payload];
+    size_t n = 0;
+    REQUIRE(omgp::l3::encode_status_block(b, p, sizeof p, n) == omgp::l3::Status::Ok);
+    return response(node, omgp::OP_GET_STATUS, p, n);
+}
+
+// A backplane's own status poll (request A) and slot-map read (request B), answered `m`.
+void poll(Rig& rig, const Msg& m, uint64_t now_us) {
+    Bk::transact(rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, nullptr, 0, m.bytes,
+                 m.len, now_us);
+}
+void slot_map(Rig& rig, const Msg& m, uint64_t now_us) {
+    Bk::transact(rig.engine(), Kind::SlotMap, kBp, kBp, omgp::OP_BP_SLOT_MAP, nullptr, 0, m.bytes,
+                 m.len, now_us);
+}
+void poll_times_out(Rig& rig, uint64_t now_us) {
+    Bk::transact(rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, nullptr, 0, nullptr,
+                 0, now_us);
+}
+
+const omgp::core::BusyState& bp_busy(Rig& rig) {
+    return Bk::backplane(rig.engine(), kBp).busy;
+}
+uint8_t count_for(const omgp::core::BusyState& s, uint8_t opcode) {
+    for (const omgp::core::BusyRequestCount& r : s.requests) {
+        if (r.used && r.opcode == opcode) {
+            return r.count;
+        }
+    }
+    return 0;
+}
+omgp::link::HealthState bp_health(Rig& rig) {
+    return Bk::health(rig.engine()).state(kBp);
+}
+
+// A rig with kBp enrolled and its module discovered, deliveries cleared, and a clock origin far
+// enough past the rig's own that the seam's instants never run backwards.
+struct BusyRig {
+    Rig rig;
+    uint8_t module = 0;
+    uint64_t t0 = 0;
+    BusyRig() {
+        module = rig.bring_up(kBp);
+        rig.engine().drain_callbacks(64);
+        rig.recorder().clear();
+        t0 = rig.now_us() + 1000u;
+    }
+    size_t reports(LifecycleKind k) {
+        rig.engine().drain_callbacks(64);
+        return rig.recorder().count(k);
+    }
+};
+
+} // namespace
+
+// =================================================================================================
+// The budget and its boundary
+// =================================================================================================
+
+TEST_CASE("#157 (trunk §7): budget-1 busy answers to one request leave the node enrolled at normal "
+          "cadence with nothing reported; the budget-th enters back-off") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, b.t0 + i);
+    }
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 0u);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+
+    poll(b.rig, busy, b.t0 + kBudget);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(bp_busy(b.rig).interval_us == kBaseUs);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+    CHECK(b.rig.recorder().first(LifecycleKind::NodeBusyBackoff).ev.node_id == kBp);
+    // One failed transaction, not an immediate SUSPECT.
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+}
+
+TEST_CASE("#157: busy answers are counted per request — a different request starts its own count "
+          "and does not reset the first") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, b.t0 + i); // request A: budget-1 busies
+    }
+    slot_map(b.rig, busy, b.t0 + 100u); // request B
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_BP_SLOT_MAP) == 1u);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 0u);
+    // A's count survived B: one more to A exhausts it.
+    poll(b.rig, busy, b.t0 + 200u);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+}
+
+TEST_CASE(
+    "#157 (ruling 2026-12-21): a valid non-busy answer to ANY request resets every count, the "
+    "interval, and leaves back-off, reported once") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, b.t0 + i);
+    }
+    slot_map(b.rig, busy, b.t0 + 50u);
+    poll(b.rig, status_from(kBp), b.t0 + 60u); // valid, non-busy
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_BP_SLOT_MAP) == 0u);
+
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, b.t0 + 100u + i);
+    }
+    REQUIRE(bp_busy(b.rig).backoff);
+    poll(b.rig, status_from(kBp), b.t0 + 1000u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    CHECK(bp_busy(b.rig).interval_us == 0u);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 1u);
+    poll(b.rig, status_from(kBp), b.t0 + 2000u);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 1u);
+}
+
+TEST_CASE("#157 [timing:busy_backoff]: the back-off interval doubles per further busy from "
+          "TRUNK_busy_backoff_base_ms and saturates at TRUNK_busy_backoff_ceiling_ms") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(bp_busy(b.rig).backoff);
+    uint64_t want = kBaseUs;
+    CHECK(bp_busy(b.rig).interval_us == want);
+    CHECK(bp_busy(b.rig).until_us == t - 1u + want);
+    int at_ceiling = 0;
+    while (at_ceiling < 2) {
+        poll(b.rig, busy, t);
+        want = want * 2u > kCeilingUs ? kCeilingUs : want * 2u;
+        CHECK(bp_busy(b.rig).interval_us == want);
+        CHECK(bp_busy(b.rig).until_us == t + want);
+        if (want == kCeilingUs) {
+            ++at_ceiling;
+        }
+        t += want;
+    }
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u); // one report for the whole episode
+}
+
+TEST_CASE("#157: one busy then one valid answer leaves the count at zero — a non-ERROR answer is "
+          "never counted as busy") {
+    BusyRig b;
+    poll(b.rig, busy_from(kBp), b.t0);
+    REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 1u);
+    poll(b.rig, status_from(kBp), b.t0 + 1u);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+}
+
+// =================================================================================================
+// An answer is not evidence unless it DECODES (trunk §7/§8; red team round 1 on PR #1228)
+//
+// trunk §7 conditions every recovery on a "valid response": "Such a node recovers as any OFFLINE
+// node does, on its first valid response", and §6's enrolment rule says the same. An answer L2
+// accepted, whose L3 node id passes the §5 receiver rule (#158), but of which no reader can make an
+// L3 message at all, is not one — so it resets no busy count, ends no back-off, and is not a failed
+// transaction either (trunk §7 lists those: a timeout, a CRC failure, an exhausted busy budget).
+// It is therefore scored as NEITHER, exactly as a busy past an exhaustion is (#1132).
+//
+// "No reader can make a message of it" is narrow on purpose: a bad header, a payload_len that does
+// not match, or an OP_ERROR with no body to hold a code. An ERROR whose code is merely unallocated,
+// or whose detail runs past LIMIT_error_detail_max, IS an answer — see the next section.
+// =================================================================================================
+
+namespace {
+// A well-formed header naming the answering node whose payload is no message: an OP_ERROR response
+// with no error body at all, so there is not even a code byte. The shape a merely buggy module
+// produces, not only a hostile one.
+Msg undecodable_from(uint8_t node) {
+    return response(node, omgp::OP_ERROR, nullptr, 0);
+}
+} // namespace
+
+TEST_CASE("#157 (trunk §7): an answer whose payload does not decode is not a valid response — it "
+          "resets no busy count and the budget still exhausts") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    poll(b.rig, busy, t++); // the budget-th busy to the SAME request
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+}
+
+TEST_CASE("#157 (trunk §7): an answer too short to hold a header resets no busy count") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    static const uint8_t runt[2] = {0x00u, 0x00u};
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, nullptr, 0, runt,
+                 sizeof runt, t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    poll(b.rig, busy, t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+}
+
+TEST_CASE("#157 (trunk §7): an answer that does not decode does not end an active back-off and "
+          "reports no NodeBusyBackoffCleared") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(bp_busy(b.rig).backoff);
+    const uint32_t interval = bp_busy(b.rig).interval_us;
+    const uint64_t until = bp_busy(b.rig).until_us;
+    REQUIRE(Bk::backoff_holds(b.rig.engine(), kBp, t));
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(bp_busy(b.rig).interval_us == interval);
+    CHECK(bp_busy(b.rig).until_us == until);
+    CHECK(Bk::backoff_holds(b.rig.engine(), kBp, t));
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 0u);
+}
+
+TEST_CASE("#157 (trunk §7, ruling 2026-12-20 #1132): a node that interleaves an undecodable answer "
+          "with its busies still reaches SUSPECT, and then OFFLINE") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    // Rounds of (budget-1) busies and one undecodable answer — the evasion the red team found.
+    // The undecodable answer scores as neither, so the exhaustions are CONSECUTIVE failed
+    // transactions and the third of them declares SUSPECT; four rounds is the whole of it.
+    uint64_t suspect_at = 0;
+    for (uint32_t round = 0; round < 4u && suspect_at == 0u; ++round) {
+        for (uint32_t i = 0; i + 1u < kBudget && suspect_at == 0u; ++i) {
+            poll(b.rig, busy, t++);
+            if (bp_health(b.rig) == omgp::link::HealthState::SUSPECT) {
+                suspect_at = t - 1u;
+            }
+        }
+        if (suspect_at == 0u) {
+            poll(b.rig, undecodable_from(kBp), t++);
+        }
+    }
+    REQUIRE(suspect_at != 0u);
+    // Nor does it rescue the node from the SUSPECT dwell: §7's 1 s runs on a VALID response.
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t offline_at =
+        suspect_at + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at - 1u);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    Bk::health(b.rig.engine()).tick(offline_at);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#157 (CLAUDE.md rule 7): an answer carrying an UNKNOWN opcode still decodes, so it is a "
+          "valid non-busy answer and does reset the budget") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    // 0xFE is no opcode this build knows; decode_message() is opcode-agnostic by design, so a
+    // future response type is a valid answer here and not a reason to keep a node backed off.
+    const Msg future = response(kBp, 0xFEu, nullptr, 0);
+    poll(b.rig, future, t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+}
+
+// =================================================================================================
+// What makes an ERROR answer READABLE for §7 (red team round 2 on PR #1228, findings 1 and 2)
+//
+// §7's "valid response" asks whether the NODE ANSWERED, and protocol-l3 §3.1 puts the error code
+// in byte 0 of an ERROR body — so that question is settled by the code byte alone. It is NOT
+// settled by whether this build's generated ERROR_CODES table allocates the value (CLAUDE.md rule
+// 7: an unallocated code is a FUTURE code, exactly as an unknown opcode is a future opcode), nor
+// by whether the detail fits LIMIT_error_detail_max. l3::decode_error_resp() enforces both —
+// correctly, for an SDK that must not hand a caller a code it cannot name — which makes it the
+// wrong oracle here. Using it, a node answering every poll promptly with a future error code was
+// scored "no answer at all" and driven to OFFLINE, and an ERR_BUSY with a five-byte detail evaded
+// §7's bound outright.
+// =================================================================================================
+
+namespace {
+// The lowest value this build's ERROR_CODES table does not allocate — what a future protocol
+// revision assigns. Derived from the generated table so that allocating 0x07 in the YAML moves
+// these cases to the next free value instead of silently making them test a known code.
+uint8_t unallocated_error_code() {
+    for (unsigned c = 1u; c <= 0xFFu; ++c) {
+        bool known = false;
+        for (const uint8_t k : omgp::ERROR_CODES) {
+            known = known || k == static_cast<uint8_t>(c);
+        }
+        if (!known) {
+            return static_cast<uint8_t>(c);
+        }
+    }
+    return 0u; // unreachable: ERROR_CODES has 6 entries and cannot cover 1..255
+}
+// A structurally PERFECT ERROR body — one code byte, no detail — carrying that future code. Built
+// by hand because l3::encode_error_resp() refuses, by design, to emit a code this build cannot
+// name.
+Msg future_error_code_from(uint8_t node) {
+    const uint8_t p[1] = {unallocated_error_code()};
+    return response(node, omgp::OP_ERROR, p, sizeof p);
+}
+// ERR_BUSY with a detail longer than LIMIT_error_detail_max (4) and well inside
+// LIMIT_max_l3_payload (59): an ERR_BUSY answer in substance that decode_error_resp() refuses.
+Msg fat_busy_from(uint8_t node) {
+    uint8_t p[1u + omgp::LIMIT_error_detail_max + 1u] = {};
+    p[0] = omgp::ERR_BUSY;
+    for (size_t i = 1; i < sizeof p; ++i) {
+        p[i] = static_cast<uint8_t>(i);
+    }
+    return response(node, omgp::OP_ERROR, p, sizeof p);
+}
+} // namespace
+
+TEST_CASE("#157 (CLAUDE.md rule 7): an ERROR carrying a code this build does not allocate is a "
+          "valid non-busy answer — it resets the budget and ends the back-off") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    poll(b.rig, future_error_code_from(kBp), t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+
+    // And it ends an ACTIVE back-off, reported once, as any other valid non-busy answer does.
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(bp_busy(b.rig).backoff);
+    poll(b.rig, future_error_code_from(kBp), t++);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    CHECK(bp_busy(b.rig).interval_us == 0u);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 1u);
+}
+
+TEST_CASE("#157 (trunk §7): a SUSPECT node that answers every poll with a future error code "
+          "recovers on the first of them and never reaches OFFLINE") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        poll_times_out(b.rig, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t suspect_at = t - 1u;
+    // trunk §7: "recovers as any OFFLINE node does, on its first valid response". A well-formed
+    // ERROR with an unallocated code is an answer, so §7's closed failed-transaction list (a
+    // timeout, a CRC failure, an exhausted budget) does not cover it either.
+    poll(b.rig, future_error_code_from(kBp), t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    for (uint32_t i = 0; i < 20u; ++i) {
+        poll(b.rig, future_error_code_from(kBp), t++);
+    }
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    const uint64_t offline_at =
+        suspect_at + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at + 1u);
+    CHECK(bp_health(b.rig) != omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#157 CONTROL: the same shape with an ALLOCATED code (ERR_INTERNAL) recovers the SUSPECT "
+          "node too — the only difference between the two frames is one payload byte") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        poll_times_out(b.rig, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint8_t known[1] = {omgp::ERR_INTERNAL};
+    poll(b.rig, response(kBp, omgp::OP_ERROR, known, sizeof known), t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+}
+
+TEST_CASE("#157 (trunk §7): an ERR_BUSY whose detail exceeds LIMIT_error_detail_max is still an "
+          "ERR_BUSY answer — it is counted, backed off, and reaches SUSPECT") {
+    BusyRig b;
+    const Msg fat = fat_busy_from(kBp);
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        poll(b.rig, fat, t++);
+    }
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    poll(b.rig, fat, t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+    // §7's bound is reached by this answer exactly as it is by a bare ERR_BUSY: the remaining two
+    // exhaustions declare SUSPECT, and the dwell then runs to OFFLINE.
+    for (uint32_t i = 0; i < 2u * kBudget; ++i) {
+        poll(b.rig, fat, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t offline_at =
+        (t - 1u) + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#157 [timing:busy_backoff]: the back-off holds up to, and not at, the instant its "
+          "interval ends") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, b.t0 + i);
+    }
+    const uint64_t until = bp_busy(b.rig).until_us;
+    REQUIRE(until == b.t0 + kBudget - 1u + kBaseUs);
+    CHECK(Bk::backoff_holds(b.rig.engine(), kBp, until - 1u));
+    CHECK_FALSE(Bk::backoff_holds(b.rig.engine(), kBp, until));
+}
+
+// =================================================================================================
+// Health: one failed transaction per exhaustion; persistent busy reaches OFFLINE
+// =================================================================================================
+
+TEST_CASE("#157 (trunk §7, ruling 2026-12-20 #1132): a busy inside the budget is a valid response; "
+          "after an exhaustion it is not — SUSPECT on the third exhaustion, OFFLINE "
+          "TRUNK_offline_after_suspect_ms later") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    uint64_t t = b.t0;
+    // Inside the budget a busy counts as valid: it brings a SUSPECT backplane back.
+    for (uint32_t i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        poll_times_out(b.rig, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    poll(b.rig, busy, t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+
+    // That was busy 1 of the first budget. Exhaustions 1 and 2: still enrolled.
+    for (uint32_t i = 1; i < 2u * kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    // Exhaustion 3 is the third failed transaction.
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        poll(b.rig, busy, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    const uint64_t suspect_at = t - 1u;
+
+    // Busies after an exhaustion are not valid responses: the SUSPECT dwell runs out.
+    poll(b.rig, busy, t++);
+    const uint64_t offline_at =
+        suspect_at + static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u;
+    Bk::health(b.rig.engine()).tick(offline_at - 1u);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    Bk::health(b.rig.engine()).tick(offline_at);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#157: a MODULE's exhausted budget is one failed transaction of the module's, not of the "
+          "backplane that bridged the busy answers") {
+    BusyRig b;
+    const Msg busy = busy_from(b.module);
+    const uint8_t none = 0;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < kBudget; ++i) {
+        Bk::transact(b.rig.engine(), Kind::EventDrain, kBp, b.module, omgp::OP_GET_EVENT, &none, 0,
+                     busy.bytes, busy.len, t++);
+    }
+    CHECK(Bk::node(b.rig.engine(), b.module).busy.backoff);
+    CHECK(Bk::node(b.rig.engine(), b.module).consecutive_failures == 1u);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    for (uint32_t i = 0; i < 2u * kBudget; ++i) {
+        Bk::transact(b.rig.engine(), Kind::EventDrain, kBp, b.module, omgp::OP_GET_EVENT, &none, 0,
+                     busy.bytes, busy.len, t++);
+    }
+    CHECK(b.reports(LifecycleKind::NodeSuspect) == 1u);
+    CHECK(b.rig.recorder().first(LifecycleKind::NodeSuspect).ev.node_id == b.module);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+}
+
+// =================================================================================================
+// The scheduler: back-off defers the node, and nobody else
+// =================================================================================================
+
+TEST_CASE("#157: a backplane answering ERR_BUSY to everything is backed off and reported, while "
+          "another backplane keeps its poll every superframe") {
+    Rig rig;
+    const uint8_t bp1 = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    rig.bring_up(bp1);
+    rig.bring_up(bp2);
+    rig.engine().drain_callbacks(64);
+    rig.install(bp1, {L3Step::of(ErrorStep{omgp::ERR_BUSY})});
+    const uint32_t from = rig.transcript().last_superframe() + 1u;
+    rig.run_superframes(200u);
+    const uint32_t to = rig.transcript().last_superframe();
+    rig.engine().drain_callbacks(64);
+
+    CHECK(rig.recorder().count(LifecycleKind::NodeBusyBackoff) == 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeBusyBackoff).ev.node_id == bp1);
+    // bp2: one poll (status or slot map) in every superframe of the window.
+    size_t bp2_polls = 0, bp1_polls = 0;
+    for (const TranscriptEntry& e : rig.transcript().lines) {
+        if (e.superframe < from || e.superframe > to) {
+            continue;
+        }
+        const bool own_poll = e.opcode == omgp::OP_GET_STATUS || e.opcode == omgp::OP_BP_SLOT_MAP;
+        if (own_poll && e.node_id == bp2) {
+            ++bp2_polls;
+        }
+        if (own_poll && e.node_id == bp1) {
+            ++bp1_polls;
+        }
+    }
+    CHECK(bp2_polls == static_cast<size_t>(to - from + 1u));
+    // bp1 was polled far less often: the back-off held it off.
+    CHECK(bp1_polls < bp2_polls / 2u);
+}
+
+TEST_CASE("#157 (ruling 2026-12-21): the same opcode with a different PAYLOAD is a different "
+          "request; the same payload is the same request") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    const uint8_t p1 = 1, p2 = 2;
+    auto ask = [&](const uint8_t* p, uint64_t t) {
+        Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, p, 1u,
+                     busy.bytes, busy.len, t);
+    };
+    for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+        ask(&p1, b.t0 + i);
+    }
+    ask(&p2, b.t0 + 100u);
+    CHECK_FALSE(bp_busy(b.rig).backoff);
+    ask(&p1, b.t0 + 200u); // p1's budget-th
+    CHECK(bp_busy(b.rig).backoff);
+}
+
+TEST_CASE("#157: when every request slot is in use, the LOWEST count gives way") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    // kBusyRequestSlots + 1 distinct requests; request i is refused (slots - i) times, so request 0
+    // has the highest count and the last slot-holder the lowest.
+    const size_t slots = omgp::core::kBusyRequestSlots;
+    uint64_t t = b.t0;
+    uint8_t payload[omgp::core::kBusyRequestSlots + 1] = {};
+    for (size_t i = 0; i <= slots; ++i) {
+        payload[i] = static_cast<uint8_t>(i + 1u);
+    }
+    for (size_t i = 0; i < slots; ++i) {
+        for (size_t n = 0; n < slots - i; ++n) {
+            Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS,
+                         &payload[i], 1u, busy.bytes, busy.len, t++);
+        }
+    }
+    Bk::transact(b.rig.engine(), Kind::StatusPoll, kBp, kBp, omgp::OP_GET_STATUS, &payload[slots],
+                 1u, busy.bytes, busy.len, t++);
+    uint8_t counts[omgp::core::kBusyRequestSlots] = {};
+    size_t i = 0;
+    for (const omgp::core::BusyRequestCount& r : bp_busy(b.rig).requests) {
+        REQUIRE(r.used);
+        counts[i++] = r.count;
+    }
+    std::sort(counts, counts + slots);
+    // The count-1 holder was replaced by the new request's 1; the highest counts all survive.
+    for (size_t k = 0; k < slots; ++k) {
+        CHECK(counts[k] == (k == 0 ? 1u : static_cast<uint8_t>(k + 1u)));
+    }
+    size_t highest = 0;
+    for (const omgp::core::BusyRequestCount& r : bp_busy(b.rig).requests) {
+        if (r.count == slots) {
+            ++highest;
+        }
+    }
+    CHECK(highest == 1u); // request 0, the most refused, kept its count
+}
+
+// =================================================================================================
+// The scheduler, module side: IDENTIFY, READ_DESC retry and event drain are each held off
+// =================================================================================================
+
+namespace {
+// Requests of `opcode` addressed to `node` in superframes [from, to].
+size_t requests_in(Rig& rig, uint8_t opcode, uint8_t node, uint32_t from, uint32_t to) {
+    size_t n = 0;
+    for (const TranscriptEntry& e : rig.transcript().lines) {
+        if (e.opcode == opcode && e.node_id == node && e.superframe >= from && e.superframe <= to) {
+            ++n;
+        }
+    }
+    return n;
+}
+// After the back-off has saturated, a window of this many superframes holds at most a handful of
+// requests to a node answering busy for ever; without the back-off it would hold one every one or
+// two superframes.
+constexpr uint32_t kWindow = 600;
+constexpr size_t kHeldOff = 20;
+} // namespace
+
+TEST_CASE("#157: a module answering IDENTIFY busy for ever is backed off: IDENTIFY is held off") {
+    Rig rig;
+    const uint8_t module = omgp::ADDR_module_min;
+    omgp::l3::StatusBlock st{};
+    st.state = omgp::STATE_READY;
+    st.uptime_s = 1;
+    rig.install(kBp, {L3Step::of(SlotMapStep{1, 0x01u, 0x01u}), L3Step::of(StatusStep{st}),
+                      L3Step::of(ErrorStep{omgp::ERR_BUSY})});
+    rig.run_superframes(kWindow);
+    rig.engine().drain_callbacks(64);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeBusyBackoff) >= 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeBusyBackoff).ev.node_id == module);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_superframes(kWindow);
+    const size_t n = requests_in(rig, omgp::OP_IDENTIFY, module, from, from + kWindow);
+    CHECK(n >= 1u); // still retried, never abandoned (AS3)
+    CHECK(n <= kHeldOff);
+}
+
+TEST_CASE(
+    "#157: a module answering READ_DESC busy for ever is backed off: the stalled read's retry "
+    "is held off") {
+    Rig rig;
+    const uint8_t module = omgp::ADDR_module_min;
+    const Descriptor d = make_descriptor();
+    omgp::l3::StatusBlock st{};
+    st.state = omgp::STATE_READY;
+    st.uptime_s = 1;
+    omgp::l3::IdentifyResp id{};
+    id.major = 1;
+    id.module_type = omgp::MODULE_TYPE_CODES[0];
+    id.desc_len = static_cast<uint16_t>(d.bytes.size());
+    id.desc_crc = d.crc;
+    rig.install(kBp, {L3Step::of(SlotMapStep{1, 0x01u, 0x01u}), L3Step::of(StatusStep{st}),
+                      L3Step::of(IdentifyStep{id}), L3Step::of(ErrorStep{omgp::ERR_BUSY})});
+    rig.run_superframes(kWindow);
+    rig.engine().drain_callbacks(64);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeBusyBackoff) >= 1u);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_superframes(kWindow);
+    const size_t n = requests_in(rig, omgp::OP_READ_DESC, module, from, from + kWindow);
+    CHECK(n >= 1u);
+    CHECK(n <= kHeldOff);
+}
+
+TEST_CASE(
+    "#157: a discovered module whose GET_EVENT is answered busy for ever is backed off: event "
+    "drains to it are held off") {
+    Rig rig;
+    const uint8_t module = rig.bring_up(kBp);
+    rig.engine().drain_callbacks(64);
+    rig.recorder().clear();
+    rig.arm_bridged_error(kBp, omgp::ERR_BUSY); // status reports an event pending, for ever
+    rig.run_superframes(kWindow);
+    rig.engine().drain_callbacks(64);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeBusyBackoff) >= 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeBusyBackoff).ev.node_id == module);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_superframes(kWindow);
+    const size_t n = requests_in(rig, omgp::OP_GET_EVENT, module, from, from + kWindow);
+    CHECK(n <= kHeldOff);
+}
+
+// =================================================================================================
+// Rule 5
+// =================================================================================================
+
+TEST_CASE(
+    "CLAUDE.md rule 5: the busy budget, back-off and its reports allocate nothing after init") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    const Msg ok = status_from(kBp);
+    b.rig.recorder().deliveries.reserve(b.rig.recorder().deliveries.size() + 64u);
+    uint64_t t = b.t0;
+    HEAP_FREE_SCOPE({
+        for (uint32_t i = 0; i < 3u * kBudget; ++i) {
+            poll(b.rig, busy, t++);
+        }
+        poll(b.rig, ok, t++);
+        b.rig.engine().drain_callbacks(64);
+    });
+    CHECK(b.rig.recorder().count(LifecycleKind::NodeBusyBackoff) == 1u);
+    CHECK(b.rig.recorder().count(LifecycleKind::NodeBusyBackoffCleared) == 1u);
+}

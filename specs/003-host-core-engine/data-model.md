@@ -110,7 +110,28 @@ struct BusyState {
 };
 ```
 
-Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21).
+Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21). *Valid*
+means an L3 message can be made of the answer at all: a buffer shorter than a header, a
+`payload_len` that does not match the frame, or an `OP_ERROR` with no body to hold an error code
+resets nothing and ends no back-off, and is scored as neither a valid response nor a failed
+transaction for health — trunk §6/§7 key recovery on a "valid response" and §7's failed-transaction
+list is closed (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21, option (a), ruling
+pending).
+
+Narrower than "the codecs accept it", deliberately (red team round 2; the second 2026-12-21 entry).
+`l3::decode_error_resp()` is closed over the generated `ERROR_CODES` table and caps the detail at
+`limits.error_detail_max`, so it is not the oracle here. Three shapes are therefore **valid answers**
+that reset the state or, for `ERR_BUSY`, count against the budget:
+
+- an answer carrying an **opcode** this build does not know (CLAUDE.md rule 7);
+- an `ERROR` carrying an **error code** this build does not allocate — a future code, ignored as
+  such, not evidence that the node failed to answer;
+- an `ERROR` whose **detail** runs past `limits.error_detail_max` — including an `ERR_BUSY`, which
+  is counted exactly as a bare one is, so the §7 bound cannot be evaded by appending bytes.
+
+protocol-l3 §3.1 puts the error code in byte 0 of the body, so that one byte — read only after its
+length is checked — settles both questions the accounting asks: did the node answer, and did it say
+busy.
 
 ## 4. Backplane record
 

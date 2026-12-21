@@ -247,6 +247,9 @@ bool CoreEngine::issue_next(uint64_t now_us) {
             if (!health_.poll_due(addr, now_us)) {
                 continue;
             }
+            if (busy_backoff_holds(addr, now_us)) {
+                continue; // trunk §7 (#157): backed off; polled again once the interval ends
+            }
             const bool slot_map = (superframe_ & 1u) != 0u;
             // F3 obligation 2: exactly once per poll ACTUALLY issued. Called before begin()
             // because begin() cannot fail for a well-formed request to a trunk address — and if
@@ -545,6 +548,9 @@ CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
             node.discovery != DiscoveryState::Identifying) {
             continue;
         }
+        if (busy_backoff_holds(id, now_us)) {
+            continue; // trunk §7 (#157): backed off
+        }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
             return Resume::Refused;
         }
@@ -586,6 +592,14 @@ CoreEngine::Resume CoreEngine::retry_stalled_desc(uint64_t now_us) {
         }
         if (node.desc_stalled_superframe == 0 || node.desc_stalled_superframe == superframe_) {
             continue; // not stalled at all, or already had this superframe's one attempt
+        }
+        if (busy_backoff_holds(id, now_us)) {
+            // trunk §7 (#157): backed off. The ONLY READ_DESC gate, by construction: a node in
+            // ReadingDescriptor is backed off only by busy READ_DESC answers (its IDENTIFY's
+            // valid answer reset the budget), each of which stalls it, and only a valid chunk
+            // un-stalls it — which also ends the back-off. So the chunk ring and the recovery
+            // sweep, which both skip a stalled node, never reach a backed-off one.
+            continue;
         }
         const Resume outcome = resume_desc_read(id, node, now_us);
         if (outcome == Resume::Issued) {
@@ -795,7 +809,8 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
             continue; // the slot emptied (FR-010), or was never discovered: drop, never address
         }
         NodeRecord& node = nodes_[idx];
-        if (node.event_faulted) {
+        if (node.event_faulted || busy_backoff_holds(item.node_id, now_us)) {
+            // trunk §7 (#157): a backed-off node is skipped the same way, and for the same reason.
             // spec FR-026: a node faulted for its run of "more" answers MUST NOT have further
             // events drained from it until the fault's hold has run out. Rotated to the back rather
             // than dropped, exactly as the K = 1 path below does: the backlog is still owed, and
@@ -1517,6 +1532,7 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
         return false;
     }
     ++l3_seq_;
+    note_request_signature(opcode, payload, len);
     tx_kind_ = kind;
     tx_addr_ = dst;
     tx_node_ = node_id;
@@ -1526,6 +1542,146 @@ bool CoreEngine::begin_request(uint8_t dst, uint8_t node_id, uint8_t opcode, con
         transcript_(transcript_ctx_, entry);
     }
     return true;
+}
+
+void CoreEngine::note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len) {
+    tx_opcode_ = opcode;
+    // The length only separates two payloads of different lengths whose CRCs collide; no test
+    // constructs such a pair (assumed rare: a 16-bit CRC over at most LIMIT_max_l3_payload bytes).
+    // mutant-ok(accepted, cxx_assign_const): guards a CRC collision across lengths only.
+    tx_payload_len_ = len;
+    tx_payload_crc_ = len == 0u ? 0u : l3::descriptor_crc(payload, len);
+}
+
+BusyState* CoreEngine::busy_state(uint8_t node_id) {
+    const size_t bp = backplane_index(node_id);
+    if (bp != kNoNodeIndex) {
+        return &backplanes_[bp].busy;
+    }
+    const size_t idx = node_index(node_id);
+    return (idx != kNoNodeIndex && nodes_[idx].in_use) ? &nodes_[idx].busy : nullptr;
+}
+
+bool CoreEngine::busy_backoff_holds(uint8_t node_id, uint64_t now_us) const {
+    const size_t bp = backplane_index(node_id);
+    const BusyState* s = nullptr;
+    if (bp != kNoNodeIndex) {
+        s = &backplanes_[bp].busy;
+    } else {
+        const size_t idx = node_index(node_id);
+        s = (idx != kNoNodeIndex && nodes_[idx].in_use) ? &nodes_[idx].busy : nullptr;
+    }
+    return s != nullptr && s->backoff && now_us < s->until_us;
+}
+
+CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& response,
+                                                 uint64_t now_us) {
+    // trunk §7 (#110 F1b, values ruled 2026-12-20 #1128; rulings 2026-12-21 on #157).
+    l3::Header hdr{};
+    l3::Bytes payload{};
+    // mutant-ok(equivalent, cxx_init_const): 42 stored in a bool reads false (assumed).
+    bool is_busy = false;
+    // Whether this answer is a VALID response at all, which trunk §6/§7 make the condition of
+    // every recovery ("recovers ... on its first valid response"). decode_message() is
+    // opcode-agnostic, so an answer carrying an opcode this build does not know still decodes and
+    // is valid — CLAUDE.md rule 7's forward compatibility is untouched; what fails here is bytes
+    // no reader can make a message of: a buffer shorter than a header, a payload_len that does not
+    // match, or an OP_ERROR with no body to hold an error code. screen_response() cannot have
+    // filtered those: it reads node_id and nothing else, and exempts a buffer too short to hold a
+    // header (#158).
+    bool decoded =
+        l3::decode_message(response.payload, response.len, hdr, payload) == l3::Status::Ok;
+    if (decoded && hdr.opcode == OP_ERROR) {
+        // NOT l3::decode_error_resp(). That codec is right for a caller which must name the code it
+        // hands on — it is closed over the generated ERROR_CODES table and caps the detail at
+        // LIMIT_error_detail_max — and WRONG as §7's oracle, because §7 asks only whether the node
+        // ANSWERED. Red team round 2 on #1228 found both halves of that: an ERROR whose code is
+        // merely unallocated (the first value a future revision assigns) was scored "no answer at
+        // all", so a node answering every poll promptly stayed SUSPECT and went OFFLINE — a
+        // regression against main and against rule 7, whose unknown-is-ignored rule covers an
+        // unknown error code exactly as it covers an unknown opcode; and an ERR_BUSY with a detail
+        // over four bytes took the same path, so appending five bytes evaded §7's persistent-busy
+        // bound outright — no count, no back-off, no failed transaction, for ever.
+        //
+        // protocol-l3 §3.1 puts the error code in byte 0 of the body, so the code byte alone
+        // settles both questions this function asks. Read from the length-checked view
+        // decode_message() produced and only after its length is tested, so it is total for any
+        // bytes a node can send (rule 7) — the same shape as settle_completes_switch()'s read of a
+        // decoded detail. A body of zero bytes names no code and is not an ERROR message at all;
+        // that is the one OP_ERROR shape still scored Undecodable.
+        decoded = payload.data != nullptr && payload.len >= 1u;
+        is_busy = decoded && payload.data[0] == ERR_BUSY;
+    }
+    if (!decoded) {
+        // Red team round 1 on #1228: taking the reset branch here wiped every count, the interval
+        // and the back-off, so one unreadable frame per budget window made §7's persistent-busy
+        // bound unreachable — never backed off, never SUSPECT, never OFFLINE.
+        // Nothing is touched instead, and complete_request() scores it as neither. §7 defines
+        // "valid response" nowhere and its failed-transaction list is closed, so this reading is
+        // recorded in docs/OPEN-QUESTIONS.md 2026-12-21 (option (a), ruling pending, taken as the
+        // safe default: it only narrows what counts as recovery evidence).
+        return BusyVerdict::Undecodable;
+    }
+    BusyState* s = busy_state(tx_node_);
+    if (s == nullptr) {
+        return is_busy ? BusyVerdict::Untracked : BusyVerdict::NotBusy;
+    }
+    if (!is_busy) {
+        // Ruling 2026-12-21 (#157, #1148): any valid non-ERR_BUSY answer from the node, to any
+        // request, resets every count and the interval and ends the back-off, reported once.
+        const bool was_backed_off = s->backoff;
+        *s = BusyState{};
+        if (was_backed_off) {
+            report(LifecycleKind::NodeBusyBackoffCleared, tx_node_);
+        }
+        return BusyVerdict::NotBusy;
+    }
+    // Ruling 2026-12-21 (#157, #1149): "the same request" is the same opcode and payload to
+    // this node, whatever its seq. A different request keeps its own count; when every slot is
+    // in use the lowest count gives way, so the request that keeps being refused keeps its count.
+    BusyRequestCount* slot = nullptr;
+    BusyRequestCount* lowest = &s->requests[0];
+    for (BusyRequestCount& r : s->requests) {
+        if (r.used && r.opcode == tx_opcode_ && r.payload_len == tx_payload_len_ &&
+            r.payload_crc == tx_payload_crc_) {
+            slot = &r;
+            break;
+        }
+        // Between EQUAL lowest counts the rule names no tie-break: either is "the lowest".
+        // mutant-ok(accepted, cxx_lt_to_le): changes only which of two equal-lowest slots goes.
+        if (!r.used || (lowest->used && r.count < lowest->count)) {
+            lowest = &r;
+        }
+    }
+    if (slot == nullptr) {
+        slot = lowest;
+        *slot = BusyRequestCount{true, tx_opcode_, tx_payload_len_, tx_payload_crc_, 0u};
+    }
+    ++slot->count;
+    const uint64_t base_us = static_cast<uint64_t>(TRUNK_busy_backoff_base_ms) * kUsPerMs;
+    const uint64_t ceiling_us = static_cast<uint64_t>(TRUNK_busy_backoff_ceiling_ms) * kUsPerMs;
+    if (s->backoff) {
+        // trunk §7: "backs off exponentially" — doubling per further busy, saturating.
+        const uint64_t doubled = static_cast<uint64_t>(s->interval_us) * 2u;
+        // mutant-ok(equivalent, cxx_lt_to_le): at doubled == ceiling both arms are the ceiling.
+        s->interval_us = static_cast<uint32_t>(doubled < ceiling_us ? doubled : ceiling_us);
+        s->until_us = now_us + s->interval_us;
+    }
+    if (slot->count >= TRUNK_busy_budget) {
+        // trunk §7: TRUNK_busy_budget consecutive busies to one request are ONE failed
+        // transaction. The count starts again, so a node that answers nothing but busy fails
+        // once per budget, not once per busy.
+        slot->count = 0;
+        s->exhausted = true;
+        if (!s->backoff) {
+            s->backoff = true;
+            s->interval_us = static_cast<uint32_t>(base_us);
+            s->until_us = now_us + base_us;
+            report(LifecycleKind::NodeBusyBackoff, tx_node_); // once per episode
+        }
+        return BusyVerdict::Exhausted;
+    }
+    return s->exhausted ? BusyVerdict::AfterExhaustion : BusyVerdict::WithinBudget;
 }
 
 void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us) {
@@ -1594,7 +1750,30 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // trunk §6/§7: every transaction's outcome is this trunk address's outcome, whether it
     // carried a status poll, a probe or a bridged module request — the health table is keyed by
     // L2 address (link/health.hpp) and knows nothing of module ids (R-03).
-    health_.on_result(tx_addr_, answered, now_us);
+    // trunk §7 ERR_BUSY budget (#157). Read before the health result, because it decides it.
+    const BusyVerdict busy = answered ? account_busy(ev.response, now_us) : BusyVerdict::NotBusy;
+    // The hint link::HealthTracker gets for this transaction (it reads no payload). Only for a
+    // request the trunk address answered on its OWN behalf: a bridged busy is the backplane
+    // answering correctly for a module it could not reach (trunk §8), so the backplane stays
+    // answered and the module is charged below. trunk §7: an exhausted budget is ONE failed
+    // transaction; a busy after an exhaustion is not a valid response (ruling 2026-12-20, #1132),
+    // so it is reported as neither — the SUSPECT dwell runs on. An answer that does not DECODE is
+    // reported as neither for the same reason and by the same two clauses of §7: it is not one of
+    // the failed transactions §7 lists (a timeout, a CRC failure, an exhausted budget), and it is
+    // not the "valid response" §6 enrols on and §7's 1 s dwell waits for. Scoring it a success was
+    // the other half of the evasion the red team found on #1228 — it reset the tracker's failure
+    // run, so the exhaustions either side of it were never consecutive. Only for an OWN-BEHALF
+    // answer: a bridged one is the backplane answering for its slot, and what the slot's payload
+    // says about the backplane's own health is nothing (classify_module_answer() charges the
+    // module Inconclusive for it).
+    const bool own_behalf = tx_node_ == tx_addr_;
+    const bool neither_way =
+        busy == BusyVerdict::AfterExhaustion || busy == BusyVerdict::Undecodable;
+    if (own_behalf && busy == BusyVerdict::Exhausted) {
+        health_.on_result(tx_addr_, false, now_us);
+    } else if (!(own_behalf && neither_way)) {
+        health_.on_result(tx_addr_, answered, now_us);
+    }
 
     const size_t bp_idx = backplane_index(tx_addr_);
     if (bp_idx != kNoNodeIndex) {
@@ -1657,9 +1836,12 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // the module ...` (review round 3). Recorded in docs/OPEN-QUESTIONS.md 2026-12-20.
     if (node_idx != kNoNodeIndex && nodes_[node_idx].in_use &&
         nodes_[node_idx].discovery == DiscoveryState::Discovered) {
+        // trunk §7 (#157): a module's exhausted busy budget is one failed transaction of the
+        // module's own. Every other busy stays Inconclusive (classify_module_answer()).
         const ModuleEvidence evidence =
-            answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
-                     : ModuleEvidence::Inconclusive;
+            busy == BusyVerdict::Exhausted ? ModuleEvidence::Unreachable
+            : answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
+                       : ModuleEvidence::Inconclusive;
         note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
         if (!answered && bp_idx != kNoNodeIndex && backplanes_[bp_idx].own_transaction_answered) {
             // Half a bracket. The other half is the backplane's next own-behalf outcome.
