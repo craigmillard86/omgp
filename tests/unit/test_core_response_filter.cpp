@@ -79,8 +79,10 @@ struct CoreEngineTestSeam {
     static void tick_liveness(CoreEngine& engine, uint64_t now_us) {
         engine.tick_node_liveness(now_us);
     }
-    // #158: the receiver rule's one entry point, handed a response the wire could not carry
-    // (a `src` no transaction of this engine's can have, or a header without FLAG_response).
+    // #158: the receiver rule's one entry point, handed a response MockL3Node could not script
+    // (a `src` no transaction of this engine's can have, a payload_len past the codec's limit, or
+    // a header with the L3 response flag clear — all of them wire-reachable, since link::Master
+    // accepts an answer on its L2 fields alone and L2 never interprets a payload, trunk §4).
     static bool screen_response(CoreEngine& engine, const omgp::link::FrameFields& f) {
         return engine.screen_response(f);
     }

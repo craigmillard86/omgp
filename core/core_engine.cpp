@@ -2712,13 +2712,13 @@ uint32_t CoreEngine::discarded_responses_unattributed() const {
 }
 
 bool CoreEngine::screen_response(const link::FrameFields& response) {
-    // The L3 HEADER only, through the codec (R-02): the rule reads node_id and the response
-    // flag and nothing else, so a response whose payload is malformed is still screened by who
-    // it claims to be, and the per-opcode decoders below complete_request() keep refusing the
-    // payload exactly as before. decode_header() reads at most the header's own bytes and
-    // refuses a shorter buffer (CLAUDE.md rule 7); a null payload is refused before it is
-    // handed one. Demonstrated over arbitrary bytes under ASan/UBSan by `#158 property:
-    // screen_response() never crashes or over-reads on arbitrary bytes, and its VERDICT ...`.
+    // The L3 HEADER only, through the codec (R-02): the rule reads node_id and nothing else, so a
+    // response whose payload is malformed is still screened by who it claims to be, and the
+    // per-opcode decoders below complete_request() keep refusing the payload exactly as before.
+    // decode_header() reads at most the header's own bytes and refuses a shorter buffer (CLAUDE.md
+    // rule 7); a null payload is refused before it is handed one. Demonstrated over arbitrary bytes
+    // under ASan/UBSan by `#158 property: screen_response() never crashes or over-reads on
+    // arbitrary bytes, and its VERDICT ...`.
     //
     // The ONLY exemption is a buffer too short to hold a header, which carries no node_id byte
     // at all. A header that is present but otherwise malformed is still judged: decode_header()
@@ -2741,11 +2741,18 @@ bool CoreEngine::screen_response(const link::FrameFields& response) {
     if (hdr_status != l3::Status::Ok && hdr_status != l3::Status::OutOfRange) {
         return true;
     }
-    // Responses only (protocol-l3 §3: flags bit0). A message without it is not an answer at all,
-    // and the decoders below already refuse it as one (param_answer_payload()'s note).
-    if ((hdr.flags & FLAG_response) == 0u) {
-        return true;
-    }
+    // The L3 flags byte is NOT consulted. trunk §5 conditions the rule on the answering frame —
+    // "against the L2 src the link layer reports for the answer" — and everything reaching here is
+    // an answer by L2 construction: complete_request() only screens a MasterEvent::Answered, and
+    // link::Master accepts one on L2 fields alone (link/master.cpp: f.response && f.src == dst_ &&
+    // f.dst == host_addr_ && f.seq == seq_), copying the payload opaquely because L2 never
+    // interprets a payload (trunk §4). The L3 direction bit therefore sits inside a payload the
+    // answering station picks freely, so gating on it would let one bit turn this rule off for
+    // every forged node_id — the payload_len hole again, one byte over. Per-transaction L3
+    // direction checks stay where they already are, after the id has been judged
+    // (param_answer_payload()). Demonstrated by `#158 receiver rule: the L3 response flag does NOT
+    // exempt an answer from the rule ...`, its acceptable-id control, and the arbitrary-bytes
+    // property case, whose oracle now judges every header-length buffer on its node_id alone.
     if (response_node_id_acceptable(response.src, hdr.node_id)) {
         return true;
     }
