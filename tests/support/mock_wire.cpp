@@ -21,7 +21,6 @@
 #include "link/frame.hpp"
 
 #include <cstring>
-#include <string_view>
 
 namespace omgp_test {
 
@@ -752,7 +751,7 @@ void MockWire::advance_to(uint64_t t) {
     // mock_wire.hpp) — this call, unlike transmit(), always runs on the test's own stack,
     // so REQUIRE-ing here is safe. #1276: no INFO() here, for the reason MockL3Node::advance_to()
     // gives — this runs inside HEAP_FREE_SCOPEs, and INFO()'s first push allocates.
-    REQUIRE(std::string_view(fault_ != nullptr ? fault_ : "") == std::string_view());
+    REQUIRE(fault_ == nullptr);
     // byte-wire-and-clock.md: the clock is monotonic and never goes backwards; setting it
     // earlier than its current instant would also silently make already-due RX bytes
     // future again (receive() gates on start_us <= now_us()).
