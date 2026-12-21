@@ -956,7 +956,7 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             // tests for room and pushes nothing when there is none, so enqueue_param_result()'s
             // own release never runs for it. Unreachable, as argued above: by construction, not
             // demonstrated.
-            // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
+            // mutant-ok(equivalent, cxx_replace_scalar_call, cxx_eq_to_ne): unreachable; see above.
             if (!report_param_dropped(dropped) && dropped.kind == ParamOpItem::Kind::Get) {
                 // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
                 release_request_id(dropped.request_id);
