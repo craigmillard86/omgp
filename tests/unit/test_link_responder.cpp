@@ -1289,7 +1289,9 @@ TEST_CASE("a request that completes while a late response waits for the bus is h
     wire.advance_to(mid_b, responder); // A's answer deferred: B is in flight
     REQUIRE(wire.transcript_size() == 0);
 
-    wire.advance_to(end_b + omgp::TRUNK_T_gap_us, responder);
+    // #527: the node yields AT the T_gap instant (trunk §3 tie-break), so poll one Clock step past
+    // it.
+    wire.advance_to(end_b + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs, responder);
     REQUIRE(wire.transcript_size() == 1);
     REQUIRE(wire.transcript(0).seq == 1); // A's answer, sent once the bus was idle
     REQUIRE(wire.transcript(0).dst == kPeer);
@@ -1378,7 +1380,9 @@ TEST_CASE("a request addressed to this node arriving during the wait does not bl
     REQUIRE(wire.transcript_size() == 0); // nothing keyed down inside C
 
     // ...and it still goes out once C has ended and the bus has been idle for T_gap.
-    wire.advance_to(end_c + omgp::TRUNK_T_gap_us, responder);
+    // #527: the node yields AT the T_gap instant (trunk §3 tie-break), so poll one Clock step past
+    // it.
+    wire.advance_to(end_c + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs, responder);
     REQUIRE(wire.transcript_size() == 1);
     REQUIRE(wire.transcript(0).seq == 1); // A's answer, first
     REQUIRE(wire.transcript(0).tx_start_us >= end_c + omgp::TRUNK_T_gap_us);
@@ -1712,7 +1716,8 @@ TEST_CASE("a late response goes out T_gap after the last byte the engine saw whe
     // This loop polls once per byte time, so that is the first loop instant >= the yield
     // instant -- computed, not restated, so the case pins the rule and not the cadence.
     const uint64_t yield_at = noise_end + omgp::TRUNK_T_gap_us + omgp::link::kGapYieldStepUs;
-    const uint64_t first_poll = noise_end + ((yield_at - noise_end + byte_us() - 1) / byte_us()) * byte_us();
+    const uint64_t first_poll =
+        noise_end + ((yield_at - noise_end + byte_us() - 1) / byte_us()) * byte_us();
     INFO("noise_len=" << noise_len << " noise_end=" << noise_end);
     REQUIRE(wire.transcript_size() == 1);
     REQUIRE(wire.transcript(0).tx_start_us == first_poll);

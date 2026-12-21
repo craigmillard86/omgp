@@ -70,6 +70,13 @@ protected: ~ByteWire() = default;
   unconditional and an engine→wire guarantee the engine no longer holds.)*
 - The Responder calls `transmit()` only inside `[request_end + T_turn_min, request_end +
   T_turn_max]` and only once per accepted request (or replay).
+- A Responder whose transmission follows other bus activity rather than answering inside its
+  window (FR-014's late response) calls `transmit()` only **strictly after** the last received
+  byte's final stop bit + `TRUNK_T_gap_us`, by one Clock step (`link::kGapYieldStepUs`) — at the
+  instant the Master's own gap expires from the same byte end, the node yields (trunk §3; bounded
+  by the same courtesy cap as above). *(Amended 2026-12-21, #527: maintainer ruling 2026-09-14
+  "T_gap tie-break: ruled, the node yields"; previously the Responder keyed down at exactly that
+  instant, as the Master does.)*
 - `receive()` is the only receive path: each engine drains it until it returns false,
   consuming every byte due in that same drain — for the Responder and for Master's own
   `poll(now)`, at the start of every call; for Master's `begin()`, which shares the same

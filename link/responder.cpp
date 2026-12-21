@@ -303,7 +303,12 @@ void Responder::transmit_if_due(uint64_t now_us, bool queue_drained) {
         // defer_origin + max_frame + T_gap) and is recorded in docs/OPEN-QUESTIONS.md
         // 2026-09-14; no test here demonstrates it, and this comment claims no more than
         // that.
-        uint64_t want_us = has_activity_ ? last_activity_us_ + omgp::TRUNK_T_gap_us : now_us;
+        // Trunk §3 gap tie-break (ruling 2026-09-14, "the node yields"; #527): the node keys
+        // down strictly AFTER last activity + T_gap, one Clock step past it, so at the instant
+        // the host's own gap expires from the same byte end only the host is legal. Master's
+        // gap is unchanged (link/master.cpp fire_pending): the host is the sole initiator.
+        uint64_t want_us =
+            has_activity_ ? last_activity_us_ + omgp::TRUNK_T_gap_us + kGapYieldStepUs : now_us;
         // `a > b ? b : a` and `a >= b ? b : a` both compute min(a, b); they differ only at
         // a == b, where both branches yield the same value (Master's label, :278-281).
         // mutant-ok(equivalent, cxx_gt_to_ge): min(a, b) either way.
