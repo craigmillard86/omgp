@@ -244,8 +244,9 @@ Status MockL3Node::build_error(uint8_t code, uint8_t* out, size_t& n) {
     return omgp::l3::encode_error_resp(r, out, kPayloadCap, n);
 }
 
-Status MockL3Node::build_desc_chunk(const DescChunkStep& s, const omgp::l3::Bytes& req,
-                                    uint8_t* out, size_t& n, bool& bad_request) {
+Status MockL3Node::build_desc_chunk(NodeState& ns, const DescChunkStep& s,
+                                    const omgp::l3::Bytes& req, uint8_t* out, size_t& n,
+                                    bool& bad_request) {
     omgp::l3::ReadDescReq rq{};
     if (omgp::l3::decode_read_desc_req(req.data, req.len, rq) != Status::Ok) {
         bad_request = true;
@@ -261,6 +262,13 @@ Status MockL3Node::build_desc_chunk(const DescChunkStep& s, const omgp::l3::Byte
     const size_t take = want < avail ? want : avail;
     omgp::l3::ReadDescResp r{};
     r.offset = rq.offset;
+    if (ns.desc_offset_fault) {
+        if (ns.desc_honest_left > 0) {
+            --ns.desc_honest_left;
+        } else {
+            r.offset = ns.desc_fault_offset; // set_desc_offset_fault(): the echo lies
+        }
+    }
     // `blob` itself, not blob + offset, when nothing is taken: an offset at or past the end
     // answers a ZERO-LENGTH chunk (the safe default recorded in docs/OPEN-QUESTIONS.md
     // 2026-09-23, ruling pending — never an invented error response), and forming a pointer
@@ -443,7 +451,7 @@ void MockL3Node::answer(uint8_t node, const omgp::l3::Header& req, const omgp::l
             st = omgp::l3::encode_identify_resp(step->identify.resp, out, kPayloadCap, n);
             break;
         case L3Step::Kind::DescChunk:
-            st = build_desc_chunk(step->desc_chunk, payload, out, n, bad_request);
+            st = build_desc_chunk(ns, step->desc_chunk, payload, out, n, bad_request);
             break;
         case L3Step::Kind::Status:
             st = omgp::l3::encode_status_block(step->status.status, out, kPayloadCap, n);
@@ -707,6 +715,16 @@ void MockL3Node::clear_answer_node_id(uint8_t node) {
         return;
     }
     nodes_[node].forge_node_id = false;
+}
+
+void MockL3Node::set_desc_offset_fault(uint8_t node, size_t honest, uint16_t offset) {
+    if (node >= omgp::link::kAddrCount) {
+        record_fault("MockL3Node::set_desc_offset_fault: address outside kAddrCount");
+        return;
+    }
+    nodes_[node].desc_offset_fault = true;
+    nodes_[node].desc_honest_left = honest;
+    nodes_[node].desc_fault_offset = offset;
 }
 
 size_t MockL3Node::requests_seen() const {

@@ -8220,3 +8220,108 @@ construction. Whether the host must *also* reject an answer whose bit0 is clear 
 **Ruling:** pending — human. **Amends:** none. **Related:** #158, #110 F5, trunk §5, protocol-l3 §2,
 the 2026-12-21 "#158: a response discarded by the receiver rule cannot be retried at L2" entry
 above (the sibling divergence in the same PR).
+
+---
+
+## 2026-12-21 — #161, red team round 1 on PR #1168: a node whose READ_DESC answers were VALID but busy is never read again, and trunk §7 promises it recovers
+
+**Context:** raised by the red-team review of PR #1168 (#161, the READ_DESC response rule and the
+§4 read budget), routed BLOCKING there. The two authoritative documents disagree on their face
+about one node: an otherwise honest module behind a bridge whose module bus is not ready.
+
+- `docs/protocol-l3.md` §4 "Read budget" (#110 F8, value ruled 2026-12-20 #1128): "The host has a
+  fixed attempt budget per descriptor read. When it is exhausted the node enters a
+  `descriptor-unreadable` state, is reported, and is not read again until it is physically
+  re-attached … 128 `READ_DESC` requests per read: a full 2048-byte descriptor needs 37 at the
+  largest trunk chunk and 74 at the module-bus chunk size, so 128 leaves margin for retries."
+- `docs/trunk-link-layer.md` §8 MANDATES `ERR_BUSY` from a bridge whose module bus is not ready
+  (CLAUDE.md rule 6 makes it the required answer rather than a stall), and §7 — as amended
+  2026-12-20 (#1132) — says of a node that answers nothing but busy: "Such a node recovers as any
+  OFFLINE node does, on its first valid response."
+
+**The conflict.** A refused `READ_DESC` stalls the read and is retried through
+`resume_desc_read()`, so 128 mandated `ERR_BUSY` answers spend the whole budget and the node
+enters `DiscoveryState::DescriptorUnreadable` permanently — §4's own rule. Nothing then reopens
+the read: §4 says a physical re-attach, and only a new `NodeRecord` (R-06) is one. So the
+"recovery on first valid response" §7 promises does not reach the discovery path, and because
+every module-addressed pass in `core/core_engine.cpp` is gated on `Discovered`, the node draws no
+further trunk traffic of its own at all. Its backplane keeps its §6 poll and its §7 health; the
+node keeps neither, exactly as while it was `Identifying`.
+
+Read strictly, the two sentences are about different axes — §7's is about the L2 health states
+(UNENROLLED/ENROLLED/SUSPECT/OFFLINE, which the 2026-12-20 #1136 ruling holds separate from
+host-side conditions), §4's about the descriptor read — and on that reading nothing diverges.
+Read as an operator would, a rig in which a module is health-ENROLLED, answering perfectly, and
+permanently undiscovered until someone unplugs it is the outcome §7's sentence was written to
+prevent. Neither reading is written down.
+
+**What PR #1168 does, and why.** It follows §4 literally: every `READ_DESC` request begun is
+charged, refusals included, which is the only reading that makes §4's "margin for retries"
+parenthetical mean anything (37 honest requests + 91 of margin, and an L2 retry of the same seq is
+below `begin_request()` and never charged). That is the document's own words, so it is the safe
+default CLAUDE.md's working agreement requires, not a speculative choice. It is pinned by
+`tests/unit/test_core_descriptor_read.cpp` "#161 (protocol-l3 §4): READ_DESC refused ERR_BUSY for
+ever spends the same budget…" — **demonstrated by that named test**, which is also what makes the
+consequence visible rather than theoretical.
+
+**Recommendation:** (a) keep §4 as written and charge every request — the current behaviour — and
+add to trunk §7 that its recovery sentence is about the L2 health states only, a node's discovery
+being governed by §4. Lowest-risk: it changes no code and weakens no defence. Alternatives, both
+needing a protocol/document change an agent may not make: (b) charge only FAULTED answers (§3.1
+violations, over-long or empty chunks, CRC mismatch), leaving mandated `ERR_BUSY` out of the
+budget — a one-line change in `begin_desc_chunk()`, but it contradicts §4's request count and its
+"margin for retries", and leaves a persistently busy bridge's read bounded only by
+`desc_stalled_superframe`'s one-attempt-per-superframe pacing; (c) keep charging every request but
+let a valid non-busy answer clear `DescriptorUnreadable` and reset `desc_requests` — literally what
+§7 asks, but it contradicts §4's "not read again until it is physically re-attached", and since a
+`DescriptorUnreadable` node is never addressed again there is no answer left to clear it with
+unless discovery is also restarted, which would restore the unbounded read §4 exists to bound.
+If (b) or (c) is ruled, `protocol/omgp-protocol.yaml` and §4 move with it.
+
+**Claim label (CLAUDE.md rule 11).** The behaviour is demonstrated by the named test above. The
+"no further trunk traffic for the node" half is **proved by construction from the current contents
+of `core/core_engine.cpp`** — the `Discovered` gates in `issue_demand()`,
+`sweep_one_module_for_events()`, `degrade_nodes_behind()` and `restore_nodes_behind()` — a control,
+not a language guarantee. That the two documents are in tension is a reading of their text, not a
+measurement. No claim is made about which reading a maintainer intends.
+
+**Ruling:** pending — human. Agents must not edit `docs/protocol-l3.md`,
+`docs/trunk-link-layer.md` or `protocol/omgp-protocol.yaml` (OPERATING-POLICY §2), so (b) and (c)
+are human-ratified changes. **Amends:** none. **Supersedes:** none. **Related:** #161, PR #1168
+red team round 1, #1132, #1136, #1128, #110 F1(b)/F8, `docs/protocol-l3.md` §4,
+`docs/trunk-link-layer.md` §7/§8, `specs/003-host-core-engine/data-model.md` §2.
+
+---
+
+## 2026-12-21 — Maintainer ruling: the §4 descriptor read budget charges every READ_DESC request, mandated ERR_BUSY included
+
+**Context.** Answers the 2026-12-21 entry above, "#161, red team round 1 on PR #1168: a node whose
+READ_DESC answers were VALID but busy is never read again, and trunk §7 promises it recovers",
+which recorded the question with options (a)/(b)/(c) and recommended (a).
+
+**Ruling: (a)** — the recommended option, taken as recommended. Maintainer on PR #1168,
+2026-12-21, quoted: "the protocol-l3 §4 descriptor budget counts **every** `READ_DESC` request,
+including those refused with `ERR_BUSY`, as this PR implements and as §4's text says ('128 leaves
+margin for retries'). Persistent busy is bounded first by #157's back-off and trunk §7's
+SUSPECT → OFFLINE; re-seating the module recovers a descriptor-unreadable node. The honest-module
+cases in #1171 (small chunks, a faulty twin) stay open as separate work."
+
+**What follows.** Nothing in code: PR #1168's accounting already is the ruled behaviour, so no
+`core/`, test, YAML or `docs/` change is required by this ruling, and options (b) and (c) are
+declined. Trunk §7's "recovers as any OFFLINE node does, on its first valid response" is thereby
+ruled to be about the L2 health states, not about the descriptor read; whether §7 should say so in
+its own words is a `docs/trunk-link-layer.md` amendment only a human may make (OPERATING-POLICY §2)
+and is not claimed to be done here. The bound on a persistently busy bridge named by the ruling —
+#157's back-off and §7's SUSPECT → OFFLINE — is **not examined** by this entry; #157 is open work.
+
+**Claim label (CLAUDE.md rule 11).** This is a decision, not a demonstration; the quotation is
+copied verbatim from the PR comment. That the implementation matches the ruling is **demonstrated
+by** `tests/unit/test_core_descriptor_read.cpp` "#161 (protocol-l3 §4): READ_DESC refused ERR_BUSY
+for ever spends the same budget…", green in the `unit` stage of CI run `50712944808` at
+PR #1168's `5e9c9ff` and locally on the merged tree.
+
+**Ruling:** human, 2026-12-21, in a PR #1168 comment. **Amends:** none. **Supersedes:** the
+`Ruling: pending — human` line of the 2026-12-21 "#161, red team round 1 on PR #1168" entry above;
+that entry's text otherwise stands as the record of the question. **Related:** #161, #1171, #157,
+#1132, #1136, #1128, #110 F8, PR #1168, `docs/protocol-l3.md` §4,
+`docs/trunk-link-layer.md` §7/§8.

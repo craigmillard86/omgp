@@ -1,0 +1,34 @@
+# Scenario: a module answers READ_DESC at an offset it was not asked for (#110 F8; #161).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_descriptor_read.cpp, "#161 (protocol-l3 §3.1): a READ_DESC answer at an offset other than the one asked is a module
+# fault — the read is aborted, not re-asked at that offset" (maintainer evidence ruling 2026-12-20,
+# on #161). The `override:` keys below name module behaviours F4's virtual modules do not have yet;
+# they are configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): an answer whose `offset` does not echo the request is a
+# module fault. The read is aborted (the node goes back to IDENTIFY) rather than re-asked at that
+# offset, no byte of it is counted as progress, and the attempts it spends come out of the same
+# per-attach budget, so the module ends descriptor-unreadable rather than looping.
+name: f08-desc-offset-mismatch
+requirement: "#161 (protocol-l3 §3.1 READ_DESC response rule, §4 read budget; #110 F8)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {read_desc: wrong_offset}          # echoes a different offset each time
+
+script:
+  - boot: {}
+  - advance_ms: 2000
+  - expect_no_event: {source: bp1/slot0, type: NODE_DISCOVERED}
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_UNREADABLE}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_UNREADABLE, count: 1}
