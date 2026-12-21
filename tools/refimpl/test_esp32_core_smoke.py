@@ -32,7 +32,7 @@ behaves correctly on hardware — nothing in CI executes it.
 
 What they establish, stated at the strength the predicates actually carry (CLAUDE.md rule 11):
 every assertion here is a text match over the sources with comments and string literals
-blanked, so each pins the regressions ITS OWN predicate can see, and nothing more. Four ways to
+blanked, so each pins the regressions ITS OWN predicate can see, and nothing more. Five ways to
 reach the pre-T045 end state — `core_smoke.cpp.obj` dropped from `libmain.a`, no member of
 `libomgp_core.a` in the image, every check green — are pinned, each by a control that applies
 the mutant in memory to the REAL file rather than to a sample that can rot away from it:
@@ -46,7 +46,11 @@ the mutant in memory to the REAL file rather than to a sample that can rot away 
     test_the_app_main_guard_rejects_a_config_excluded_app_main;
   - the call replaced by a block-scope PROTOTYPE of the same name, which emits no reference and
     needs no preprocessor at all (red team, round 4) —
-    test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_call.
+    test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_call;
+  - the call replaced by the same prototype spelled as the second declarator of an
+    init-declarator list (`uint16_t pad, omgp_core_smoke(void);`), which puts a `,` rather than a
+    return type before the name (red team, round 5) —
+    test_the_app_main_guard_rejects_a_comma_declaration_standing_in_for_the_call.
 
 A regression that keeps the text and defeats the toolchain some other way is NOT covered:
 linker-script or `--gc-sections`/`KEEP` games, a weak definition shadowing the real one, a macro
@@ -59,8 +63,11 @@ so a symbol named only in a comment does not satisfy a reference. That stripper 
 `#`-directive handling (tools/check_embedded.py:99-139), which is why the call-site guard reads
 app_main's braces, and tracks the conditional depth AROUND them, rather than counting
 occurrences file-wide — see call_site_findings(). Nor is its call-vs-declaration test a parser:
-it reads the one token before the name (calls()), so its ambiguous cases are resolved towards
-"declaration" on purpose — a call form it misreads turns this guard red, never silently green.
+it reads the one token before the name (calls()) against a CLOSED whitelist, so for any token
+outside that list the misread direction is red — a call form written that way fails this guard
+rather than passing it. That is not the same as "no declaration can read as a call": a
+declaration putting a whitelisted token immediately before the name would, and round 5 found one
+(a `,`) that the earlier blacklist form admitted. calls() states what its whitelist covers.
 """
 from __future__ import annotations
 
@@ -104,11 +111,29 @@ def declares(source: str, member: str) -> bool:
     return re.search(rf"\b{re.escape(member)}\s*\(", source) is not None
 
 
-# Statement keywords that can legally precede a call on the same line. Everything else ending in
-# an identifier character (or a `*`) immediately before the name is a return type, i.e. a
-# declaration — see calls().
+# Statement keywords that can legally precede a call on the same line — see calls().
 STATEMENT_KEYWORDS = frozenset(
     ("return", "if", "while", "for", "switch", "case", "else", "do", "goto"))
+
+# The CLOSED set of punctuation that may immediately precede a call, everything outside it read as
+# a declaration (see calls()). `;`, `{` and `}` start a new statement; `=` covers every assignment
+# and initialiser form; `(` an inner parenthesis or an enclosing call's first argument. `,` is NOT
+# here: it is ambiguous between an argument list and an init-declarator list, and calls() resolves
+# it with statement_paren_depth(). `*` is not here either — a pointer return type and a
+# multiplication are indistinguishable at one token, so it reads as a declaration.
+CALL_PRECEDERS = frozenset("=({};")
+
+
+def statement_paren_depth(source: str, offset: int) -> int:
+    """Unclosed `(` count at `offset`, measured from the start of `offset`'s own statement.
+
+    The statement, not the file, is the unit: `;`, `{` and `}` end one, so an unbalanced
+    parenthesis in some earlier statement (or in a `#if` line) cannot leak in. Used by calls() for
+    the one case a single token cannot decide — see CALL_PRECEDERS.
+    """
+    start = max(source.rfind(c, 0, offset) for c in ";{}") + 1
+    span = source[start:offset]
+    return span.count("(") - span.count(")")
 
 
 def calls(source: str, member: str) -> bool:
@@ -121,35 +146,60 @@ def calls(source: str, member: str) -> bool:
     finding 2; test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_call
     applies it in memory to the real file).
 
-    The discriminator is the token immediately before the name: a declaration must carry a return
-    type there, a call cannot. So an occurrence preceded by an identifier (other than a statement
-    keyword) or by a `*` is read as a declaration and skipped. That direction is deliberate — a
-    call form this predicate misreads turns the guard RED, never silently green; `*`, the one
-    genuinely ambiguous case (pointer return type vs multiplication), is counted as a declaration
-    for the same reason.
+    The discriminator is the token immediately before the name, and it is a WHITELIST: an
+    occurrence counts as a call only when that token is one of CALL_PRECEDERS, a statement keyword,
+    the start of the text, or a `,` at statement_paren_depth() > 0 (an argument separator rather
+    than an init-declarator one). A blacklist — skip an identifier or a `*`, accept the rest — is
+    what round 5 broke: `uint16_t pad, omgp_core_smoke(void);` declares a function through an
+    init-declarator list (C11 6.7, 6.7.6.3) with a `,` before the name, and so read as a call it
+    was the fifth silent route to negative control 1's end state
+    (test_the_app_main_guard_rejects_a_comma_declaration_standing_in_for_the_call).
+
+    What that establishes, at the strength it carries (CLAUDE.md rule 11): for any preceding token
+    OUTSIDE the whitelist, the misread direction is red, not green — a call form written that way
+    (`(void)omgp_core_smoke();`, say) fails this guard rather than passing it. It is not a claim
+    that no declaration can be read as a call: a declaration placing a whitelisted token
+    immediately before the name would be, and this predicate is not a parser. The parenthesised
+    declarators that come closest — `uint16_t (omgp_core_smoke)(void);`, `uint16_t
+    (*omgp_core_smoke)(void);` — do not match the `name (` regex at all (the name is followed by
+    `)`), so they fail the guard too, but that is this spelling's property and not a general one.
     """
     for m in re.finditer(rf"\b{re.escape(member)}\s*\(", source):
         before = source[:m.start()].rstrip()
-        if before.endswith("*"):
-            continue
+        if not before:
+            return True  # start of the text under test: nothing can precede a declarator
+        if before[-1] == ",":
+            if statement_paren_depth(source, m.start()) > 0:
+                return True  # inside some call's parentheses, so an argument separator
+            continue  # at statement level, so an init-declarator separator: a declaration
+        if before[-1] in CALL_PRECEDERS:
+            return True
         word = re.search(r"([A-Za-z_]\w*)$", before)
-        if word and word.group(1) not in STATEMENT_KEYWORDS:
-            continue
-        return True
+        if word and word.group(1) in STATEMENT_KEYWORDS:
+            return True
     return False
 
 
 def test_the_call_matcher_is_not_satisfied_by_a_declaration():
-    # Discriminating control for calls(): the predicate declares() uses accepts all four of these,
-    # which is exactly round 4's finding 2. The last two are the forms that must still read as
-    # calls, so the fix cannot be "reject everything with a `;`".
+    # Discriminating control for calls(): the predicate declares() uses accepts all five of the
+    # declaration forms below, which is round 4's finding 2 and round 5's. The call forms after
+    # them must still read as calls, so the fix cannot be "reject everything with a `;`" — nor
+    # "reject everything with a `,`", which the argument-list form rules out.
     assert not calls("uint16_t omgp_core_smoke(void);", "omgp_core_smoke")
     assert not calls("    extern uint16_t omgp_core_smoke(void);", "omgp_core_smoke")
-    assert declares("uint16_t omgp_core_smoke(void);", "omgp_core_smoke")  # the hole itself
+    # An init-declarator list (C11 6.7) puts a `,` and not a return type before the declarator;
+    # the declarator's parameter-type-list still declares a function (C11 6.7.6.3). Red team,
+    # round 5: this is a declaration whose preceding token is neither an identifier nor a `*`.
+    assert not calls("uint16_t pad, omgp_core_smoke(void);", "omgp_core_smoke")
+    assert not calls("    uint16_t pad, *omgp_core_smoke(void);", "omgp_core_smoke")
+    assert declares("uint16_t pad, omgp_core_smoke(void);", "omgp_core_smoke")  # the hole itself
+    assert declares("uint16_t omgp_core_smoke(void);", "omgp_core_smoke")  # round 4's hole
     assert calls("    omgp_core_smoke();", "omgp_core_smoke")
     assert calls('printf("%x", omgp_core_smoke());', "omgp_core_smoke")
     assert calls("    return omgp_core_smoke();", "omgp_core_smoke")
     assert calls("    x = omgp_core_smoke();", "omgp_core_smoke")
+    assert calls("    if (omgp_core_smoke()) { }", "omgp_core_smoke")
+    assert calls("    uint16_t x = 0;\n    x = f(1, omgp_core_smoke());", "omgp_core_smoke")
 
 
 # `#if`/`#ifdef`/`#ifndef` open a conditional region and `#endif` closes one; `#else`/`#elif`
@@ -296,8 +346,9 @@ def call_site_findings(main_c_text: str) -> list[str]:
     negative control 1's end state (no core_smoke.cpp.obj in libmain.a, no member of
     libomgp_core.a in the image) while compiling and linking green (red team, round 3). Reading
     app_main's braces is in turn not enough for the same conditional placed one scope OUT, and
-    neither is `name (` for a call, since a prototype matches it (red team, round 4). Each of the
-    four mutants is applied in memory to the real file by a control below.
+    neither is `name (` for a call, since a prototype matches it (red team, round 4) — in either
+    of its spellings, the second being an init-declarator list (red team, round 5). Each of the
+    five mutants is applied in memory to the real file by a control below.
     """
     findings: list[str] = []
     whole = strip(main_c_text)
@@ -458,6 +509,54 @@ def test_the_app_main_guard_rejects_a_block_scope_prototype_standing_in_for_the_
     assert declares(app_main_body(mutant), "omgp_core_smoke")  # the hole: `name (` is satisfied
     findings = call_site_findings(mutant)
     assert any("contains no omgp_core_smoke() call" in f for f in findings), findings
+
+
+def _replace_the_call_with_a_comma_declaration(text: str) -> str:
+    """`text` with app_main's call replaced by a comma-declaration of the same name.
+
+    The red team's round-5 attack: `uint16_t pad, omgp_core_smoke(void);` is one declaration with
+    an init-declarator list (C11 6.7), the second declarator of which declares a function (C11
+    6.7.6.3). Legal C at block scope, emits no reference — and the token before the name is a `,`,
+    so a predicate that only skips an identifier or a `*` reads it as a call.
+    """
+    assert text.count(", omgp_core_smoke())") == 1, "app_main's call line has been reflowed"
+    stripped = text.replace(", omgp_core_smoke())", ")").replace(", core: 0x%04x", "")
+    opening = re.search(r"\bapp_main\s*\([^)]*\)\s*\{", stripped)
+    assert opening, "main.c defines no app_main() with a body"
+    return (stripped[:opening.end()] + "\n    uint16_t pad, omgp_core_smoke(void);\n    (void)pad;"
+            + stripped[opening.end():])
+
+
+def test_the_app_main_guard_rejects_a_comma_declaration_standing_in_for_the_call():
+    # Red team round 5, pinned: the fifth way to reach negative control 1's end state (no
+    # core_smoke.cpp.obj in libmain.a, no member of libomgp_core.a in the image). No preprocessor
+    # is involved and app_main's braces are its own, so every predicate but calls() is blind here
+    # — asserted, not described:
+    mutant = _replace_the_call_with_a_comma_declaration(MAIN_C.read_text())
+    whole = strip(mutant)
+    openings = list(re.finditer(r"\bapp_main\s*\([^)]*\)\s*\{", whole))
+    assert whole.count("omgp_core_smoke") >= 2            # the count form sees nothing
+    assert not CONDITIONAL_DIRECTIVE.findall(app_main_body(mutant))
+    assert len(openings) == 1
+    assert conditional_depth_at(whole, openings[0].start()) == 0
+    assert declares(app_main_body(mutant), "omgp_core_smoke")  # the hole: `name (` is satisfied
+    findings = call_site_findings(mutant)
+    assert any("contains no omgp_core_smoke() call" in f for f in findings), findings
+
+
+def test_the_statement_paren_depth_counter_separates_an_argument_list_from_a_declarator_list():
+    # Discriminating control for the helper calls() resolves its `,` case with: a comma inside a
+    # call's own parentheses is an argument separator, one at statement level is a declarator
+    # separator. The statement, not the file, is the unit — an unbalanced `(` in an earlier
+    # statement must not leak into this one.
+    args = "    printf( , omgp_l3_smoke(), omgp_core_smoke());"
+    assert statement_paren_depth(args, args.index("omgp_core_smoke")) == 1
+    decl = "    uint16_t pad, omgp_core_smoke(void);"
+    assert statement_paren_depth(decl, decl.index("omgp_core_smoke")) == 0
+    earlier = "    f(a);\n    uint16_t pad, omgp_core_smoke(void);"
+    assert statement_paren_depth(earlier, earlier.index("omgp_core_smoke")) == 0
+    block = "void app_main(void) {\n    uint16_t pad, omgp_core_smoke(void);"
+    assert statement_paren_depth(block, block.index("omgp_core_smoke")) == 0
 
 
 def test_the_body_extractor_takes_only_app_mains_own_braces():
