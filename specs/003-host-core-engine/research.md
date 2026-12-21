@@ -132,14 +132,22 @@ an unreachable backplane cannot be answering regardless of its own counter — a
 when both its backplane and its own polling say so.
 
 **Cascade restore** *(Amended 2026-12-21, #1126: maintainer ruling 2026-12-20, `docs/OPEN-QUESTIONS.md`
-"Maintainer rulings on seven pending entries", item 4, option (a))*: a backplane's `RECOVERED` notice
-restores, and reports `NodeRecovered` for, exactly those discovered modules behind it whose own
-`consecutive_failures` never reached `TRUNK_suspect_after_failures`. A module whose own run reached
-the threshold, before the outage or during it, is not restored by its backplane: it recovers only on
-its own answer. `BUS_RECOVERED` alone restores no module, because trunk §7 clears a bus fault on the
-first valid answer from one address, which says nothing about the others; each backplane's own
-`RECOVERED` does the restore. A module-addressed liveness re-probe (the ruled entry's option (b)) was
-rejected for now.
+"Maintainer rulings on seven pending entries", item 4, option (a), which ruled the behaviour on
+`main`)*: a backplane's `RECOVERED` notice restores, and reports `NodeRecovered` for, **only** those
+discovered modules behind it that (i) are still `suspect_or_worse` — i.e. have an open episode, a
+`NodeSuspect` the application was told about and no `NodeRecovered` since — **and** (ii) whose own
+`consecutive_failures` stands below `TRUNK_suspect_after_failures` when the notice arrives. Both are
+necessary and neither is sufficient: a module with no open episode is reported nothing, because a
+`NodeRecovered` closes an episode rather than announcing health (the monotone pairing stated at
+`CoreEngine::degrade_node()`, and SC-006's once-per-transition rule); and a module whose counter
+stands at or past the threshold condemned itself by its own polling, so it recovers only on its own
+answer, not on its backplane's. Condition (ii) is read at the notice, not historically — the engine
+keeps the counter's current value and no history of it, and an answer clears the run — so a module
+whose own run reached the threshold, was then closed by an answer, and was then degraded purely by
+the cascade *is* restored; only a run still open at the notice bars the restore. `BUS_RECOVERED`
+alone restores no module, because trunk §7 clears a bus fault on the first valid answer from one
+address, which says nothing about the others; each backplane's own `RECOVERED` does the restore. A
+module-addressed liveness re-probe (the ruled entry's option (b)) was rejected for now.
 
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
