@@ -1801,9 +1801,12 @@ TEST_CASE("on a coarser poll grid the yield costs one POLL INTERVAL, so the traf
     // This case builds exactly that arrangement for several grids and pins both halves: the
     // instant the pre-#527 engine would have used is on the grid AND inside the host's window
     // (so the transaction was delivered before #527), and this engine's key-down lands on the
-    // deadline (so it is not). Only poll steps that divide T_gap are generated: on a grid that
-    // misses last activity + T_gap the pre-#527 engine missed the deadline too, so nothing is
-    // given up there -- which is the bound, not a counter-example.
+    // deadline (so it is not). Only poll steps that divide T_gap are generated, which is the
+    // bound and not a counter-example: on a grid that MISSES last activity + T_gap the first
+    // poll at or past that instant is already past it, so both forms of the expression pick
+    // the same poll and nothing is given up -- not because the pre-#527 engine missed the
+    // deadline there, which it routinely did not (red team @50b1270, finding 1). The case
+    // after this one pins that off-grid arrangement.
     const uint64_t poll_step = GENERATE(uint64_t{1}, uint64_t{2}, uint64_t{5}, uint64_t{10});
     REQUIRE(omgp::TRUNK_T_gap_us % poll_step == 0); // the grid contains last activity + T_gap
     FakeClock clock;
@@ -1841,6 +1844,77 @@ TEST_CASE("on a coarser poll grid the yield costs one POLL INTERVAL, so the traf
     // and outside the strict `<`.
     REQUIRE(tx_start == noise_end + omgp::TRUNK_T_gap_us + poll_step);
     REQUIRE(tx_start == deadline);
+    REQUIRE(responder.stats().late_responses == 1);
+}
+
+TEST_CASE("on a grid that misses last activity + T_gap the yield costs nothing, because both "
+          "forms of the expression round up to the same poll -- not because the deadline was "
+          "already missed there",
+          "[link][timing:T_gap]") {
+    // Red team on #527 @50b1270, finding 1. The two cases above bound the cost to grids that
+    // CONTAIN last activity + T_gap; the records written with them justified that bound with a
+    // false reason -- that off-grid the pre-#527 engine missed the host's deadline anyway. It
+    // routinely did not. The true reason is arithmetic on the grid: when last activity + T_gap
+    // is not itself a poll instant, the first poll at or past it is already past it, so adding
+    // one Clock step cannot reach a later poll. Both expressions pick the SAME instant, and
+    // that instant can sit comfortably inside the host's T_resp window.
+    //
+    // This case pins both halves of that: the key-down is the first poll at or past the
+    // pre-#527 want_us (so the yield moved nothing), and it is strictly inside `resp_open_us_
+    // < deadline_` (link/master.cpp:617) (so "missed the deadline there too" was false). Being
+    // independent of kGapYieldStepUs is the POINT here, not a gap in the pin -- the two cases
+    // above are what pin the constant itself.
+    const uint64_t poll_step = GENERATE(uint64_t{3}, uint64_t{4}, uint64_t{6}, uint64_t{8});
+    FakeClock clock;
+    MockWire wire(clock);
+    RecordingHandler handler;
+    Responder responder(wire, clock, handler, kMyAddr);
+
+    const uint8_t p[] = {0x11};
+    const uint64_t request_end =
+        inject_request(wire, request_bytes(kMyAddr, kPeer, false, 1, p, sizeof p), 1000);
+    // Master::begin(), link/master.cpp:200: deadline_ = tx_end + T_resp.
+    const uint64_t deadline = request_end + omgp::TRUNK_T_resp_us;
+
+    // Slack between the pre-#527 instant and the deadline, so the shared poll both forms pick
+    // is inside the host's window by construction and not by luck: the first poll past
+    // want_pre is at most want_pre + poll_step, so slack > poll_step puts it before deadline.
+    // (Off-grid does NOT by itself mean inside — with slack 5 the shared poll lands ON the
+    // deadline for a 6 µs grid, which is why the bound is stated as "nothing is given up",
+    // not "the deadline is met".)
+    const uint64_t slack = 12;
+    REQUIRE(slack > poll_step);
+    const uint64_t noise_end = deadline - omgp::TRUNK_T_gap_us - slack;
+    const uint64_t noise_start = noise_end - byte_us();
+    REQUIRE(noise_start > request_end + omgp::TRUNK_T_turn_max_us); // FR-014's late path
+    const uint8_t noise = 0x5C;
+    REQUIRE(noise != omgp::TRUNK_flag_byte);
+    wire.inject_bytes(&noise, 1, noise_start);
+
+    const uint64_t grid0 = noise_end + 1;
+    const uint64_t want_pre = noise_end + omgp::TRUNK_T_gap_us; // the pre-#527 want_us
+    // The grid MISSES that instant -- this case's whole premise, so it is a guard and not a
+    // remark: a generator change that put want_pre back on the grid would fail here rather
+    // than silently re-test the case above.
+    REQUIRE((want_pre - grid0) % poll_step != 0);
+
+    for (uint64_t t = grid0; t <= noise_end + 4 * omgp::TRUNK_T_gap_us; t += poll_step) {
+        wire.advance_to(t, responder);
+        if (wire.transcript_size() > 0)
+            break;
+    }
+
+    REQUIRE(wire.transcript_size() == 1);
+    const uint64_t tx_start = wire.transcript(0).tx_start_us;
+    INFO("poll_step=" << poll_step << " noise_end=" << noise_end << " want_pre=" << want_pre
+                      << " deadline=" << deadline << " tx=" << tx_start);
+    // The first poll at or past want_pre: what the pre-#527 engine would have used, and what
+    // this engine uses too -- the yield gave up nothing on this grid.
+    const uint64_t first_poll_pre =
+        grid0 + ((want_pre - grid0 + poll_step - 1) / poll_step) * poll_step;
+    REQUIRE(tx_start == first_poll_pre);
+    REQUIRE(tx_start > want_pre); // strictly after the gap either way, so the rule still holds
+    REQUIRE(tx_start < deadline); // and inside the host's acceptance test, before AND after
     REQUIRE(responder.stats().late_responses == 1);
 }
 
