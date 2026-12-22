@@ -404,7 +404,9 @@ unit_sources_plain() {
 # UNIT_TEST_FLOOR=11704795 `./pipeline.sh unit` printed "executed check count (11704794) below
 # floor (11704795)" (demonstrated on that branch; constant reverted before commit). Total-6
 # (test_link_interfaces stopping) is 11704788, below the floor — arithmetic, as above.
-UNIT_TEST_FLOOR=11704789
+# Raised again 2026-12-22 by #1113's review-fix round 2 (the two cancelled-owed-report cases, red
+# team round 2 finding 1, added 6405 checks): total 11711199, floor total-5.
+UNIT_TEST_FLOOR=11711194
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

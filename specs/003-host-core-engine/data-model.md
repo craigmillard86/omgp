@@ -353,12 +353,22 @@ module's `NodeSuspect`, `NodeOffline` or `NodeRecovered` that the lifecycle ring
 *owed*, not dropped — the engine records per node what the application has been told and re-offers
 the difference once per superframe, in trunk §7's order (`NodeRecovered` for an episode the
 application was told of, then `NodeSuspect`, then `NodeOffline`). These three kinds are therefore
-offered **only into a ring with room**, so none of the three counters moves for them: a counter
+offered **only into a ring with room**, so none of the three counters ever moves for them: a counter
 that moved for a notice still on its way would be a false report of loss. So the application never
-receives `NodeOffline` for a module whose `NodeSuspect` it did not receive. An episode that opened
-and closed entirely while the ring was full is reported nothing and counted nothing — the
-application's view of that module never diverged. Drop-newest, and its counting, are unchanged for
-every other kind, this backplane's own `BackplaneSuspect`/`BackplaneOffline` included.
+receives `NodeOffline` for a module whose `NodeSuspect` it did not receive. *(Amended again
+2026-12-22, red team round 2.)* A later transition of the same module may **cancel** an owed report
+rather than let it land — the engine converges what the application has been told towards the
+latched state, so a report the state has moved past is never offered again. A cancelled report is
+reported nowhere and counted nowhere, and that is a **class**, not a single case: an owed
+`NodeSuspect` or `NodeOffline` cancelled by the module recovering (an episode that opened and
+closed entirely while the ring was full is one shape of this) and an owed `NodeRecovered` cancelled
+by a fresh degrade. What the application loses is the knowledge that an intermediate transition
+happened; what it never loses, for a module that stays in use, is agreement about the module's
+*current* state — which is why no count is raised: module health is readable through the callback
+stream alone, so a count here would name nothing the application could re-read. Recorded in
+docs/OPEN-QUESTIONS.md (2026-12-22) as a ruling a maintainer may overturn. Drop-newest, and its
+counting, are unchanged for every other kind, this backplane's own
+`BackplaneSuspect`/`BackplaneOffline` and a departing module's `NodeRemoved` included.
 
 ## 9. Superframe budget state (R-11)
 

@@ -1644,9 +1644,9 @@ TEST_CASE("#1066: an episode whose NodeSuspect was refused and that closed befor
     // NodeSuspect the application RECEIVED (US5 AS5), so an episode that opened and closed
     // entirely while the ring was full owes no report at all. Nothing is counted for it either:
     // the reports were never offered into the full ring (offer_node_health()), and the
-    // application's view of this module never diverged from the engine's. Stated in
-    // dropped_lifecycle_deliveries()'s contract; it is the one health transition this engine
-    // reports nowhere.
+    // application's view of this module never diverged from the engine's. One member of the
+    // cancelled-owed-report class stated in dropped_lifecycle_deliveries()'s contract — the two
+    // `... CANCELLED by ...` cases below cover the other two shapes.
     Rig rig;
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t node = rig.bring_up(bp);
@@ -1737,6 +1737,112 @@ TEST_CASE("#1066/#1061: an owed health report is never counted as a lost deliver
     CHECK(rig.engine().dropped_lifecycle_deliveries() +
               rig.engine().dropped_param_result_deliveries() ==
           rig.engine().dropped_deliveries());
+}
+
+TEST_CASE("#1066/#1061: an owed NodeOffline CANCELLED by the module's recovery is reported nowhere "
+          "and counted nowhere — the application's view still converges") {
+    // Red team round 2, ATK-1, committed as the guard it asked for. The episode OPENS with room,
+    // so the application really is told NodeSuspect; the ring then fills, the module degrades to
+    // OFFLINE (that report is owed) and the episode CLOSES before the application ever drains.
+    // The owed NodeOffline is cancelled: nothing is reported for it and none of the three §8a
+    // counters moves. That is the engine's ruling, not an accident — the whole class of cancelled
+    // owed reports is uncounted (dropped_lifecycle_deliveries()'s contract; recorded in
+    // docs/OPEN-QUESTIONS.md 2026-12-22 for a maintainer to overturn), and what replaces the count
+    // is the convergence asserted at the end: once the ring has room, what the application has been
+    // TOLD equals what the engine has LATCHED, so there is nothing for it to re-read. This case is
+    // the falsifier for both halves: counting the cancellation trips the count CHECKs, and leaving
+    // the told state behind trips the convergence CHECKs.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    rig.run_superframes(2);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).reported_suspect);
+
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    const uint32_t d0 = rig.engine().dropped_lifecycle_deliveries();
+
+    // Degraded to OFFLINE against a full ring: the NodeOffline is owed, so the count moves only for
+    // the one-shot BackplaneOffline that came with the same notice.
+    rig.engine().on_notice(Notice::OFFLINE, bp);
+    REQUIRE(Bk::node(rig.engine(), node).offline);
+    REQUIRE_FALSE(Bk::node(rig.engine(), node).reported_offline);
+    const uint32_t d1 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d1 - d0) == 1u);
+
+    // ... and the episode closes before the application drains, which cancels that owed report.
+    rig.engine().on_notice(Notice::RECOVERED, bp);
+    REQUIRE_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+    const uint32_t d2 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d2 - d1) == 1u); // BackplaneRecovered only — the cancelled NodeOffline costs nothing
+
+    drain_filler(rig, filler);
+    rig.set_drain_each_step(true);
+    rig.run_superframes(4);
+
+    // The NodeOffline is never delivered, and never counted either.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 0u);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d2);
+    // What the application DOES get is the close of the episode it was told of ...
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    // ... and the two views agree about the module afterwards: told == latched, both ways.
+    CHECK(Bk::node(rig.engine(), node).reported_suspect ==
+          Bk::node(rig.engine(), node).suspect_or_worse);
+    CHECK(Bk::node(rig.engine(), node).reported_offline == Bk::node(rig.engine(), node).offline);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() +
+              rig.engine().dropped_param_result_deliveries() ==
+          rig.engine().dropped_deliveries());
+}
+
+TEST_CASE("#1066/#1061: an owed NodeRecovered CANCELLED by a fresh degrade of the same module is "
+          "reported nowhere and counted nowhere — the told state is already converged") {
+    // The third member of the cancelled-report class, and the one no earlier case covered: the
+    // application was told SUSPECT, the episode closed against a FULL ring (so the NodeRecovered is
+    // owed), and the module is suspect again before the application drains. The owed NodeRecovered
+    // is cancelled — the application was told "suspect" and the module is suspect, so there is
+    // nothing left to report and nothing lost from its view of the module's current state. What it
+    // never learns is that the module was briefly live. Same ruling, same falsifier shape as the
+    // case above.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    rig.run_superframes(2);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).reported_suspect);
+
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    const uint32_t d0 = rig.engine().dropped_lifecycle_deliveries();
+
+    rig.engine().on_notice(Notice::RECOVERED, bp);
+    REQUIRE_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+    REQUIRE(Bk::node(rig.engine(), node).reported_suspect); // the NodeRecovered is OWED
+    const uint32_t d1 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d1 - d0) == 1u); // BackplaneRecovered only
+
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    REQUIRE(Bk::node(rig.engine(), node).suspect_or_worse);
+    const uint32_t d2 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d2 - d1) == 1u); // BackplaneSuspect only — the cancelled NodeRecovered costs nothing
+
+    drain_filler(rig, filler);
+    rig.set_drain_each_step(true);
+    rig.run_superframes(4);
+
+    // Neither report is delivered: the told state never needed to move.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d2);
+    CHECK(Bk::node(rig.engine(), node).reported_suspect ==
+          Bk::node(rig.engine(), node).suspect_or_worse);
+    CHECK(Bk::node(rig.engine(), node).reported_offline == Bk::node(rig.engine(), node).offline);
 }
 
 TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcome") {

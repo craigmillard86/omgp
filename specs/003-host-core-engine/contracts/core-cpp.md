@@ -116,9 +116,11 @@ class CoreEngine {
     uint32_t dropped_deliveries_ = 0;
     // #1061 (amended 2026-12-22, #1113): the same refusals split by ring, readable through
     // dropped_lifecycle_deliveries() / dropped_param_result_deliveries(); they sum to
-    // dropped_deliveries(), whose meaning is unchanged. A module health report the ring has no
-    // room for is re-offered and counted in NONE of the three: it is owed, not lost
-    // (#1066; data-model.md §8a).
+    // dropped_deliveries(), whose meaning is unchanged. A module health report is counted in NONE
+    // of the three, ever: one the ring has no room for is owed and re-offered until it lands, and
+    // one a later transition cancels before it lands is reported nowhere and counted nowhere
+    // (#1066; data-model.md §8a, which states the whole cancelled class and the convergence
+    // guarantee that stands in place of a count).
     uint32_t dropped_lifecycle_deliveries_ = 0;
     uint32_t dropped_param_result_deliveries_ = 0;
 

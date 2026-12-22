@@ -8902,3 +8902,52 @@ are not demonstrated by a run recorded here.
 **Ruling:** human, 2026-12-22 (this entry is the record). **Amends:** none by itself; each item's
 amendments ride with the PR that implements it. **Supersedes:** none. **Related:** #1112, #1113,
 #1114, #1115, #1116, #1322, #1331, #1341, #1343, #1347, #1348.
+
+## 2026-12-22 — Does §8a count a module health report CANCELLED before it is delivered? (#1113/#1061, red team round 2)
+
+**Context:** #1066 makes a `NodeSuspect`/`NodeOffline`/`NodeRecovered` the full §8a lifecycle ring
+cannot take *owed* rather than lost, so `offer_node_health()` pushes it only into a ring with room
+and none of §8a's three drop counters moves for it (`core/core_engine.cpp`,
+`dropped_lifecycle_deliveries()`). A later transition of the same module can **cancel** an owed
+report instead of letting it land, because `report_node_health()` reports the difference between
+what the application has been told and the currently latched state — a report the state has moved
+past is simply never offered again. Three shapes exist: an owed `NodeSuspect` cancelled by the
+module recovering (the episode that opens and closes entirely while the ring is full), an owed
+`NodeOffline` cancelled by the module recovering mid-episode, and an owed `NodeRecovered` cancelled
+by a fresh degrade. At this head all three are reported nowhere **and counted nowhere**, which the
+red team (round 2, finding 1, reproducers `ATK-1`/`ATK-5`) read against
+`dropped_lifecycle_deliveries()`'s own words — "a delivery the application will never get" — and
+against the PR's claim that exactly one such case existed. The claim was false: it is a class. What
+the counter semantics should be for that class is the question, and neither
+`docs/omgp-spec-v0.7.md` FR-021/FR-022 nor `docs/trunk-link-layer.md` §7 says.
+
+**Recommendation (taken as the safe default, and implemented):** count **nothing** for a cancelled
+health report, and say so as a class rather than as an exception. Reasons, each labelled: (a) the
+convergence that stands in place of a count — once the ring has room, what the application has been
+told equals what the engine has latched, for every module that stays in use — holds **by
+construction** of `report_node_health()`'s difference reporting plus `reoffer_node_health()`'s
+`told == latched` skip guard, and is **demonstrated** by the two `... CANCELLED by ...` cases in
+`tests/unit/test_core_lifecycle.cpp`; (b) a count here would be non-actionable: §8a's stated purpose
+is to let an application "decide what to re-read", and module health has no read-back accessor at
+all — `CoreEngine` exposes `discovery_state()`, `node_in_use()` and `backplane_enrolled()`, never
+suspect/offline — so the callback stream the owe mechanism already repairs is the only channel
+(**by construction** of the current public interface of `core/core_engine.hpp`, a control rather
+than a language guarantee); (c) the alternative, counting at the moment of cancellation, is exact
+and implementable (the owed set is three bits of `(reported_suspect, reported_offline)` against
+`(suspect_or_worse, offline)`; the count is the bits lost across a latch change) but is new
+accounting semantics beyond #1113's acceptance criteria, so implementing it here would be
+speculative under CLAUDE.md's working agreements. **Accepted cost, stated rather than hidden:** an
+application cannot learn that an intermediate transition happened at all, so a diagnostic log kept
+from the callback stream under-reports outages during a full-ring spell. The previous head
+(`ae07a74`) did move the counter for one of these shapes, but as part of the per-offer over-count
+that red team round 1 found and that `eea71ad` fixed — it was never a per-cancellation count.
+
+**Ruling:** pending — human. A maintainer who prefers option (c) can have it without disturbing the
+owe mechanism: the two cases named above are the falsifiers, and they assert the count is
+*unmoved*, so flipping the ruling means changing those assertions in the same commit as the code.
+**Amends:** `specs/003-host-core-engine/data-model.md` §8a and `contracts/core-cpp.md` (both in the
+same commit), `core/core_engine.hpp`'s `dropped_lifecycle_deliveries()` contract.
+**Supersedes:** none — the superseded text is this PR's own, quoted here verbatim as it stood at
+`eea71ad`: "The one health report not owed this way is the episode that opens and closes entirely
+while the ring is full: nothing is reported for it and nothing is counted, because the
+application's view of that module never diverged." **Related:** #1113, #1061, #1066, #1348.

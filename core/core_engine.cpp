@@ -3856,6 +3856,11 @@ bool CoreEngine::offer_node_health(const LifecycleEvent& ev) {
     // Demonstrated by `#1066/#1061: an owed health report is never counted as a lost delivery ...`;
     // checked per push rather than once per call, so a re-offer of two reports into a ring with
     // one free slot leaves the second owed rather than counting it.
+    // This is why NO health report of the three kinds ever moves §8a's counters — including one a
+    // later transition CANCELS before it lands, which is reported nowhere and counted nowhere (see
+    // dropped_lifecycle_deliveries() for the class and the reasoning; the two `... CANCELLED by
+    // ...` cases in test_core_lifecycle.cpp pin it, docs/OPEN-QUESTIONS.md 2026-12-22 records it
+    // as a ruling a maintainer may overturn).
     if (pending_lifecycle_.full()) {
         return false;
     }

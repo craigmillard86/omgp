@@ -206,13 +206,24 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // increments the total and exactly one of these, in enqueue_lifecycle() /
     // enqueue_param_result(); demonstrated by `#1061: a refused lifecycle push and a refused
     // param-result push are counted separately ...`). Never decrease; same wrap note as above.
-    // What they count is a delivery the application will never get, so an owed module health
-    // report moves NEITHER: a NodeSuspect/NodeOffline/NodeRecovered the lifecycle ring has no room
-    // for is re-offered until it lands and is never offered into a full ring at all (#1066,
-    // offer_node_health()). The one health report not owed this way is the episode that opens and
-    // closes entirely while the ring is full: nothing is reported for it and nothing is counted,
-    // because the application's view of that module never diverged. Demonstrated by `#1066/#1061:
-    // an owed health report is never counted as a lost delivery ...`.
+    // A module's NodeSuspect/NodeOffline/NodeRecovered moves NONE of the three, EVER — by
+    // construction: offer_node_health() is the only push site for those kinds and it never pushes
+    // into a full ring, so no refusal of theirs reaches the counting in enqueue_lifecycle()
+    // (#1066). Not an exception to "count what the application will never get" but a different
+    // guarantee in its place: what the ring has no room for is OWED and re-offered once per
+    // superframe until it lands, and when a later transition CANCELS an owed report instead
+    // (report_node_health() converges what the application has been told towards the latched
+    // state, so a report the state has moved past is never offered again) the application is left
+    // with no stale view to re-read — which is the only thing it could act on, since module health
+    // is readable through this callback stream alone. Cancellation is a CLASS, not one case: an
+    // owed NodeSuspect or NodeOffline cancelled by the module recovering, and an owed
+    // NodeRecovered cancelled by a fresh degrade. None is reported and none is counted, so an
+    // application cannot learn that an intermediate transition happened at all; what it is never
+    // left with is disagreement about the module's current state. Scope of that convergence: a
+    // module that stays in use — a departure enqueues NodeRemoved once, drop-newest, like any
+    // other kind. Ruling recorded in docs/OPEN-QUESTIONS.md (2026-12-22, red team round 2).
+    // Demonstrated by `#1066/#1061: an owed health report is never counted as a lost delivery ...`
+    // and the two `... CANCELLED by ...` cases beside it.
     uint32_t dropped_lifecycle_deliveries() const;
     uint32_t dropped_param_result_deliveries() const;
 
