@@ -1066,6 +1066,7 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             // from the POPPED item, which is the one that went out.
             tx_param_id_ = issued.param_id;
             tx_param_scope_ = issued.scope;
+            tx_param_generation_ = issued.enrol_generation; // #1355
             tx_request_id_ = issued.request_id;
             demand_issued_ = true; // as in drain_events(): one demand item per budget
             return Resume::Issued;
@@ -1497,6 +1498,18 @@ void CoreEngine::drain_callbacks(size_t max_deliveries) {
             // queued would fill the ring and start counting drops against an application that
             // asked for nothing. The budget is charged either way: `max_deliveries` bounds the
             // deliveries a call consumes, not only the ones that reach a function pointer.
+            // #1355 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on
+            // the f3-core backlog", item 12): a ParamSetFailed whose node id is now held by a
+            // DIFFERENT enrolment would blame a module that never asked for the operation (FR-010
+            // re-assigns an id the moment its slot empties). It is consumed and counted, never
+            // delivered. An id that is merely unassigned is not a different enrolment, so that
+            // report is still delivered (FR-023).
+            if (ev.kind == LifecycleKind::ParamSetFailed && reassigned_since(ev)) {
+                if (suppressed_param_reports_ < UINT32_MAX) {
+                    ++suppressed_param_reports_;
+                }
+                continue;
+            }
             if (callbacks_.on_lifecycle != nullptr) {
                 callbacks_.on_lifecycle(callbacks_.ctx, ev);
             }
@@ -2735,7 +2748,8 @@ void CoreEngine::report_param_outcome(TxKind kind, const ParamResult& result) {
     ev.kind = LifecycleKind::ParamSetFailed;
     ev.node_id = tx_node_;
     ev.failed_param_id = tx_param_id_;
-    ev.failed_scope = tx_param_scope_; // #1354
+    ev.failed_scope = tx_param_scope_;           // #1354
+    ev.failed_generation = tx_param_generation_; // #1355
     ev.failed_reason = result.reason;
     (void)enqueue_lifecycle(ev);
 }
@@ -2803,7 +2817,8 @@ bool CoreEngine::report_param_dropped(const ParamOpItem& item) {
     ev.kind = LifecycleKind::ParamSetFailed;
     ev.node_id = item.node_id;
     ev.failed_param_id = item.param_id;
-    ev.failed_scope = item.scope; // #1354
+    ev.failed_scope = item.scope;                 // #1354
+    ev.failed_generation = item.enrol_generation; // #1355
     ev.failed_reason = kParamFailureNoErrorCode;
     return enqueue_lifecycle(ev);
 }
@@ -2999,8 +3014,14 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             set_exhaustion_reported(bp, slot, false);
             NodeRecord& node = nodes_[node_index(chosen)];
             const bool ever = node.ever_discovered;
+            const uint8_t generation = node.enrol_generation;
             node = NodeRecord{};
             node.ever_discovered = ever; // a question about the ID's history, not this slot's
+            // #1355: a NEW enrolment of this id. Skips 0, which means "never assigned".
+            node.enrol_generation = static_cast<uint8_t>(generation + 1u);
+            if (node.enrol_generation == 0u) {
+                node.enrol_generation = 1u;
+            }
             node.in_use = true;
             node.backplane_addr = backplane_addr;
             node.slot = slot;
@@ -3013,8 +3034,10 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
                 NodeRecord& node = nodes_[idx];
                 release_descriptor(node);
                 const bool ever = node.ever_discovered;
+                const uint8_t generation = node.enrol_generation;
                 node = NodeRecord{};
                 node.ever_discovered = ever;
+                node.enrol_generation = generation; // #1355: the id's history, kept
             }
             bp.node_id_by_slot[slot] = 0;
             // data-model.md §7 / contracts/core-cpp.md: ALWAYS reported, whether or not that
@@ -3041,8 +3064,10 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             NodeRecord& node = nodes_[idx];
             release_descriptor(node);
             const bool ever = node.ever_discovered;
+            const uint8_t generation = node.enrol_generation;
             node = NodeRecord{};
             node.ever_discovered = ever;
+            node.enrol_generation = generation; // #1355: the id's history, kept
         }
         bp.node_id_by_slot[slot] = 0;
         LifecycleEvent removed{};
@@ -3215,6 +3240,7 @@ CoreStatus CoreEngine::set_param(uint8_t node_id, uint8_t param_id, uint8_t scop
     ParamOpItem item{};
     item.node_id = node_id;
     item.kind = ParamOpItem::Kind::Set;
+    item.enrol_generation = nodes_[node_index(node_id)].enrol_generation; // #1355
     item.param_id = param_id;
     item.scope = scope;
     item.value = value;
@@ -3253,6 +3279,7 @@ CoreStatus CoreEngine::get_param(uint8_t node_id, uint8_t param_id, uint8_t scop
     ParamOpItem item{};
     item.node_id = node_id;
     item.kind = ParamOpItem::Kind::Get;
+    item.enrol_generation = nodes_[node_index(node_id)].enrol_generation; // #1355
     item.param_id = param_id;
     item.scope = scope;
     item.request_id = id;
@@ -3599,6 +3626,19 @@ bool CoreEngine::backplane_enrolled(uint8_t addr) const {
 
 uint32_t CoreEngine::dropped_deliveries() const {
     return dropped_deliveries_;
+}
+
+uint32_t CoreEngine::suppressed_param_reports() const {
+    return suppressed_param_reports_;
+}
+
+bool CoreEngine::reassigned_since(const LifecycleEvent& ev) const {
+    const size_t idx = node_index(ev.node_id);
+    if (idx == kNoNodeIndex) {
+        return false;
+    }
+    const NodeRecord& node = nodes_[idx];
+    return node.in_use && node.enrol_generation != ev.failed_generation;
 }
 
 void CoreEngine::report(LifecycleKind kind, uint8_t node_id) {

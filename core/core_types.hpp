@@ -274,6 +274,15 @@ struct NodeRecord {
     // before" is a question about the id's whole history, which is what makes a re-inserted
     // module's second arrival a NodeRediscovered rather than a second NodeDiscovered.
     bool ever_discovered = false;
+    // #1355 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
+    // f3-core backlog", item 12): which enrolment of this node id this record is. Advanced every
+    // time the id is ASSIGNED to a slot, and kept across the record resets exactly as
+    // ever_discovered is, because it too is a question about the id's history. A parameter
+    // report carries the generation its operation was accepted for, so one that would name a
+    // later enrolment of the same id is suppressed rather than mis-attributed. Never 0 once
+    // assigned (0 is "never assigned"); wraps after 255 re-assignments, a bound stated in the
+    // PR for #1355, not enforced.
+    uint8_t enrol_generation = 0;
     // Liveness (R-03): independent of link::HealthTracker, which never sees module ids. The
     // thresholds are trunk §7's own, reused one layer up at module level.
     uint8_t consecutive_failures = 0; // status-poll / demand-item failures since last success
@@ -630,6 +639,8 @@ struct ParamOpItem {
     // LifecycleEvent::slot already stands in for §7). Recorded for ruling in
     // docs/OPEN-QUESTIONS.md (2026-12-19).
     bool retired = false;
+    // #1355: the target's NodeRecord::enrol_generation when the operation was accepted.
+    uint8_t enrol_generation = 0;
 };
 
 // --- §7 Lifecycle event --------------------------------------------------------------------
@@ -742,6 +753,10 @@ struct LifecycleEvent {
     // every other kind. data-model.md §7 lists it (#996/#1354; maintainer ruling 2026-12-22,
     // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 10).
     uint8_t failed_scope = 0;
+    // ParamSetFailed: the enrolment generation of node_id the failed Set was accepted for
+    // (#1355). drain_callbacks() suppresses and counts the report if node_id is held by a
+    // different enrolment by then. Meaningless for every other kind.
+    uint8_t failed_generation = 0;
     // The slot within node_id's backplane, for the two presence outcomes that are about a SLOT
     // rather than only about an id: NodeRemoved (which slot emptied) and NodeIdPoolExhausted
     // (which slot got no id at all, and so has no id to name it by). Meaningless for every
