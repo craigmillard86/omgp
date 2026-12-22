@@ -250,8 +250,9 @@ ring is not subject to the FR-020 floor and a pending switch does not count as n
 work, so a burst of queued switches is served ahead of every pending event. The cost was measured
 and accepted with the ruling: `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): ..."
 pins the event's delay at 3 superframes behind 12 switches and 111 behind 111 (the largest burst
-the API admits), which exceeds SC-002's bound; the same amendment is recorded at `research.md`
-R-07.
+of switches queued for OTHER nodes — `select_channel()` also admits the event's own node, so a
+burst of 112 is reachable and, by the pinned delay-equals-N relation, would cost one superframe
+more), which exceeds SC-002's bound; the same amendment is recorded at `research.md` R-07.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 

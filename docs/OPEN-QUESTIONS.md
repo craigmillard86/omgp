@@ -8966,3 +8966,35 @@ backplane's first STATUS poll after the arm to that node's GET_EVENT.
 SC-002 note is a recommendation only. **Amends:** none. **Supersedes:** none — it supplies the
 falsifier the 2026-12-20 T034-T036 entry's gap 3 lacked. **Related:** #1112, #1090, #1127,
 spec FR-020 (floor), FR-015, SC-002.
+
+## 2026-12-22 — #1112 correction: N = 111 is the largest burst for OTHER nodes, not the largest the API admits
+
+**Context.** The entry above ("#1112, gap 3 applied") describes N = 111 as "largest reachable" in
+its table and, in consequence 2, as "the largest burst the engine can actually be driven to". That
+is an overclaim, raised in review of PR #1371 and confirmed here by reading the code: the whole of
+`select_channel()`'s admission test (`core/core_engine.cpp`, `param_target_ready()` then
+`switch_outstanding`) excludes neither a node with an event pending nor the event's own node. All
+112 ids in the module window `ADDR_module_min..ADDR_module_max` are therefore admissible at once,
+so **N = 112 is reachable** and, by the delay-equals-N relation the pinned case asserts, would cost
+one superframe more than the 111 pinned there.
+
+**What stands unchanged.** The measurement, the pinned superframe counts (0, 3, 111), the simulated
+times (3390 / 13970 / 514680 us), the `static_assert`, and the ruling itself. N = `LIMIT_max_nodes`
+(128) remains unreachable — the window holds 112 ids, fewer than the ring's slots. The case's own
+comment was already accurate ("the worst case this engine can be driven to is every OTHER module
+id"); only the prose promoting that design choice into an API limit was wrong.
+
+**Correction.** Read the entry above with N = 111 as *the largest burst of switches queued for
+other nodes*, and its ratified worst-case cost as a bound on that shape, not on every reachable
+burst. `specs/003-host-core-engine/data-model.md` §6 and `research.md` R-07 are corrected in the
+same PR to say so and to name the reachable 112. No test, pin or `core/` file changes.
+
+**Claim labels (CLAUDE.md rule 11).** "All 112 module ids are admissible to `select_channel()`" —
+**by construction from `core/`'s current contents** (the two-check admission test read at
+56863d9), a control rather than a guarantee; no test exercises N = 112, so "costs one superframe
+more" is **inferred** from the pinned delay-equals-N relation, not measured.
+
+**Ruling:** none required — this records a factual correction to an agent-written entry, not a new
+decision; the 2026-12-22 maintainer ruling (item 5) is untouched. **Amends:** the entry above,
+"#1112, gap 3 applied" (its table row and consequence 2), by this appended correction rather than
+by editing it. **Supersedes:** none. **Related:** #1112, PR #1371, spec SC-002.

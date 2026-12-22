@@ -330,9 +330,12 @@ Rationale as recorded in the 2026-12-20 entry: a switch is an application reques
 window runs once it is on the wire, and the ring cannot hold the demand phase the way the event
 ring can (one item per node, never re-queued, never re-issued — protocol-l3 §3.2). Accepted cost,
 **demonstrated** by `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): ...": an event
-waits behind every queued switch — 3 superframes behind 12, 111 behind 111 (the largest burst the
-API admits; `LIMIT_max_nodes` is not reachable because the module address window holds 112 ids) —
-which exceeds SC-002's bound (13970 us and 514680 us of simulated time against 8000 us).
+waits behind every queued switch — 3 superframes behind 12, 111 behind 111 (the largest burst of
+switches queued for OTHER nodes; `N = LIMIT_max_nodes` is not reachable because the module address
+window holds 112 ids, but 112 IS reachable — `select_channel()`'s admission test does not exclude
+a node with an event pending, so the event's own node may also hold a switch, which by the pinned
+delay-equals-N relation would cost one superframe more than the figure pinned here) — which
+exceeds SC-002's bound (13970 us and 514680 us of simulated time against 8000 us).
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
