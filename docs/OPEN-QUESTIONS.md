@@ -8675,3 +8675,94 @@ current source — a control on today's code, not a guarantee.
 
 **Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #719, #1293,
 spec SC-007/FR-027/FR-028, research.md R-11.
+
+## 2026-12-22 — T049 (#720): `core/` does nothing with IDENTIFY's `major`, so protocol-l3 §4.2's major-mismatch refusal is unimplemented and unspecified for feature 003
+
+**Context:** `docs/protocol-l3.md` §4.2 says a **major** mismatch makes the host "refuse normal
+operation, module stays discoverable (IDENTIFY always works) so the host can report 'module
+requires newer host'". `protocol/omgp-protocol.yaml` carries the protocol's own `major: 1`, and
+the IDENTIFY response carries `u8 major, u8 minor` (protocol-l3 §3.1). `specs/003-host-core-engine/`
+states no version requirement: `spec.md` FR-006 has the host learn "module type, descriptor
+length and descriptor CRC" from IDENTIFY, and `data-model.md` contains neither `major`, `minor`
+nor `version` (grep). `core/` reads neither field: a grep for `major`/`minor` over `core/` finds
+only comments (`core/core_types.hpp`'s `NodeRecord` note names them as fields IdentifyResp
+carries). So a module answering `major = 2` is read, cached and Discovered like any other, and
+parameter, channel and event traffic flows to it. Raised on #691 (T020) during enrichment and
+recorded nowhere until now. *Claim label:* the absence is by construction from the current
+`core/` source and the 003 artefacts (grep) — a property of the repo's contents today, not a
+guarantee.
+
+**Question.** Does feature 003 owe §4.2's refusal, and if so what is its observable shape: a node
+state (analogous to the ruled `DescriptorRejected`, 2026-12-21), a `LifecycleKind`, or a
+`CoreStatus` refusal on parameter/channel operations aimed at such a node? And is "refuse normal
+operation" met by not reading the descriptor at all, or only by refusing demand traffic after it?
+
+**Recommendation:** a follow-up story, no change here: after IDENTIFY, a `major` other than the
+generated header's protocol major moves the node to a named terminal state (no `READ_DESC`, no
+demand traffic, still visited by the IDENTIFY scan so a re-attach with compatible firmware
+recovers) and emits one lifecycle report, mirroring the `DescriptorRejected` ruling's shape;
+`minor` stays ignored, which §4.2 already permits. Until ruled, today's behaviour (accept any
+major) is the de-facto default, and it is NOT safe by construction — a future major may redefine
+an opcode this host already sends — so the ruling should precede any v2 module work.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #691,
+`docs/protocol-l3.md` §3.1/§4.2, spec FR-006, `data-model.md` §3, the 2026-12-21
+`DescriptorRejected` ruling.
+
+## 2026-12-22 — T049 (#720): `contracts/core-cpp.md` defines `RequestIdReused` as the situation `QueueFull` already names; the code distinguishes them differently
+
+**Context:** `specs/003-host-core-engine/contracts/core-cpp.md`'s `CoreStatus` block says
+`QueueFull` is "a demand-item ring (R-07) had no room" and `RequestIdReused` is "GetParam called
+with the parameter FIFO already at capacity (R-10)" — one situation, two enumerators. The
+implementation separates them by a different criterion: `CoreEngine::get_param()` in
+`core/core_engine.cpp` tests `param_queue_.full()` before `claim_request_id()`, so it returns
+`QueueFull` when the parameter ring is full and `RequestIdReused` only when the ring has room but
+every `ParamRequestId` is still held by an operation whose result is undelivered — the state
+`core/core_engine.hpp`'s `get_param()` note describes. The order is deliberate: claiming an id
+the ring then refuses would leak it. Raised on #697/#698 ("worth a `docs/OPEN-QUESTIONS.md` entry
+or a one-line contract fix; I did not file either") and recorded nowhere until now; the
+2026-11-24 entry "a `ParamResult` the §8a ring refuses retires its `ParamRequestId` for ever"
+concerns id RELEASE, not this definitional overlap. *Claim label:* the code's split is by
+construction from the current source; that `tests/unit/test_core_params.cpp` reaches
+`RequestIdReused` is as that header note states, not re-verified for this entry.
+
+**Recommendation:** amend the contract comment to the implemented meaning — `RequestIdReused`:
+"every `ParamRequestId` is held by an operation whose result is not yet delivered (or refused);
+the ring may have room" — and leave the code alone. A Spec Kit artefact edit, so a human's.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #697, #698,
+#701, `research.md` R-07/R-10, `data-model.md` §8a, the 2026-11-24 #701 entry.
+
+## 2026-12-22 — T049 (#720): trunk §6 issues the enrolment probe AFTER demand slots; spec FR-004 and `contracts/core-cpp.md` put it BEFORE them; the code follows trunk §6
+
+**Context:** `docs/trunk-link-layer.md` §6 orders each superframe "1. status poll … 2. Demand
+slots … 3. One enrolment probe". `specs/003-host-core-engine/spec.md` FR-004 says "After a
+superframe's status polls and enrolment probe, the engine MUST schedule pending demand traffic",
+and `contracts/core-cpp.md`'s `run_superframe()` comment lists the status polls "and one
+enrolment probe … then demand items". `core/` implements trunk §6's order — `CoreEngine` runs
+`Phase::Demand` ("trunk §6 part 2") before `Phase::Probe` ("trunk §6 part 3") in
+`core/core_engine.cpp`, and `core/core_engine.hpp`'s `run_superframe()` note states that order —
+which is what CLAUDE.md's "the documents win" requires. So the code follows the governing
+document, and the feature's own spec and contract describe an order it does not have. Raised on
+#700 (T029) during enrichment ("a human ruling … is requested") and recorded nowhere until now;
+the 2026-12-20 "#155" entry rules §6's poll regime, not the probe's place. *Claim label:* the
+implemented order is by construction from the current source. No test pins it: a grep of
+`tests/unit/` for a probe/PING ordered before or after a demand opcode finds nothing — a control
+on today's tests, not a guarantee.
+
+**What the orders differ on.** FR-003's one probe per superframe holds under either, since the
+probe is issued outside the demand budget (2026-09-28 entry "FR-005's budget, taken literally,
+livelocks discovery", option (a)). What differs is what the probe's time displaces: issued first,
+it is spent before any demand item is admitted; issued last, it follows whatever demand the
+superframe carried and lengthens that superframe instead. Which of these the budget arithmetic
+in `core/` charges is not re-derived for this entry.
+
+**Recommendation:** keep trunk §6's order (the code as it is) and amend FR-004 and the
+`contracts/core-cpp.md` comment to "status polls, then demand traffic within the remaining
+budget, then the enrolment probe". Optionally pin the order with one scheduler case, as a
+separate test-first task. The alternative — amending trunk §6 to the spec's order — is a change
+to a protocol document and T3.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #700,
+`docs/trunk-link-layer.md` §6, spec FR-003/FR-004/FR-005, `contracts/core-cpp.md`
+`run_superframe()`, the 2026-09-28 FR-005 entry, the 2026-12-20 #155 entry.
