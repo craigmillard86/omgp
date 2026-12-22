@@ -183,10 +183,20 @@ void CoreEngine::run_superframe(uint64_t now_us) {
     // The plan is spent. The NEXT call opens the next superframe rather than this one doing it
     // and issuing again: one link::Master::begin() per call is what makes the transcript a
     // function of the plan and not of the caller's cadence (spec SC-005).
-    // The `x = false` stores below on a bool: Mull's cxx_assign_const writes 42, and a bool reads
-    // its low bit, which is 0 — the value the original stores. ASSUMED from Mull's IR semantics,
-    // not measured (CLAUDE.md rule 11).
-    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    // The `x = false` stores below on a bool: Mull's cxx_assign_const writes the constant 42 into
+    // the byte, and clang at -O0 — the configuration tools/mutate.sh builds — reads a bool back by
+    // its low bit, which for 42 is 0: the value the original stores, so no assertion separates the
+    // two. That READING is DEMONSTRATED for this toolchain, not assumed, by two mutation runs
+    // already recorded in this file: param_failure() above, where the same mutator on its
+    // `ok.ok = true` counterparts is KILLED (CI 45487114015) — which happens only if 42 reads
+    // back false — and the switch_issued store below, which SURVIVED a case that would have
+    // killed it had 42 read true (CI 50766431325). Both cited from those records, not re-measured
+    // here. Every target is a plain `bool` (core/core_types.hpp, core/core_engine.hpp): by
+    // construction, not assumed. What the labels still mark `(assumed)` is the step no run can
+    // take — an equivalent mutant has, by definition, no run that demonstrates its equivalence at
+    // its own line (CLAUDE.md rule 11). This block is the long-form grounding for every `low bit`
+    // label in this file (#1277).
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     superframe_open_ = false;
     // phase_ is already Closed at every `return false` of issue_next() — it is set at the top of
     // the probe phase, before anything that can return false — and nothing reads it between here
@@ -201,9 +211,9 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     superframe_open_ = true;
     phase_ = Phase::Poll;
     poll_cursor_ = ADDR_backplane_min;
-    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     probe_issued_ = false;
-    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     demand_issued_ = false;
     // data-model.md §9: the period is TRUNK_T_poll_us, read from the generated header and never
     // restated (CLAUDE.md rule 4); the budget is reset to it at the start of every superframe
@@ -370,7 +380,7 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
             nodes_[idx].discovery != DiscoveryState::ReadingDescriptor) {
             // The slot emptied (FR-010) or the read was abandoned while this item waited: drop
             // it rather than addressing a node id that no longer names what queued it.
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
             continue;
         }
@@ -391,7 +401,7 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
             // Dropping is safe because the item carries nothing the entry does not: the node stays
             // in ReadingDescriptor and is resumed at the bytes already read, and READ_DESC is
             // idempotent (CLAUDE.md rule 2).
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
             continue;
         }
@@ -399,7 +409,7 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
         if (desc_budget_spent(desc_hold_.node_id, node)) {
             // protocol-l3 §4: no READ_DESC past the budget. The node has left ReadingDescriptor,
             // so the item names nothing to read and is dropped like any other stale one.
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
             continue;
         }
@@ -407,7 +417,7 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
             return false; // FR-005: carries over, keeping its place at the head of the queue
         }
         if (begin_desc_chunk(desc_hold_.node_id, desc_hold_.offset, now_us)) {
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
             return true;
         }
@@ -644,7 +654,7 @@ void CoreEngine::enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, 
     if (entry != nullptr && !entry->complete) {
         // The read this node was making is abandoned, as on_desc_chunk()'s other aborts abandon
         // theirs: a node waiting on the same entry falls back to IDENTIFY (resume_desc_read()).
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         entry->in_use = false;
     }
     node.discovery = DiscoveryState::DescriptorUnreadable;
@@ -803,7 +813,7 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
                 // returns to Discovered is offered again by the next poll that reports a count
                 // (FR-015). A node whose record was cleared by reconcile_slot_map() already has
                 // the flag false — this is for the one still in the table but out of Discovered.
-                // mutant-ok(equivalent, cxx_assign_const): 42 in a bool reads false (assumed).
+                // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
                 nodes_[idx].event_drain_pending = false;
             }
             continue; // the slot emptied (FR-010), or was never discovered: drop, never address
@@ -1250,7 +1260,7 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
             // FR-028: cleared as soon as one measured transaction is back inside the share.
             // Deliberately asymmetric with the threshold below — a target that has recovered
             // should not go on being deprioritised while it proves it.
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             demoted = false;
             LifecycleEvent ev{};
             ev.kind = LifecycleKind::DemotionCleared;
@@ -1579,7 +1589,7 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
     // trunk §7 (#110 F1b, values ruled 2026-12-20 #1128; rulings 2026-12-21 on #157).
     l3::Header hdr{};
     l3::Bytes payload{};
-    // mutant-ok(equivalent, cxx_init_const): 42 stored in a bool reads false (assumed).
+    // mutant-ok(equivalent, cxx_init_const): a bool reads 42's low bit, 0 (assumed).
     bool is_busy = false;
     // Whether this answer is a VALID response at all, which trunk §6/§7 make the condition of
     // every recovery ("recovers ... on its first valid response"). decode_message() is
@@ -1854,7 +1864,7 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
         // owed is decided by on_event_drain() below (a nonzero remaining_count) or by the next
         // status poll of its backplane that still reports a count (FR-015). Cleared BEFORE both
         // branches, so a failed drain leaves no node permanently marked as having one in flight.
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         nodes_[node_idx].event_drain_pending = false;
     }
     if (!answered) {
@@ -2156,7 +2166,7 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
         // The switch is over. Cleared HERE, which is what keeps tick_switch_timeouts() from
         // reporting a timeout for a switch that completed inside its window, and what makes the
         // next select_channel() for this node admissible again (AS3's second half).
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         node.switch_outstanding = false;
         lifecycle.kind = LifecycleKind::ChannelSettled;
         // data-model.md §7 marks module_event_* "meaningful only for the matching kind", which is
@@ -2249,7 +2259,7 @@ void CoreEngine::release_event_fault_after_hold(NodeRecord& node, uint8_t node_i
     // spec FR-026: "MUST NOT have further events drained from it until ..." — the hold has run its
     // course, so the fault is cleared and draining resumes on this node's next turn. The run starts
     // again from zero: a node that is still flooding earns a fresh fault after another N answers.
-    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     node.event_faulted = false;
     node.event_more_run = 0;
     LifecycleEvent cleared{};
@@ -2368,7 +2378,7 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
         // R-07: the ring refused. Nothing is partially queued; the node returns to Identifying
         // and the whole read is re-decided next time, rather than leaving a claimed entry with
         // no reader.
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         entry->in_use = false;
         node.discovery = DiscoveryState::Identifying;
     }
@@ -2417,7 +2427,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // read is ABANDONED and the node goes back to IDENTIFY, as for the zero-length and
     // over-long answers below; the requests it spent stay spent against §4's budget.
     if (resp.offset != tx_offset_) {
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         entry->in_use = false;
         node.discovery = DiscoveryState::Identifying;
         return;
@@ -2445,7 +2455,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // did not serve (CLAUDE.md rule 7: never over-write on arbitrary bytes). Same disposition as
     // the zero-length and CRC-mismatch answers below, for the same reason.
     if (resp.bytes.len > room) {
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         entry->in_use = false;
         node.discovery = DiscoveryState::Identifying;
         return;
@@ -2472,7 +2482,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
             // would otherwise re-ask for the same offset for ever. The read is abandoned and
             // the node retried from IDENTIFY, which is where a changed descriptor length would
             // be learned anyway.
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             entry->in_use = false;
             node.discovery = DiscoveryState::Identifying;
             return;
@@ -2481,7 +2491,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         next.node_id = tx_node_;
         next.offset = entry->received;
         if (!desc_queue_.push(next)) {
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             entry->in_use = false;
             node.discovery = DiscoveryState::Identifying;
         }
@@ -2491,7 +2501,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // as READ_DESC served it. A mismatch means the bytes are not the descriptor that was
     // advertised — the entry is discarded rather than cached and handed to a node.
     if (l3::descriptor_crc(entry->blob, entry->len) != entry->desc_crc) {
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         entry->in_use = false;
         node.discovery = DiscoveryState::Identifying;
         return;
@@ -2560,7 +2570,7 @@ void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus 
     // Freed, never cached: a re-attach of the same module (same key) must read it afresh — §4's
     // "one full read per physical attach" — rather than hit a cached rejection or, worse, a cached
     // descriptor that was never admitted.
-    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     entry.in_use = false;
 }
 
@@ -3157,9 +3167,11 @@ void CoreEngine::release_request_id(ParamRequestId id) {
     // guarantee (CLAUDE.md rule 11) — which is what this guard exists for.
     // mutant-ok(equivalent, cxx_lt_to_le): id == LIMIT_max_nodes is unreachable; see above.
     if (static_cast<size_t>(id) < LIMIT_max_nodes) {
-        // Mull's cxx_assign_const stores 42, and a bool reads its low bit, which is 0 — the
-        // value this store already writes. ASSUMED from Mull's IR semantics, not measured.
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // Mull's cxx_assign_const stores the constant 42, and a bool reads it back by its low bit,
+        // which is 0 — the value this store already writes. The reading is demonstrated for this
+        // toolchain where run_superframe() above grounds it, by the two mutation runs named there;
+        // `(assumed)` on the label is the step no run can take for an equivalent mutant (#1277).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         request_id_used_[id] = false;
     }
 }
@@ -3399,7 +3411,7 @@ void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
     // outstanding switches) and what makes the next select_channel() for this node admissible at
     // once — whether or not the §8a ring accepts the report. A refusal BY THAT RING is counted in
     // dropped_deliveries_ like every other (§8a's drop-newest rule); reporting it is #1113's.
-    // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     node.switch_outstanding = false;
     // switch_deadline_us is left as it is, as the settle path leaves it: nothing reads it while
     // the switch is not outstanding, and select_channel() re-writes it to the unarmed sentinel.
@@ -3443,7 +3455,7 @@ void CoreEngine::tick_switch_timeouts(uint64_t now_us) {
         // (§8a's drop-newest rule); it is NOT retried by leaving the switch outstanding, which
         // would hold the node's one switch slot indefinitely and report a timeout for it later at
         // an instant that means nothing.
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         node.switch_outstanding = false;
         // spec FR-013: "report ... as not completed within that time, rather than leaving the
         // application without an answer". No re-issue (protocol-l3 §3.2 grants none), and NO call
@@ -3715,7 +3727,7 @@ void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
             continue;
         }
         node.suspect_or_worse = false;
-        // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         node.offline = false;
         node.suspect_since_us = 0;
         // consecutive_failures is DELIBERATELY left alone, and this is the one line of the restore
@@ -3800,7 +3812,7 @@ void CoreEngine::note_module_outcome(uint8_t node_id, NodeRecord& node, ModuleEv
         node.silence_unattributed = false;
         if (node.suspect_or_worse) {
             node.suspect_or_worse = false;
-            // mutant-ok(equivalent, cxx_assign_const): 42 stored in a bool reads false (assumed).
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             node.offline = false;
             node.suspect_since_us = 0;
             report(LifecycleKind::NodeRecovered, node_id);
