@@ -8766,3 +8766,88 @@ to a protocol document and T3.
 **Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #700,
 `docs/trunk-link-layer.md` §6, spec FR-003/FR-004/FR-005, `contracts/core-cpp.md`
 `run_superframe()`, the 2026-09-28 FR-005 entry, the 2026-12-20 #155 entry.
+---
+
+## 2026-12-22 — Maintainer rulings: the host validates a descriptor before admitting it (#1257), and a `PARAM_ENUM` must label an ENUM param (#1259)
+
+**Context.** protocol-l3 §4 "Host admission rules" names two checks before a descriptor is admitted:
+referential integrity (#160) and the read budget. It does not say the host runs the streaming
+validator (`l3::validate_descriptor`, #154) on what it reads, and on `main` the engine did not. A
+CRC-correct blob with a missing required record, a duplicate `param_id`, bad UTF-8 or an out-of-range
+field was cached and the node marked `Discovered` (#1257). A `PARAM_ENUM` too short to decode passed
+the referential pass unchecked, carrying a dangling `param_id` with it (#1266). Separately, §4.1 lists
+`PARAM_ENUM` (0x21) as "for enum params", but neither check required the labelled `PARAM`'s `kind` to
+be ENUM (#1259).
+
+**Rulings.** Maintainer in the maintainer-directed Claude Code session, 2026-12-21, answering:
+- **#1257:** "Release as ready (Recommended)". The option read: "Treat a failed validation like the
+  #160 rejection: enter DescriptorRejected, report it once, and don't cache the descriptor."
+- **#1259:** "Reject it (Recommended)". The option read: "Treat it like a dangling reference:
+  DescriptorRejected."
+- **Tests:** two existing tests whose premise the first ruling removes are converted to rejection
+  tests, and the engine's now-unreachable fallbacks stay ("Convert to rejection tests (Recommended)").
+  The tests tuned to the old fixture size are re-derived ("Yes, re-derive them (Recommended)").
+
+**What follows in code.** The engine runs `l3::validate_descriptor` first and rejects a refused blob
+as `AdmissionStatus::FailsValidation`. `admit_descriptor` returns `ParamEnumNotEnum` for a label on a
+declared non-ENUM param. Both use #160's `DescriptorRejected` path unchanged.
+
+**Proposed amendment (human-only edit, OPERATING-POLICY §2).** Append to protocol-l3 §4 "Host admission
+rules", under **Referential integrity**:
+
+> Before the referential-integrity pass, the host validates the descriptor as the streaming validator
+> does (required records, record shapes and ranges, uniqueness, UTF-8) and rejects one that fails. A
+> `PARAM_ENUM` must name a `PARAM` whose `kind` is ENUM; a label on a param of any other kind is
+> rejected like a dangling reference.
+
+**Claim label (CLAUDE.md rule 11).** The rulings are decisions. The behaviour is **demonstrated by**
+`tests/unit/test_core_descriptor_admission.cpp`: the #1257 engine case covers four invalid blobs, each
+REQUIREing the validator's refusal, and there are #1259 cases at both pass and engine level. The
+converted cases in `test_core_channel.cpp` (FR-012) and `test_core_discovery.cpp` (no MODEL_ID) show
+the two premises now reject. The claim that the missing-MODEL_ID and missing-SWITCHING fallbacks are
+unreachable for a cached blob is **by construction**: both records are required, and only a blob the
+validator accepts is cached.
+
+**Ruling:** human, 2026-12-21, in the session. **Amends:** none (the `docs/protocol-l3.md` §4 edit
+above is proposed, not made). **Supersedes:** none. **Related:** #1257, #1259, #1266, #160, #154,
+#110 F7(4), `docs/protocol-l3.md` §4, §4.1.
+
+---
+
+## 2026-12-22 — A module advertising `desc_len = 0` is no longer admissible (#1257, applying the 2026-12-21 ruling)
+
+**Context.** `core/core_engine.cpp`'s `on_identify()` carried a carve-out predating #1257: a module
+advertising `desc_len = 0` had its cache entry marked complete and attached on the IDENTIFY answer
+itself, with no READ_DESC and so no `l3::validate_descriptor`. The carve-out's comment read
+"protocol-l3 §4 does not require any record", which is not what §4.1 says: ten record types are
+`required: true` in `protocol/omgp-protocol.yaml`, and `l3::validate_descriptor` over zero bytes
+returns `MissingRequired`. The red-team and review passes on PR #1327 both found it.
+
+**What was decided, and by what.** Not a new ruling: the maintainer ruling of 2026-12-21 reads "the
+engine runs `l3::validate_descriptor` on **every** descriptor before admitting it", and an empty blob
+is a descriptor. Applying the existing ruling, rather than carving an exception out of it, is the
+safe default CLAUDE.md's working agreements ask for. `on_desc_chunk()`'s admission tail became
+`CoreEngine::finish_descriptor()`, the only site that sets `DescriptorCacheEntry::complete`; both
+completion paths call it, so a `desc_len = 0` module is now rejected `FailsValidation` like any other
+blob missing required records.
+
+**Consequence a human may want to rule on.** A module that serves no descriptor at all is now
+*never* usable: it reaches `DescriptorRejected`, draws no further trunk traffic, and only a
+re-attach clears it. If a conforming module is ever meant to be admissible with an empty descriptor,
+that is a protocol-l3 §4.1 change (the required set), not a host-side exception — raise it as an
+issue. **Recommended answer:** keep the rejection. §4.1's required set is what the host's channel,
+param and switching logic reads; a module carrying none of it has nothing the host can drive.
+
+**Claim label (CLAUDE.md rule 11).** "The validator runs on every descriptor" is **by construction
+from this repo's current contents** — one `complete = true` site, which validates first — a control,
+not a language guarantee. The behaviour is **demonstrated by** the named test
+`tests/unit/test_core_descriptor_admission.cpp` "#1257: a module advertising desc_len 0 is rejected
+FailsValidation …", and by the converted SECTION "an empty descriptor is rejected on arrival, never
+cached (#1257)" in `tests/unit/test_core_discovery.cpp`; both fail without the fix.
+`tests/scenarios/f7-descriptor-invalid.yaml` states the same outcome at rig level and is lint-only
+until F4's runner exists — **not evidence**.
+
+**Ruling:** none needed (application of the 2026-12-21 ruling); the consequence above is flagged for
+a human. **Amends:** none. **Supersedes:** none — it narrows the claim in the entry above, which is
+now true as written. **Related:** #1257, #1266, #160, `docs/protocol-l3.md` §4, §4.1,
+`protocol/omgp-protocol.yaml` tlv_types.

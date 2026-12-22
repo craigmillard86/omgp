@@ -41,6 +41,7 @@
 #include "link/link_types.hpp"
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
+#include "required_records.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -155,6 +156,10 @@ using Bk = omgp::core::CoreEngineTestSeam;
 
 namespace {
 
+// R-09: the max_len every engine READ_DESC asks for (core_engine.cpp's kDescChunkMax): the
+// l3 payload less the response's own u16 offset and u8 length.
+constexpr uint16_t kDescChunkMax = static_cast<uint16_t>(omgp::LIMIT_max_l3_payload - 3u);
+
 uint64_t byte_us() {
     return omgp::link::byte_time_us(omgp::TRUNK_bit_rate);
 }
@@ -268,6 +273,9 @@ Descriptor make_descriptor() {
                                           static_cast<uint8_t>(__builtin_strlen(name))}) ==
             omgp::l3::Status::Ok);
     REQUIRE(writer.add_model_id(omgp::l3::ModelIdRec{0x4321, 2, 3}) == omgp::l3::Status::Ok);
+    // #1257: the engine admits only a descriptor the streaming validator accepts, so the
+    // records this fixture does not care about are completed with §4.1's required set.
+    omgp_test::add_missing_required(writer, buf);
     Descriptor d;
     d.bytes.assign(buf, buf + writer.size());
     d.crc = omgp::l3::descriptor_crc(d.bytes.data(), d.bytes.size());
@@ -1086,7 +1094,19 @@ TEST_CASE("FR-028: a demoted backplane's modules lose their PLACE in a ring, not
     // Arrival order: the demoted node's operation is at the head.
     REQUIRE(Bk::param_at(rig.engine(), 0).node_id == demoted_node);
 
-    rig.run_until([&] { return Bk::param_queued(rig.engine()) < 2u; }, 20u);
+    // #1257: the demotion is HELD for the window, and checked still held after it. FR-028 clears a
+    // demotion on the target's first in-share transaction (set_demoted()), so a flag set once
+    // here lasted only until the demoted backplane's next status poll — this case used to be
+    // served before that poll by timing alone, and the larger fixture descriptor (protocol-l3
+    // §4.1's required records) moved the phase. Re-asserting it each step keeps the premise
+    // ('the head node sits behind a demoted backplane') true for the whole service window.
+    rig.run_until(
+        [&] {
+            Bk::backplane(rig.engine(), demoted_bp).demoted = true;
+            return Bk::param_queued(rig.engine()) < 2u;
+        },
+        20u);
+    REQUIRE(Bk::backplane(rig.engine(), demoted_bp).demoted);
     // After one is served, the one LEFT is the demoted node's — so the other went first.
     REQUIRE(Bk::param_queued(rig.engine()) == 1u);
     CHECK(Bk::param_at(rig.engine(), 0).node_id == demoted_node);
@@ -1293,7 +1313,19 @@ TEST_CASE("FR-028: the descriptor-chunk ring is deprioritised the same way as th
     REQUIRE(Bk::push_desc(rig.engine(), normal_node, 0));
 
     const size_t before = rig.transcript().count(omgp::OP_READ_DESC);
-    rig.run_until([&] { return rig.transcript().count(omgp::OP_READ_DESC) > before; }, 20u);
+    // #1257: the demotion is HELD for the window, and checked still held after it. FR-028 clears a
+    // demotion on the target's first in-share transaction (set_demoted()), so a flag set once
+    // here lasted only until the demoted backplane's next status poll — this case used to be
+    // served before that poll by timing alone, and the larger fixture descriptor (protocol-l3
+    // §4.1's required records) moved the phase. Re-asserting it each step keeps the premise
+    // ('the head node sits behind a demoted backplane') true for the whole service window.
+    rig.run_until(
+        [&] {
+            Bk::backplane(rig.engine(), demoted_bp).demoted = true;
+            return rig.transcript().count(omgp::OP_READ_DESC) > before;
+        },
+        20u);
+    REQUIRE(Bk::backplane(rig.engine(), demoted_bp).demoted);
 
     // The first READ_DESC issued after the demotion went to the node that is NOT demoted.
     uint8_t first_node = 0;
@@ -2138,7 +2170,12 @@ TEST_CASE("FR-027/data-model.md §9: a descriptor chunk DEBITS the shared budget
     const std::vector<uint8_t> ids = rig.discovered_ids();
     const uint8_t target = ids[0];
     Bk::node(rig.engine(), target).discovery = DiscoveryState::ReadingDescriptor;
-    REQUIRE(Bk::push_desc(rig.engine(), target, 0));
+    // #1257: the SECOND chunk, not the first. With protocol-l3 §4.1's required records the fixture
+    // descriptor runs past one R-09 chunk, so the chunk at offset 0 is now a full kDescChunkMax
+    // bytes and costs more than what the superframe has left at issue — the debit then saturates
+    // at zero and stops being "exactly its own cost". The tail chunk is short, as the whole
+    // descriptor used to be; the precondition below makes the fit checked, not assumed.
+    REQUIRE(Bk::push_desc(rig.engine(), target, kDescChunkMax));
 
     const size_t before = rig.transcript().count(omgp::OP_READ_DESC);
     rig.run_until([&] { return rig.transcript().count(omgp::OP_READ_DESC) > before; }, 8u);
@@ -2161,7 +2198,10 @@ TEST_CASE("FR-027/data-model.md §9: a descriptor chunk DEBITS the shared budget
 
     const uint64_t after = Bk::budget(rig.engine()).remaining_us;
     const uint64_t measured = Bk::node(rig.engine(), target).last_measured_duration_us;
-    CHECK(measured > 0u);    // the answer really did take wire time, so a debit is owed at all
+    CHECK(measured > 0u); // the answer really did take wire time, so a debit is owed at all
+    // The budget could pay this chunk in full, so an exact debit is observable at all (a cost
+    // above what was left would floor `after` at zero; that is the first-item exception's case).
+    REQUIRE(measured <= at_issue);
     CHECK(after < at_issue); // it paid, rather than riding free
     // By EXACTLY its own measured cost — FR-027's correction to R-11's worst-case seed, and the
     // same quantity the admission test above spends. A debit of some other amount (a constant, or

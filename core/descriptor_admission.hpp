@@ -27,10 +27,20 @@ enum class AdmissionStatus : uint8_t {
     // protocol-l3 §4.1 record 0x20: a PARAM whose scope is neither 0xFF (module-scoped) nor the
     // index of a declared CHANNEL (0x10) record.
     DanglingParamScope,
+    // protocol-l3 §4.1 record 0x21, "for enum params": a PARAM_ENUM whose param_id names a declared
+    // PARAM whose kind is not ENUM (#1259, maintainer ruling 2026-12-21: reject).
+    ParamEnumNotEnum,
+    // The blob fails l3::validate_descriptor (#1257, maintainer ruling 2026-12-21: the engine
+    // validates before admitting). Set by the ENGINE, never by admit_descriptor(), whose scope
+    // stays referential integrity only.
+    FailsValidation,
 };
 
 // Runs the referential-integrity pass over `blob[0..len)`. Returns the verdict for the FIRST
 // offending record in blob order (a PARAM_ENUM or a PARAM), or Ok when every reference resolves.
+// A PARAM_ENUM must name a declared PARAM whose kind is ENUM (#1259): DanglingParamEnum when no
+// PARAM declares it, ParamEnumNotEnum when one does with another kind. Never FailsValidation:
+// that verdict is the engine's, from l3::validate_descriptor (#1257).
 //
 // Order-independent: a reference may precede the record it names (the pass collects every
 // declaration before it checks any reference). Unknown TLV types are skipped by length

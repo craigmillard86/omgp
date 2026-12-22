@@ -288,8 +288,10 @@ TEST_CASE("#160: module scope 0xFF resolves with or without a CHANNEL of that in
 
 TEST_CASE("#160: the edges of the u8 key space resolve — param_id 0 and 255, channel index 0 and "
           "254") {
-    CHECK(admit(blob_of({channel(0), channel(0xFE), param(0, 0), param(0xFF, 0xFE),
-                         param_enum(0, 0), param_enum(0xFF, 0)})) == AdmissionStatus::Ok);
+    // #1259: a labelled param is an ENUM param, so both are declared ENUM.
+    CHECK(admit(blob_of({channel(0), channel(0xFE), param(0, 0, kKindEnum),
+                         param(0xFF, 0xFE, kKindEnum), param_enum(0, 0), param_enum(0xFF, 0)})) ==
+          AdmissionStatus::Ok);
     // ...and only when declared: drop each declaration in turn and the reference dangles.
     CHECK(admit(blob_of({channel(0), param(0, 0), param_enum(0xFF, 0)})) ==
           AdmissionStatus::DanglingParamEnum);
@@ -358,6 +360,54 @@ TEST_CASE("#160 rule 7: unknown TLV types interleaved with the referenced record
         INFO(c.name);
         CHECK(admit(blob_of(c.tail)) == c.want);
         CHECK(admit(blob_of(interleave_unknown(c.tail))) == c.want);
+    }
+}
+
+// =================================================================================================
+// #1259 (maintainer ruling 2026-12-21): PARAM_ENUM labels an ENUM param, nothing else
+// =================================================================================================
+
+TEST_CASE("#1259: a PARAM_ENUM labelling a declared PARAM whose kind is not ENUM is rejected "
+          "ParamEnumNotEnum — every non-ENUM kind") {
+    // protocol-l3 §4.1 record 0x21 is "for enum params"; the ruling makes a label on any other
+    // kind a rejection, like a dangling reference.
+    for (uint8_t kind : {omgp::KIND_CONTINUOUS, omgp::KIND_TOGGLE, omgp::KIND_MOMENTARY,
+                         omgp::KIND_TRIGGER, omgp::KIND_READONLY}) {
+        INFO("kind " << static_cast<int>(kind));
+        CHECK(admit(blob_of({channel(0), param(1, 0, kind), param_enum(1, 0)})) ==
+              AdmissionStatus::ParamEnumNotEnum);
+    }
+    CHECK(admit(blob_of({channel(0), param(1, 0, omgp::KIND_ENUM), param_enum(1, 0)})) ==
+          AdmissionStatus::Ok);
+}
+
+TEST_CASE("#1259: the kind check is order-independent and names the first offender in blob order") {
+    // The label before its PARAM: still checked against the PARAM's kind (a second pass).
+    CHECK(admit(blob_of({channel(0), param_enum(1, 0), param(1, 0, kKindContinuous)})) ==
+          AdmissionStatus::ParamEnumNotEnum);
+    CHECK(admit(blob_of({channel(0), param_enum(1, 0), param(1, 0, kKindEnum)})) ==
+          AdmissionStatus::Ok);
+    // Two offenders: the verdict is the one met first.
+    CHECK(admit(blob_of({channel(0), param(1, 0), param_enum(1, 0), param_enum(9, 0)})) ==
+          AdmissionStatus::ParamEnumNotEnum);
+    CHECK(admit(blob_of({channel(0), param(1, 0), param_enum(9, 0), param_enum(1, 0)})) ==
+          AdmissionStatus::DanglingParamEnum);
+    // Unlabelled non-ENUM params are untouched: the honest descriptor has two.
+    CHECK(admit(blob_of(honest_tail())) == AdmissionStatus::Ok);
+    CHECK(admit(blob_of(
+              interleave_unknown({channel(0), param(1, 0, kKindContinuous), param_enum(1, 0)}))) ==
+          AdmissionStatus::ParamEnumNotEnum);
+}
+
+TEST_CASE("#1259/#1257: the two new statuses are distinct from each other and from the others") {
+    const AdmissionStatus all[] = {AdmissionStatus::Ok, AdmissionStatus::DanglingParamEnum,
+                                   AdmissionStatus::DanglingParamScope,
+                                   AdmissionStatus::ParamEnumNotEnum,
+                                   AdmissionStatus::FailsValidation};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; ++i) {
+        for (size_t j = i + 1; j < sizeof all / sizeof all[0]; ++j) {
+            CHECK(all[i] != all[j]);
+        }
     }
 }
 
@@ -465,7 +515,10 @@ TEST_CASE("#160: the cap — a descriptor at limits.max_channels / max_params di
     std::vector<Rec> params = {channel(0)};
     for (unsigned i = 0; i < omgp::LIMIT_max_params; ++i) {
         // Unnamed: the minimum 7-byte PARAM (protocol-l3 §4.1), so 256 of them fit in 2048 bytes.
-        params.push_back(param(static_cast<uint8_t>(i), kModuleScope, kKindContinuous, ""));
+        // #1259: the two labelled below (0 and 0xFF) are ENUM params; the rest CONTINUOUS.
+        const bool labelled = i == 0u || i == 0xFFu;
+        params.push_back(param(static_cast<uint8_t>(i), kModuleScope,
+                               labelled ? kKindEnum : kKindContinuous, ""));
     }
     params.push_back(param_enum(0, 0));
     params.push_back(param_enum(0xFF, 0));
@@ -919,4 +972,135 @@ TEST_CASE("#160 rule 5: reaching the rejected state, and its report, allocate no
     });
     // The guard would pass vacuously if nothing had happened.
     CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+}
+
+// =================================================================================================
+// #1257 (maintainer ruling 2026-12-21): the engine admits only what l3::validate_descriptor accepts
+// =================================================================================================
+
+namespace {
+
+// A CRC-correct blob that the STREAMING validator refuses, built by hand (serialise(), not
+// blob_of(), which REQUIREs acceptance). Each case asserts its own premise: the validator's
+// verdict.
+struct InvalidCase {
+    const char* name;
+    std::vector<uint8_t> blob;
+};
+
+std::vector<InvalidCase> invalid_cases() {
+    std::vector<InvalidCase> out;
+    {
+        // A required record missing (protocol-l3 §4.1: POWER_LV).
+        std::vector<Rec> r = required_base();
+        r.pop_back(); // required_base() ends with POWER_LV
+        const std::vector<Rec> tail = honest_tail();
+        r.insert(r.end(), tail.begin(), tail.end());
+        out.push_back({"no POWER_LV", serialise(r)});
+    }
+    {
+        // #1266: a malformed PARAM_ENUM (1 byte; the shortest legal one is 2 plus a label) naming
+        // an undeclared param. The referential pass cannot decode it, so it used to slip through.
+        std::vector<Rec> r = required_base();
+        const std::vector<Rec> tail = honest_tail();
+        r.insert(r.end(), tail.begin(), tail.end());
+        r.push_back(Rec{omgp::TLV_PARAM_ENUM, {9}});
+        out.push_back({"#1266 malformed PARAM_ENUM", serialise(r)});
+    }
+    {
+        // A duplicate PARAM.param_id.
+        std::vector<Rec> r = required_base();
+        std::vector<Rec> tail = honest_tail();
+        tail.push_back(param(2, 0));
+        r.insert(r.end(), tail.begin(), tail.end());
+        out.push_back({"duplicate param_id", serialise(r)});
+    }
+    {
+        // NAME that is not UTF-8.
+        std::vector<Rec> r = required_base();
+        for (Rec& rec : r) {
+            if (rec.type == omgp::TLV_NAME) {
+                rec.value = {0xFF, 0xFE};
+            }
+        }
+        const std::vector<Rec> tail = honest_tail();
+        r.insert(r.end(), tail.begin(), tail.end());
+        out.push_back({"NAME not UTF-8", serialise(r)});
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("#1257: a CRC-correct descriptor the streaming validator refuses is rejected, reported "
+          "once as FailsValidation, never cached and never Discovered") {
+    for (const InvalidCase& c : invalid_cases()) {
+        INFO(c.name);
+        omgp::l3::DescriptorReport report{};
+        REQUIRE(omgp::l3::validate_descriptor(c.blob.data(), c.blob.size(), report) !=
+                omgp::l3::Status::Ok);
+        const Served d = served(c.blob);
+        Rig rig;
+        rig.install(kBp, slot_script(0x01u, d));
+        run_to_rejection(rig);
+        CHECK(rejected(rig, kNode));
+        CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+        CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+              AdmissionStatus::FailsValidation);
+        CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+        CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+        CHECK(Bk::node(rig.engine(), kNode).descriptor == nullptr);
+        CHECK(rig.engine().set_param(kNode, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+        rig.run_superframes(50u);
+        CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, kNode) == 0u);
+        CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    }
+}
+
+TEST_CASE("#1257: a module advertising desc_len 0 is rejected FailsValidation — an empty blob "
+          "carries none of protocol-l3 §4.1's required records, and no READ_DESC is issued") {
+    // The one admission path that reads no chunk at all (on_identify()'s desc_len == 0 arm). The
+    // ruling is "every descriptor", so this blob is disposed of exactly as the four above.
+    // Premise: the streaming validator refuses zero bytes.
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) != omgp::l3::Status::Ok);
+    REQUIRE(report.status == omgp::l3::Status::MissingRequired);
+
+    // l3::descriptor_crc over zero bytes is defined, so the IDENTIFY answer is CRC-correct: the
+    // rejection is about content, as for every other case here.
+    const Served d = served(std::vector<uint8_t>{});
+    REQUIRE(d.bytes.empty());
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::FailsValidation);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    // Nothing to read: the verdict is reached on the IDENTIFY answer itself.
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == 0u);
+    // Never cached — so no later cache hit can hand this blob to a node, and the MODEL_ID and
+    // SWITCHING fallbacks stay out of reach of a cached entry.
+    CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+    CHECK(Bk::node(rig.engine(), kNode).descriptor == nullptr);
+    CHECK(rig.engine().select_channel(kNode, 1) == CoreStatus::NotDiscovered);
+    CHECK(rig.engine().set_param(kNode, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+    rig.run_superframes(50u);
+    CHECK(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, kNode) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, kNode) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+}
+
+TEST_CASE("#1259: a module whose PARAM_ENUM labels a non-ENUM param is rejected by the engine, "
+          "naming ParamEnumNotEnum") {
+    const Served d = served(blob_of({channel(0), param(1, 0, kKindContinuous), param_enum(1, 0)}));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::ParamEnumNotEnum);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
 }

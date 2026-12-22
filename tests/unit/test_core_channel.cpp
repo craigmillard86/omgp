@@ -45,6 +45,7 @@
 #include "link/link_types.hpp"
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
+#include "required_records.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -229,6 +230,17 @@ struct Transcript {
         FAIL("no transcript line for that opcode and node");
         return 0;
     }
+    // The transcript position at which `opcode` first went out for `node_id`: wire ORDER, finer
+    // than superframe_of() when the budget lets two requests share one superframe (FR-004).
+    size_t index_of(uint8_t opcode, uint8_t node_id) const {
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].entry.opcode == opcode && lines[i].entry.node_id == node_id) {
+                return i;
+            }
+        }
+        FAIL("no transcript line for that opcode and node");
+        return 0;
+    }
     uint32_t last_superframe() const {
         return lines.empty() ? 0u : lines.back().entry.superframe;
     }
@@ -336,6 +348,9 @@ Descriptor make_descriptor(uint16_t settle_ms, bool with_switching = true) {
         REQUIRE(writer.add_switching(omgp::l3::SwitchingRec{0x01, settle_ms}) ==
                 omgp::l3::Status::Ok);
     }
+    // #1257: the engine admits only a descriptor the streaming validator accepts, so the
+    // records this fixture does not care about are completed with §4.1's required set.
+    omgp_test::add_missing_required(writer, buf, with_switching ? 0 : omgp::TLV_SWITCHING);
     Descriptor d;
     d.bytes.assign(buf, buf + writer.size());
     d.crc = omgp::l3::descriptor_crc(d.bytes.data(), d.bytes.size());
@@ -1025,7 +1040,14 @@ TEST_CASE("FR-028: a demoted node's queued switch loses its PLACE in the channel
     // exists to avoid — rotate_past_demoted()'s own note.)
     rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 2u; }, 20u);
     REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, demoted) == 1u);
-    REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, healthy) <
+    // Behind it ON THE WIRE. #1257: this compared superframes strictly, which held only because
+    // the budget used to admit one of the two per superframe. FR-004 lets the ring serve several in
+    // one superframe when they fit; with the fixture now carrying protocol-l3 §4.1's required
+    // records, the demoted node's last measured transaction (a READ_DESC chunk) changed and both
+    // fit in one. Transcript order is the property FR-028 states; never-earlier superframe stays.
+    REQUIRE(rig.transcript().index_of(omgp::OP_SELECT_CHANNEL, healthy) <
+            rig.transcript().index_of(omgp::OP_SELECT_CHANNEL, demoted));
+    REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, healthy) <=
             rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, demoted));
 }
 
@@ -1313,21 +1335,24 @@ TEST_CASE("FR-012: settle_ms at the descriptor's own maximum is a REACHABLE dead
     REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
 }
 
-TEST_CASE("FR-012: a descriptor with no SWITCHING record declares no switching time, so its "
-          "switch times out at the next superframe rather than never") {
-    // protocol-l3 §4.1 makes SWITCHING required, so this is a module the validator would reject;
-    // the engine must still not hold a switch for it for ever. Stated, not inferred: the absence
-    // is read as settle_ms 0, the same answer as a declared 0.
+TEST_CASE("FR-012 / #1257: a descriptor with no SWITCHING record is rejected at admission, so "
+          "no switch is ever sent to it") {
+    // protocol-l3 §4.1 makes SWITCHING required. Before #1257 the engine admitted such a
+    // descriptor and read the absence as settle_ms 0; since the maintainer ruling of 2026-12-21 it
+    // runs l3::validate_descriptor before admitting, so this module never reaches Discovered.
+    // Converted from the earlier "times out at the next superframe" case on that ruling.
     Rig rig(0, /*with_switching=*/false);
-    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
-    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
-    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 1u; }, 20u);
-    // Sent, then timed out at the next superframe — the same disposition as a DECLARED 0, down to
-    // the deadline being the issuance instant itself.
-    REQUIRE(Bk::node(rig.engine(), id).switch_deadline_us == rig.issued_at(id));
-    (void)rig.run_until_delivered(LifecycleKind::ChannelSwitchTimedOut, timeout_slack_us());
-    REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
-    REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, id) == 1u);
+    rig.install(kBp, kNeverSettles, 0);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeDescriptorRejected) >= 1u; },
+                  400u);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    REQUIRE(rig.discovered_ids().empty());
+    const uint8_t id = rig.recorder().first(LifecycleKind::NodeDescriptorRejected).ev.node_id;
+    REQUIRE(rig.engine().discovery_state(id) == DiscoveryState::DescriptorRejected);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::NotDiscovered);
+    rig.run_for(timeout_slack_us());
+    REQUIRE(rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 0u);
+    REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
 }
 
 TEST_CASE("FR-013: the settle-timeout sweep covers the WHOLE module address window, and fires AT "

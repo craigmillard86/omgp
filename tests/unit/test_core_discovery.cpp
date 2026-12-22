@@ -63,6 +63,7 @@
 #include "link/link_types.hpp"
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
+#include "required_records.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -373,6 +374,9 @@ Descriptor make_descriptor(uint16_t vendor, uint16_t hw_rev, uint16_t fw_rev, ui
     // length, so it is the honest way to make a descriptor a chosen number of bytes long
     // without inventing values for records whose ranges the codecs police. One record is
     // `u8 type, u8 len, u8[len]`, so padding to an exact total costs 2 bytes of head per record.
+    // #1257: the engine admits only a descriptor the streaming validator accepts, so the
+    // records this fixture does not care about are completed with §4.1's required set.
+    omgp_test::add_missing_required(writer, buf);
     REQUIRE(total_len >= writer.size() + 2u);
     size_t remaining = total_len - writer.size();
     const std::vector<uint8_t> pad(remaining, 0xA5);
@@ -1003,9 +1007,14 @@ namespace {
 // ERR_UNKNOWN_TARGET for its one slot, for ever (see this file's header note 1).
 struct FourBackplanes {
     Descriptor a = make_descriptor(0x2001, 1, 1, omgp::MODULE_TYPE_CODES[0], 2u * kDescChunkMax);
-    Descriptor b = make_descriptor(0x2002, 1, 2, omgp::MODULE_TYPE_CODES[1], kDescChunkMax);
-    Descriptor c = make_descriptor(0x2003, 2, 1, omgp::MODULE_TYPE_CODES[2], kDescChunkMax + 7);
-    Descriptor d = make_descriptor(0x2004, 2, 2, omgp::MODULE_TYPE_CODES[3], kDescChunkMax - 5);
+    // #1257: b, c and d were one chunk shorter (kDescChunkMax, + 7, - 5) before every fixture
+    // carried protocol-l3 §4.1's required records, which do not fit in one chunk. One chunk is
+    // added to each, so the mix (an exact multiple, one past a multiple, one short of one) is kept.
+    Descriptor b = make_descriptor(0x2002, 1, 2, omgp::MODULE_TYPE_CODES[1], 2u * kDescChunkMax);
+    Descriptor c =
+        make_descriptor(0x2003, 2, 1, omgp::MODULE_TYPE_CODES[2], 2u * kDescChunkMax + 7u);
+    Descriptor d =
+        make_descriptor(0x2004, 2, 2, omgp::MODULE_TYPE_CODES[3], 2u * kDescChunkMax - 5u);
 
     void install(Rig& rig, bool unanswering) const {
         rig.install(
@@ -1163,7 +1172,8 @@ TEST_CASE("AS4: a backplane attached after cold boot is enrolled within 15 super
 
 TEST_CASE("FR-021: NodeDiscovered and NodeRemoved are observed only through drain_callbacks() "
           "[discovery][us1]") {
-    Descriptor desc = make_descriptor(0x4001, 1, 1, omgp::MODULE_TYPE_CODES[0], kDescChunkMax + 3u);
+    Descriptor desc = make_descriptor(0x4001, 1, 1, omgp::MODULE_TYPE_CODES[0],
+                                      2u * kDescChunkMax + 3u); // #1257: was kDescChunkMax + 3
     const BackplaneScript bp{0x01, 2, 0b11u, omgp::MODULE_TYPE_CODES[0], &desc, false, false};
     Rig rig;
     rig.install(bp);
@@ -1217,7 +1227,8 @@ omgp::l3::BpSlotMapResp raw_slot_map(uint8_t slot_count, const uint8_t* occupied
 TEST_CASE("rule 7: a slot map over LIMIT_bp_slot_map_max_slots, or with bits set past its own "
           "slot_count, leaves the engine running and every other slot unaffected "
           "[discovery][us1][robustness]") {
-    Descriptor desc = make_descriptor(0x5001, 1, 1, omgp::MODULE_TYPE_CODES[0], kDescChunkMax + 3u);
+    Descriptor desc = make_descriptor(0x5001, 1, 1, omgp::MODULE_TYPE_CODES[0],
+                                      2u * kDescChunkMax + 3u); // #1257: was kDescChunkMax + 3
     const BackplaneScript bp{0x01, 2, 0b11u, omgp::MODULE_TYPE_CODES[0], &desc, false, false};
     Rig rig;
     rig.install(bp);
@@ -2783,13 +2794,19 @@ TEST_CASE("on_identify: what an IdentifyResp teaches the node, and what each ref
         REQUIRE(n->module_type == 0x06);
         REQUIRE(Bk::desc_queue_size(engine) == 0u);
     }
-    SECTION("an empty descriptor is complete on arrival") {
+    SECTION("an empty descriptor is rejected on arrival, never cached (#1257)") {
+        // Converted from "an empty descriptor is complete on arrival" on the maintainer ruling of
+        // 2026-12-21: the engine runs l3::validate_descriptor on EVERY descriptor before admitting
+        // it, and zero bytes carry none of protocol-l3 §4.1's required records. Premise asserted,
+        // not assumed.
+        omgp::l3::DescriptorReport report{};
+        REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) != omgp::l3::Status::Ok);
         NodeRecord* n = fresh_node();
         answer.set_identify(id, 0x07, 0, omgp::l3::descriptor_crc(nullptr, 0));
         Bk::on_identify(engine, answer.ev, 10);
-        REQUIRE(n->discovery == DiscoveryState::Discovered);
-        REQUIRE(n->descriptor != nullptr);
-        REQUIRE(n->descriptor->complete);
+        REQUIRE(n->discovery == DiscoveryState::DescriptorRejected);
+        REQUIRE(n->descriptor == nullptr);
+        REQUIRE(Bk::find(engine, 0x07, 0, omgp::l3::descriptor_crc(nullptr, 0)) == nullptr);
         REQUIRE(Bk::desc_queue_size(engine) == 0u);
     }
     SECTION("a full chunk ring returns the claimed entry and the node to Identifying") {
@@ -3186,12 +3203,21 @@ TEST_CASE("status poll phase: a poll that is issued is marked polled, so a SUSPE
     REQUIRE(Bk::health(engine).poll_due(0x02, now));
 }
 
-TEST_CASE("descriptor read: an unrecognised record is skipped by length and the read still "
-          "completes with no MODEL_ID [discovery][mutation]") {
+TEST_CASE(
+    "descriptor read #1257: a CRC-correct blob holding only an unrecognised record (so no "
+    "MODEL_ID, nor any other required record) is rejected, not cached [discovery][mutation]") {
+    // Converted on the maintainer ruling of 2026-12-21 (#1257): the engine runs
+    // l3::validate_descriptor before admitting, and this blob fails its required-record check.
+    // Before the ruling the same bytes completed and attached with zero MODEL_ID keys. The
+    // unknown record itself is still skipped by length (protocol-l3 §4, CLAUDE.md rule 7) — that
+    // is what the validator does with it — so what rejects the blob is what is MISSING.
     const uint8_t id = omgp::ADDR_module_min + 4u;
     Descriptor desc;
     desc.bytes = {0xF0, 2, 0xA5, 0xA5};
     desc.crc = omgp::l3::descriptor_crc(desc.bytes.data(), desc.bytes.size());
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(desc.bytes.data(), desc.bytes.size(), report) ==
+            omgp::l3::Status::MissingRequired);
     Rig rig;
     CoreEngine& engine = rig.engine();
     DescriptorCacheEntry& entry = start_read(engine, id, desc, 0x09);
@@ -3201,12 +3227,10 @@ TEST_CASE("descriptor read: an unrecognised record is skipped by length and the 
 
     Bk::deliver_desc_chunk(engine, answer.ev, 10);
 
-    REQUIRE(entry.complete);
-    REQUIRE(entry.model_vendor == 0);
-    REQUIRE(entry.model_hw_rev == 0);
-    REQUIRE(entry.model_fw_rev == 0);
-    REQUIRE(Bk::node(engine, id).discovery == DiscoveryState::Discovered);
-    REQUIRE(Bk::node(engine, id).descriptor == &entry);
+    REQUIRE_FALSE(entry.complete);
+    REQUIRE_FALSE(entry.in_use);
+    REQUIRE(Bk::node(engine, id).discovery == DiscoveryState::DescriptorRejected);
+    REQUIRE(Bk::node(engine, id).descriptor == nullptr);
 }
 
 TEST_CASE("issue_demand: a queued chunk is issued for its own node at its own offset, and with a "

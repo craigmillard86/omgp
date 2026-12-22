@@ -2365,10 +2365,15 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
         return;
     }
     if (resp.desc_len == 0) {
-        // A module with an empty descriptor: complete on arrival, nothing to read (protocol-l3
-        // §4 does not require any record, and l3::descriptor_crc over zero bytes is defined).
-        entry->complete = true;
-        attach_descriptor(*entry);
+        // A module with an empty descriptor: nothing to read, so the read is finished on arrival.
+        // #1257 (maintainer ruling 2026-12-21) makes this an ADMISSION, not a shortcut past one:
+        // it goes through finish_descriptor() like a blob read chunk by chunk, so the validator
+        // runs on every descriptor. Zero bytes carry none of protocol-l3 §4.1's required records,
+        // so the verdict is always FailsValidation — stated here rather than short-circuited, so
+        // the one admission rule lives in one place. No content CRC is compared on this arm: that
+        // comparison lives in on_desc_chunk(), above its finish_descriptor() call, and no chunk is
+        // ever read here. The arm reaches the same verdict either way.
+        finish_descriptor(*entry);
         return;
     }
     DescChunkItem first{};
@@ -2506,10 +2511,16 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         node.discovery = DiscoveryState::Identifying;
         return;
     }
+    finish_descriptor(*entry);
+}
+
+void CoreEngine::finish_descriptor(DescriptorCacheEntry& entry) {
     // data-model.md §5: the cache key's MODEL_ID triple is only knowable now, from the blob's
-    // own MODEL_ID record (protocol-l3 §4.1). A descriptor without one keeps the zeroes: §4's
-    // unknown-record rule is skip-by-length, and a missing record is not a parse failure here.
-    l3::RecordCursor cursor(entry->blob, entry->len);
+    // own MODEL_ID record (protocol-l3 §4.1). A descriptor without one keeps the zeroes — but since
+    // #1257 such a descriptor is rejected below (MODEL_ID is required, and this is the ONLY place
+    // an entry is marked complete), so the zeroes never reach a cached entry; the fallback stays as
+    // the defensive answer rather than a reachable path.
+    l3::RecordCursor cursor(entry.blob, entry.len);
     l3::RecordView view{};
     while (!cursor.at_end() && cursor.next(view) == l3::Status::Ok) {
         if (view.type != TLV_MODEL_ID) {
@@ -2517,26 +2528,39 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         }
         l3::ModelIdRec model{};
         if (l3::decode_model_id(view, model) == l3::Status::Ok) {
-            entry->model_vendor = model.vendor_model;
-            entry->model_hw_rev = model.hw_rev;
-            entry->model_fw_rev = model.fw_rev;
+            entry.model_vendor = model.vendor_model;
+            entry.model_hw_rev = model.hw_rev;
+            entry.model_fw_rev = model.fw_rev;
         }
         break;
     }
     // protocol-l3 §4 "Referential integrity" (#110 F7(4), #160): "Before admitting a descriptor
     // the host runs a second pass over it and rejects one in which a PARAM_ENUM names a param_id
     // no PARAM declares, or a PARAM is scoped to a channel no CHANNEL.index declares." Run here,
-    // on the one path that completes a fresh read, and BEFORE the entry is marked complete — so a
-    // rejected descriptor never becomes a cache entry, and a later cache hit (on_identify(),
-    // resume_desc_read()) can only ever hand a node a descriptor that passed. The desc_len == 0
-    // path in on_identify() skips it: zero bytes hold no reference, so the pass would return Ok.
-    const AdmissionStatus verdict = admit_descriptor(entry->blob, entry->len);
-    if (verdict != AdmissionStatus::Ok) {
-        reject_descriptor(*entry, verdict);
+    // BEFORE the entry is marked complete — so a rejected descriptor never becomes a cache entry,
+    // and a later cache hit (on_identify(), resume_desc_read()) can only ever hand a node a
+    // descriptor that passed.
+    //
+    // #1257 (maintainer ruling 2026-12-21): the streaming validator runs FIRST, on EVERY
+    // descriptor. A CRC-correct blob can still be malformed — a missing required record, a
+    // duplicate key, bad UTF-8, an out-of-range field, or a record too short to decode (which the
+    // pass below cannot see, so a malformed PARAM_ENUM would otherwise carry a dangling id straight
+    // past it: #1266). Such a blob is rejected the same way as a dangling reference, under its own
+    // verdict. "Every descriptor" is why this function exists: both completion paths —
+    // on_desc_chunk()'s last chunk and on_identify()'s desc_len == 0 arm — come through here, so
+    // there is exactly one site that sets `complete` and exactly one admission rule.
+    l3::DescriptorReport report{};
+    if (l3::validate_descriptor(entry.blob, entry.len, report) != l3::Status::Ok) {
+        reject_descriptor(entry, AdmissionStatus::FailsValidation);
         return;
     }
-    entry->complete = true;
-    attach_descriptor(*entry);
+    const AdmissionStatus verdict = admit_descriptor(entry.blob, entry.len);
+    if (verdict != AdmissionStatus::Ok) {
+        reject_descriptor(entry, verdict);
+        return;
+    }
+    entry.complete = true;
+    attach_descriptor(entry);
 }
 
 void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict) {
@@ -3364,6 +3388,10 @@ uint16_t CoreEngine::descriptor_settle_ms(const NodeRecord& node) const {
             continue;
         }
         l3::SwitchingRec rec{};
+        // A cached blob passed l3::validate_descriptor (#1257), which requires a decodable
+        // SWITCHING record, so the `return 0` fallbacks below are defensive, not reachable paths.
+        // A CONTROL on this repo's contents, not a language guarantee: finish_descriptor() is the
+        // only site that sets DescriptorCacheEntry::complete and it validates first.
         if (l3::decode_switching(view, rec) == l3::Status::Ok) {
             // l3/l3_descriptor.cpp already refuses a settle_ms above
             // LIMIT_switching_settle_ms_max at validate/decode time, so the value handed back here

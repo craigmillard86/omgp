@@ -60,6 +60,19 @@ reported once (`NodeDescriptorRejected`, §7). The entry is freed, never cached,
 reads and checks the descriptor again. As with `DescriptorUnreadable`, nothing further is sent
 to the node until the slot is vacated and re-occupied; only the cause differs.
 
+*(Amended 2026-12-22, #1257 and #1259; maintainer rulings 2026-12-21 in `docs/OPEN-QUESTIONS.md`.)*
+Two more causes enter the same state through the same path. (1) Before the referential-integrity
+pass, the engine runs `l3::validate_descriptor`; a blob it refuses (a missing required record, a
+duplicate key, invalid UTF-8, an out-of-range field, a record too short to decode) is rejected as
+`FailsValidation`. (2) A `PARAM_ENUM` naming a declared `PARAM` whose `kind` is not ENUM is
+rejected as `ParamEnumNotEnum`.
+
+Both run in `CoreEngine::finish_descriptor()`, the only site that marks a cache entry complete. A
+module advertising `desc_len = 0` reaches it from `on_identify()` without a single READ_DESC and is
+rejected `FailsValidation` there, since zero bytes carry none of protocol-l3 §4.1's required
+records: the ruling is "every descriptor", so there is no empty-descriptor exception (#1257,
+`docs/OPEN-QUESTIONS.md` 2026-12-22).
+
 ## 3. Node record (module)
 
 Fixed table, `LIMIT_max_nodes` entries, indexed by `node_id - ADDR_module_min` (R-05):
@@ -286,7 +299,9 @@ struct LifecycleEvent {
     bool demoted_is_backplane = false;  // Demoted/DemotionCleared: node_id names a module, or
                                          // (this true) a backplane whose MODULES were demoted
     AdmissionStatus rejected_status = AdmissionStatus::Ok;  // NodeDescriptorRejected: which
-                                         // reference dangled (never Ok on that kind; #160)
+                                         // reference dangled (never Ok on that kind; #160), a
+                                         // label on a non-ENUM param (#1259), or the streaming
+                                         // validator's refusal, FailsValidation (#1257)
 };
 ```
 
