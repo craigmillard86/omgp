@@ -13,6 +13,7 @@
 #pragma once
 
 #include "descriptor_admission.hpp"
+#include "l3/l3_types.hpp"
 #include "omgp_protocol.h"
 
 #include <cstddef>
@@ -762,6 +763,17 @@ struct LifecycleEvent {
     // Meaningless for every other kind. data-model.md §7 lists it (#160, 2026-12-21); it was
     // added with NodeDescriptorRejected, as `slot` and `refused_error` were added with theirs.
     AdmissionStatus rejected_status = AdmissionStatus::Ok;
+    // NodeDescriptorRejected with rejected_status == FailsValidation ONLY (#1331): the streaming
+    // validator's own l3::DescriptorReport — its status, the offending record type and that
+    // record's byte offset in the blob (protocol-l3 §4.1; data-model.md §7) — so a module that
+    // never appears can be diagnosed from the callback alone. Every other kind and every other
+    // verdict carries the "no detail" values below. Two shapes come straight from
+    // l3_descriptor.cpp and are reported as they are, not reinterpreted: for MissingRequired the
+    // type is the required record that is ABSENT and the offset is the blob length; for
+    // BlobTooLarge both are 0.
+    l3::Status rejected_l3_status = l3::Status::Ok;
+    uint8_t rejected_record_type = 0;
+    uint16_t rejected_offset = 0;
 };
 
 // --- §8a Pending-delivery element ----------------------------------------------------------
