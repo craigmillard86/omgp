@@ -16,9 +16,16 @@
 // (which is where they were first written, commit aaa4b89):
 //   * tools/mutate.sh dispatches its mutation ORACLE by test binary, and runs the binaries whose
 //     test source the diff ADDS first, "because new source lines needed an oracle" (its own
-//     comment). The classifier table below is by construction the oracle for every mutant on
-//     classify_module_answer()'s new lines — it asserts one verdict per allocated ERROR code — so
-//     it is the binary the gate should reach first and cheapest.
+//     comment). The classifier tables below assert one verdict per (TxKind, allocated ERROR code)
+//     pair — classify_module_answer()'s whole input space for a well-formed ERROR answer — so any
+//     change to WHICH codes the allowlist holds, or to whether it consults the request kind at
+//     all, fails a row. That makes this the binary the gate should reach first and cheapest for
+//     those lines (proved by construction over the table's inputs; it is NOT a claim about the
+//     function's other arms — the decode-failure and non-ERROR-opcode paths, which #1350 did not
+//     change, have no row here). The per-kind half of the table was added at review-fix(3): the
+//     first version drove every code through TxKind::EventDrain alone, and the red-team pass at
+//     fcf73d8 showed a one-line narrowing of the allowlist to event drains (its mutant M5)
+//     surviving all four core binaries.
 //   * MEASURED, and the direct reason this file exists: test_core_lifecycle is the most expensive
 //     oracle binary in the suite (1.006 s of this host's `ctest`, against test_core_events' 0.900 s
 //     and a 5.08 s total over core/'s twelve), and under Mull's instrumented -O0 build it does not
@@ -39,9 +46,14 @@
 //     for the two application-facing consequences that verdict has for a module the application
 //     has already been told is OFFLINE: whether NodeRecovered is delivered, and what happens to the
 //     module's failure run.
-//   * It is NOT an oracle for the ERR_UNKNOWN_TARGET per-opcode switch, the ERR_BUSY budget, or
-//     note_module_outcome() itself. Those are tests/unit/test_core_lifecycle.cpp's and
-//     tests/unit/test_core_busy_budget.cpp's, and #1350 changed none of them.
+//   * Since review-fix(3) it is also an oracle for the VERDICT the ERR_UNKNOWN_TARGET per-opcode
+//     switch returns, one row per kind — that falls out of a complete (kind, code) table, which is
+//     what makes the allowlist's kind-independence falsifiable. #1350 changed none of that switch;
+//     its CONSEQUENCES (which lifecycle event a module-absent reading delivers, and the failure
+//     accounting behind it) stay tests/unit/test_core_lifecycle.cpp's.
+//   * It is NOT an oracle for the ERR_BUSY budget or note_module_outcome() itself. Those are
+//     tests/unit/test_core_busy_budget.cpp's and test_core_lifecycle.cpp's, and #1350 changed
+//     neither.
 //   * It is NOT a rig-level oracle. The scenario runner, VirtualTransport and the virtual rig are
 //     F4's and do not exist (sim/, cli/, transport/ are empty); MockL3Node is a message-level
 //     double, not a rig substitute (R-08). tests/scenarios/f3-bridged-error-not-alive.yaml carries
@@ -114,12 +126,17 @@ struct CoreEngineTestSeam {
     static void tick_liveness(CoreEngine& engine, uint64_t now_us) {
         engine.tick_node_liveness(now_us);
     }
-    // #1350: classify_module_answer() for a GET_EVENT answer, by name, so a case can pin the
-    // classifier's verdict on a frame the mock cannot script (an ERROR code this build does not
-    // allocate: l3::encode_error_resp() refuses to emit one, by design).
-    static const char* classify_event_drain(const CoreEngine& engine, const uint8_t* resp,
-                                            size_t len) {
-        switch (engine.classify_module_answer(CoreEngine::TxKind::EventDrain, resp, len)) {
+    // #1350: the request kinds classify_module_answer() takes, re-exported. TxKind is private to
+    // CoreEngine and this struct is its friend, so a public alias here is how a case names one
+    // without the enum becoming part of the engine's API.
+    using TxKind = CoreEngine::TxKind;
+    // #1350: classify_module_answer() by name, so a case can pin the classifier's verdict on a
+    // frame the mock cannot script (an ERROR code this build does not allocate:
+    // l3::encode_error_resp() refuses to emit one, by design) and for a request kind the mock
+    // cannot aim at an already-OFFLINE module.
+    static const char* classify(const CoreEngine& engine, TxKind kind, const uint8_t* resp,
+                                size_t len) {
+        switch (engine.classify_module_answer(kind, resp, len)) {
         case CoreEngine::ModuleEvidence::Alive:
             return "Alive";
         case CoreEngine::ModuleEvidence::Unreachable:
@@ -138,6 +155,23 @@ namespace {
 
 uint64_t byte_us() {
     return omgp::link::byte_time_us(omgp::TRUNK_bit_rate);
+}
+
+// The lowest code ERROR_CODES does not allocate, derived so allocating it in the YAML moves the
+// cases that use it on instead of silently testing a known code.
+uint8_t lowest_unallocated_error_code() {
+    uint8_t unallocated = 0;
+    for (unsigned c = 1u; c <= 0xFFu && unallocated == 0u; ++c) {
+        bool known = false;
+        for (const uint8_t k : omgp::ERROR_CODES) {
+            known = known || k == static_cast<uint8_t>(c);
+        }
+        if (!known) {
+            unallocated = static_cast<uint8_t>(c);
+        }
+    }
+    REQUIRE(unallocated != 0u);
+    return unallocated;
 }
 
 // --- the transcript (T023) --------------------------------------------------------------------
@@ -478,19 +512,7 @@ TEST_CASE("#1350 (CLAUDE.md rule 7): the classifier's verdict per bridged ERROR 
           "code this build does not allocate") {
     Rig rig;
     const uint8_t node = omgp::ADDR_module_min;
-    // The lowest code ERROR_CODES does not allocate, derived so allocating it in the YAML moves
-    // the case on instead of silently testing a known code.
-    uint8_t unallocated = 0;
-    for (unsigned c = 1u; c <= 0xFFu && unallocated == 0u; ++c) {
-        bool known = false;
-        for (const uint8_t k : omgp::ERROR_CODES) {
-            known = known || k == static_cast<uint8_t>(c);
-        }
-        if (!known) {
-            unallocated = static_cast<uint8_t>(c);
-        }
-    }
-    REQUIRE(unallocated != 0u);
+    const uint8_t unallocated = lowest_unallocated_error_code();
     struct Row {
         uint8_t code;
         const char* expect;
@@ -511,7 +533,87 @@ TEST_CASE("#1350 (CLAUDE.md rule 7): the classifier's verdict per bridged ERROR 
         const std::vector<uint8_t> msg = {omgp::OP_ERROR, node, 0x00u, 0x03u, 0x01u, r.code};
         std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
         std::memcpy(exact.get(), msg.data(), msg.size());
-        CHECK(std::string(Bk::classify_event_drain(rig.engine(), exact.get(), msg.size())) ==
-              r.expect);
+        CHECK(std::string(Bk::classify(rig.engine(), Bk::TxKind::EventDrain, exact.get(),
+                                       msg.size())) == r.expect);
     }
+}
+
+TEST_CASE("#1350: the allowlist does not consult the request kind — one verdict per (TxKind, "
+          "allocated ERROR code), so narrowing it to one kind of request fails a row") {
+    // WHY: the allowlist at core/core_engine.cpp:3926 sits ABOVE the per-opcode
+    // ERR_UNKNOWN_TARGET switch and reads only err.code, so a module that answers SET_PARAM,
+    // SELECT_CHANNEL or IDENTIFY with ERR_BAD_PAYLOAD/ERR_UNKNOWN_OPCODE/ERR_NOT_PERMITTED is
+    // proof of life exactly as a GET_EVENT answer is. The case above drives every code through
+    // TxKind::EventDrain only, so a one-line narrowing of the allowlist to event drains — e.g.
+    // `kind == TxKind::EventDrain && (err.code == ...)` — left every case in core/ green (found
+    // by the red-team pass at fcf73d8, mutant M5). Then a module refusing every parameter write
+    // it is sent would keep a failure run the allowlist exists to clear, and could be carried to
+    // SUSPECT and OFFLINE while answering: the very false positive the arm prevents. Each row
+    // below is one (kind, code) pair of classify_module_answer()'s whole input space for a
+    // well-formed ERROR answer.
+    Rig rig;
+    const uint8_t node = omgp::ADDR_module_min;
+    const uint8_t unallocated = lowest_unallocated_error_code();
+    struct KindRow {
+        Bk::TxKind kind;
+        const char* name;
+        // ERR_UNKNOWN_TARGET is the ONE code whose verdict depends on the request (trunk §8 vs
+        // protocol-l3 §3.1's "unknown param/channel"); every other column is the same for every
+        // kind, which is the property this case pins.
+        const char* unknown_target;
+        // False for the four kinds complete_request() never routes here (node_index() is
+        // kNoNodeIndex for a backplane address, so a status poll, slot map or probe answer never
+        // reaches the classifier). Their rows record only that the allowlist ignores the kind;
+        // no application-visible behaviour depends on them.
+        bool module_addressed;
+    };
+    // Named one by one rather than iterated over an integer range: TxKind has no sentinel, so a
+    // kind added to the enum has to be added here by hand — the same reason the classifier's own
+    // switch lists all ten instead of defaulting.
+    const KindRow kinds[] = {
+        {Bk::TxKind::None, "None", "Inconclusive", false},
+        {Bk::TxKind::StatusPoll, "StatusPoll", "Inconclusive", false},
+        {Bk::TxKind::SlotMap, "SlotMap", "Inconclusive", false},
+        {Bk::TxKind::Probe, "Probe", "Inconclusive", false},
+        {Bk::TxKind::Identify, "Identify", "Unreachable", true},
+        {Bk::TxKind::ReadDesc, "ReadDesc", "Unreachable", true},
+        {Bk::TxKind::EventDrain, "EventDrain", "Unreachable", true},
+        {Bk::TxKind::ParamSet, "ParamSet", "Inconclusive", true},
+        {Bk::TxKind::ParamGet, "ParamGet", "Inconclusive", true},
+        {Bk::TxKind::SelectChannel, "SelectChannel", "Inconclusive", true},
+    };
+    struct CodeRow {
+        uint8_t code;
+        const char* expect; // nullptr: the per-kind column above answers for this code
+    };
+    const CodeRow codes[] = {
+        {omgp::ERR_BAD_PAYLOAD, "Alive"},     // the allowlist, whatever was asked
+        {omgp::ERR_UNKNOWN_OPCODE, "Alive"},  //
+        {omgp::ERR_NOT_PERMITTED, "Alive"},   //
+        {omgp::ERR_INTERNAL, "Inconclusive"}, // trunk §8: either party may have sent it
+        {omgp::ERR_BUSY, "Inconclusive"},     // trunk §8: the bridge answered, not the module
+        {omgp::ERR_UNKNOWN_TARGET, nullptr},  // the one per-kind code
+        {unallocated, "Inconclusive"},        // CLAUDE.md rule 7
+    };
+    unsigned module_addressed_alive = 0;
+    for (const KindRow& k : kinds) {
+        for (const CodeRow& c : codes) {
+            const char* expect = c.expect == nullptr ? k.unknown_target : c.expect;
+            INFO("kind " << k.name << ", code 0x" << std::hex << static_cast<unsigned>(c.code));
+            // A whole L3 message, header + one code byte, in a heap buffer sized EXACTLY, so an
+            // over-read is an ASan finding rather than a silent pass.
+            const std::vector<uint8_t> msg = {omgp::OP_ERROR, node, 0x00u, 0x03u, 0x01u, c.code};
+            std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
+            std::memcpy(exact.get(), msg.data(), msg.size());
+            CHECK(std::string(Bk::classify(rig.engine(), k.kind, exact.get(), msg.size())) ==
+                  expect);
+            if (k.module_addressed && std::string(expect) == "Alive") {
+                ++module_addressed_alive;
+            }
+        }
+    }
+    // The rows that carry the property: three allowlisted codes for each of the six
+    // module-addressed kinds. A narrowing that leaves fewer of them Alive fails above; this
+    // counts that the table still ASKS for all eighteen.
+    CHECK(module_addressed_alive == 18u);
 }
