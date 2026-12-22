@@ -312,9 +312,11 @@ already reached `Discovered` (§2) — the one transition on which `NodeDiscover
 `NodeRediscovered` is *offered* to the application. A slot that is occupied but not yet
 `Discovered` is reported no liveness at all, whether the liveness would arise
 from the module's own polling, from its backplane's cascade, or from a settled bridged silence.
-What makes it true is a `Discovered` gate in each of the four paths that can report module
-liveness: `complete_request()`, `degrade_nodes_behind()`, `restore_nodes_behind()` and
-`settle_bridged_silence()`. Two of those four are observable, and each is pinned by a named case
+What makes it true is a `Discovered` gate in four of the **five** paths that reach a
+`report()` of one of those kinds: `complete_request()` and `settle_bridged_silence()` (both through
+`note_module_outcome()`), `degrade_nodes_behind()` (through `degrade_node()`) and
+`restore_nodes_behind()`. The fifth is treated in the paragraph after this one; it has no such gate.
+Two of the four gates are observable, and each is pinned by a named case
 that fails when its gate is removed: `US5 AS1/AS4: no liveness is reported for a module the
 application was never told was discovered` (`tests/unit/test_core_lifecycle.cpp`, the module's own
 polling) and `US5 AS1/AS4 (#1353): a backplane outage reports no liveness for a module behind it the
@@ -325,8 +327,22 @@ Removing either gate changes no outcome the suite observes (demonstrated by the 
 runs: with either gate deleted all 35 unit binaries stayed green). That is a control on the current
 transitions, not a guarantee, and both gates stay as defence in depth.
 
-The gate tests the *state*, so "already reached `Discovered`" is the whole of the claim: it is not
-"the application has been told", and under §8a the two come apart. `mark_discovered()` discards the
+The fifth path has no `Discovered` gate, and there the claim rests on that same control rather than
+on a gate. `tick_node_liveness()` — trunk §7's SUSPECT -> OFFLINE dwell, run straight from
+`open_superframe()`, not from any of the four — filters on `in_use`, `suspect_or_worse` and
+`offline` and never reads `discovery`; for a module condemned by its **own** polling it is the only
+producer of the `NodeOffline` transition, since `degrade_node()` reports that kind only under the
+cascade's `to_offline`. So for that one transition the "**only**" above is held up by the
+`suspect_or_worse` invariant of the previous paragraph — which this section labels a control on the
+current transitions and not a guarantee — and not by a test of `discovery` (by construction from
+`core/core_engine.cpp:3880-3889` and its single call site at `:230`; the five paths enumerated by
+`grep -n "report(LifecycleKind::Node\(Suspect\|Offline\|Recovered\)" core/core_engine.cpp`, which
+returns six sites in five functions). Giving the dwell its own gate would change `core/`, not this
+ruling, and is out of scope for #1353.
+
+Each of those four gates tests the *state*, so "already reached `Discovered`" is the whole of the
+claim: it is not "the application has been told", and under §8a the two come apart.
+`mark_discovered()` discards the
 result of its `enqueue_lifecycle()`, so a `NodeDiscovered`/`NodeRediscovered` that the drop-newest
 ring refuses is counted in `dropped_deliveries()` and never re-offered, while the node stays
 `Discovered` — an application that lets the ring fill can therefore be handed `NodeSuspect` or
