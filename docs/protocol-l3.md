@@ -69,6 +69,8 @@ Integrity is an L2 concern (CRC-16 on trunk frames, SMBus PEC on the module bus)
 
 Error codes (initial): `0x01` unknown opcode, `0x02` bad payload, `0x03` unknown param/channel, `0x04` busy/settling, `0x05` not permitted (e.g. rail not enabled), `0x06` internal fault.
 
+**Response and error flags** *(Amended 2026-12-22, maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 11; #999, #992)*: an ERROR is a node-to-host response and carries flags bit0 (response) **and** bit1 (error); a message with bit1 set and bit0 clear is not a response and is not read as an answer. A response that carries the *request's own* opcode with bit1 set is **malformed**: the host treats it as a failed request with no error code and does not interpret its payload.
+
 Responses to SELECT_CHANNEL, SET_BYPASS and SET_PARAM carry an empty payload (acceptance); failures arrive as ERROR. The response layouts above were ruled 2026-08-28 (`docs/OPEN-QUESTIONS.md`) and remain provisional until exercised in the simulator; `protocol/omgp-protocol.yaml` `l3_payloads` is the machine-readable form.
 
 **READ_DESC response rule** *(Amended 2026-09-06, #110 F8)*: a `READ_DESC` response MUST carry the requested `offset`, and MUST be non-empty (`len` ≥ 1) while descriptor bytes remain beyond that offset. A violation of either is a module fault, not a retry condition. The codec cannot check the echoed offset — it never sees the request — so this is a host rule; the host's read budget is in §4.
@@ -109,6 +111,8 @@ u8  event_pending  (count of queued events)
 ```
 
 Tube modules extend this with heater/B+ telemetry via read-only parameters, not a special status format.
+
+**A backplane's `event_pending`** *(Amended 2026-12-22, maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 7; #1116 R1)*: in a backplane's own status block, `event_pending` is a summary count over the modules it bridges for. v1 carries no per-slot attribution, so the host resolves it by draining each discovered module behind a backplane that reports a nonzero count.
 
 ### 3.4 Events
 
@@ -187,6 +191,7 @@ The descriptor CRC-16 in IDENTIFY lets the host cache descriptors: same MODEL_ID
 
 - **Major** mismatch: host refuses normal operation, module stays discoverable (IDENTIFY always works) so the host can report "module requires newer host".
 - **Minor** ahead of host: host proceeds; unknown TLVs and event types are skipped. Minor versions MUST be purely additive.
+- **Unallocated enum codes** *(Amended 2026-12-22, maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 16; #1341)*: a `MODULE_TYPE` value (in the descriptor or in IDENTIFY's `module_type`) or a `PARAM.kind` value this host does not know is **not** a fault. The IDENTIFY response stays readable and the descriptor is admitted. A module of unknown type is handled as a generic module; a parameter of unknown kind is exposed to the application with its raw `kind` code and given no kind-specific behaviour. Every other admission check still applies.
 - New required behaviour = new major. Expected to be rare; the TLV skip rule carries most evolution.
 
 ## 5. What the SDK hides
