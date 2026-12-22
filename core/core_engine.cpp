@@ -2355,13 +2355,14 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
         return;
     }
     if (resp.desc_len == 0) {
-        // A module with an empty descriptor: nothing to read, so the read is finished on arrival
-        // (l3::descriptor_crc over zero bytes is defined, so the advertised CRC is checkable and
-        // was checked above). #1257 (maintainer ruling 2026-12-21) makes this an ADMISSION, not a
-        // shortcut past one: it goes through finish_descriptor() like a blob read chunk by chunk,
-        // so the validator runs on every descriptor. Zero bytes carry none of protocol-l3 §4.1's
-        // required records, so the verdict is always FailsValidation — stated here rather than
-        // short-circuited, so the one admission rule lives in one place.
+        // A module with an empty descriptor: nothing to read, so the read is finished on arrival.
+        // #1257 (maintainer ruling 2026-12-21) makes this an ADMISSION, not a shortcut past one:
+        // it goes through finish_descriptor() like a blob read chunk by chunk, so the validator
+        // runs on every descriptor. Zero bytes carry none of protocol-l3 §4.1's required records,
+        // so the verdict is always FailsValidation — stated here rather than short-circuited, so
+        // the one admission rule lives in one place. No content CRC is compared on this arm: that
+        // comparison lives in on_desc_chunk(), above its finish_descriptor() call, and no chunk is
+        // ever read here. The arm reaches the same verdict either way.
         finish_descriptor(*entry);
         return;
     }
