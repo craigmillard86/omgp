@@ -1124,6 +1124,111 @@ TEST_CASE("#1259: a module whose PARAM_ENUM labels a non-ENUM param is rejected 
 }
 
 // =================================================================================================
+// #1331: a FailsValidation rejection carries the validator's own report (status, record type,
+// offset), so the application can tell WHY a module never appeared. Every other verdict carries
+// the "no detail" values. data-model.md §7.
+// =================================================================================================
+
+namespace {
+
+// The three fields equal, field by field, the report validate_descriptor() gives for `blob`.
+void check_carries_report(const LifecycleEvent& ev, const uint8_t* blob, std::size_t len) {
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(blob, len, report) != omgp::l3::Status::Ok);
+    CHECK(ev.rejected_status == AdmissionStatus::FailsValidation);
+    CHECK(ev.rejected_l3_status == report.status);
+    CHECK(ev.rejected_record_type == report.type);
+    CHECK(ev.rejected_offset == report.offset);
+}
+
+void check_no_detail(const LifecycleEvent& ev) {
+    CHECK(ev.rejected_l3_status == omgp::l3::Status::Ok);
+    CHECK(ev.rejected_record_type == 0u);
+    CHECK(ev.rejected_offset == 0u);
+}
+
+} // namespace
+
+TEST_CASE("#1331: a FailsValidation rejection carries the validator's status, record type and "
+          "offset") {
+    for (const InvalidCase& c : invalid_cases()) {
+        INFO(c.name);
+        const Served d = served(c.blob);
+        Rig rig;
+        rig.install(kBp, slot_script(0x01u, d));
+        run_to_rejection(rig);
+        REQUIRE(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+        check_carries_report(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode),
+                             c.blob.data(), c.blob.size());
+    }
+}
+
+TEST_CASE("#1331: desc_len 0 carries MissingRequired, the first required record type, offset 0") {
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) == omgp::l3::Status::MissingRequired);
+    // The report this case expects, stated independently of the engine: the first required type
+    // TLV_INFO declares, at offset len == 0.
+    uint8_t first_required = 0;
+    for (const auto& t : omgp::TLV_INFO) {
+        if (t.required) {
+            first_required = t.type;
+            break;
+        }
+    }
+    REQUIRE(first_required != 0u);
+    REQUIRE(report.type == first_required);
+    REQUIRE(report.offset == 0u);
+
+    const Served d = served(std::vector<uint8_t>{});
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    check_carries_report(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode),
+                         nullptr, 0);
+}
+
+TEST_CASE("#1331: every co-keyed waiter on a rejected entry is told the same validator report") {
+    const InvalidCase c = invalid_cases().front();
+    const Served d = served(c.blob);
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.install(kBp2, slot_script(0x01u, d));
+    rig.run_until([&] { return rejections(rig) == 2u; }, 600u);
+    const uint8_t a = rig.node_behind(kBp);
+    const uint8_t b = rig.node_behind(kBp2);
+    REQUIRE(a != 0);
+    REQUIRE(b != 0);
+    check_carries_report(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, a),
+                         c.blob.data(), c.blob.size());
+    check_carries_report(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, b),
+                         c.blob.data(), c.blob.size());
+}
+
+TEST_CASE("#1331: a referential-integrity rejection carries no validator detail") {
+    SECTION("ParamEnumNotEnum") {
+        const Served d =
+            served(blob_of({channel(0), param(1, 0, kKindContinuous), param_enum(1, 0)}));
+        Rig rig;
+        rig.install(kBp, slot_script(0x01u, d));
+        run_to_rejection(rig);
+        const LifecycleEvent ev =
+            rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode);
+        REQUIRE(ev.rejected_status == AdmissionStatus::ParamEnumNotEnum);
+        check_no_detail(ev);
+    }
+    SECTION("DanglingParamEnum") {
+        const Served d = served(blob_of(dangling_enum_tail()));
+        Rig rig;
+        rig.install(kBp, slot_script(0x01u, d));
+        run_to_rejection(rig);
+        const LifecycleEvent ev =
+            rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode);
+        REQUIRE(ev.rejected_status == AdmissionStatus::DanglingParamEnum);
+        check_no_detail(ev);
+    }
+}
+
+// =================================================================================================
 // #1343: cross-node rejection poisoning via a forged descriptor cache key — the rig the review of
 // #1327 did not build
 // =================================================================================================
@@ -1185,8 +1290,10 @@ TEST_CASE("#1259: a module whose PARAM_ENUM labels a non-ENUM param is rejected 
 //     reject_descriptor() distinguishes those rows, but this file does not show it.
 //   * The remedy is a design ruling, NOT taken here: the cache key is attacker-chosen, so no
 //     tightening of the content check fixes it (see docs/OPEN-QUESTIONS.md, 2026-12-22, #1343).
-//     The second case therefore asserts the denial as a KNOWN-BAD characterisation. When the
-//     ruling lands it must be inverted, not deleted.
+//     The maintainer's 2026-12-22 ruling "#1343 - reject per cache entry" does not close THIS
+//     variant: here the forger and the honest module read the SAME entry, so an entry-scoped
+//     rejection still reaches both. The second case therefore asserts the denial as a KNOWN-BAD
+//     characterisation. When the remaining question is ruled it must be inverted, not deleted.
 //   * The forging module is ALSO Discovered on the honest bytes in every row of the first case.
 //     It inherits the honest descriptor, which docs/THREAT-MODEL.md §5's #110 F3 row already
 //     accepts. That is characterisation, not endorsement.
