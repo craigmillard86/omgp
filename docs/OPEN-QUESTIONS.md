@@ -8908,16 +8908,22 @@ amendments ride with the PR that implements it. **Supersedes:** none. **Related:
 ## 2026-12-22 — #1343 CONFIRMED: `reject_descriptor()`'s sweep keys on a triple the forging module chooses, so a co-keyed module can deny an honest one
 
 **Context.** #1343 asked whether cross-node rejection poisoning via a forged descriptor cache key is
-real. It is. `core/core_engine.cpp`'s `reject_descriptor()` moves *every* node in
-`ReadingDescriptor` whose `(module_type, desc_len, desc_crc)` matches the entry's to
-`DescriptorRejected`, and protocol-l3 §4.2's IDENTIFY answer — where all three key fields come
-from — is authored by the module (`docs/THREAT-MODEL.md` §3). Two modules on different backplanes
-that advertise the same triple therefore share one reassembly entry, and a verdict about one
-module's bytes is delivered to both.
+real. It is. The key and the residual this entry closes are **not restated here**: the
+2026-09-28 entry *"T017-T023 (#688): spec FR-008 keys the descriptor cache on a field `IDENTIFY`
+does not carry"* is where `(module_type, desc_len, desc_crc)` was adopted (its option (a)), where
+the fields' provenance is established, and where the residual is already named — *"the residual
+risk is the CRC's, which is the same CRC `IDENTIFY` already asks the host to trust for the read's
+own integrity"*. That entry stands unedited; what follows is the consequence it left unquantified.
 
-The only thing in front of that path is the content-CRC comparison in `on_desc_chunk()`:
+What #1343 adds is the *blast radius*. `core/core_engine.cpp`'s `reject_descriptor()` moves *every*
+node in `ReadingDescriptor` whose key matches the entry's to `DescriptorRejected`, so a CRC hit is
+not merely a false cache hit for the node that caused it — it is a verdict about one module's bytes
+delivered to a second, honest module (and `IDENTIFY`'s answer, protocol-l3 §3.1, is authored by the
+module: `docs/THREAT-MODEL.md` §3). The 2026-09-28 entry weighed the CRC residual as an *accident*
+between two honest descriptors; mounted deliberately it is cheap. The only thing in front of the
+path is the content-CRC comparison in `on_desc_chunk()`:
 `l3::descriptor_crc(entry->blob, entry->len) != entry->desc_crc` discards the entry before
-`finish_descriptor()` can reject it. That is a 16-bit check over bytes the forging module picks
+`finish_descriptor()` can reject it, and that is a 16-bit check over bytes the forging module picks
 itself. An exhaustive search over three PARAM `name` bytes — 94³ = 830 584 candidates, and neither
 `l3::validate_descriptor()` nor `admit_descriptor()` constrains a name beyond UTF-8 — finds a
 collision in milliseconds, after which the comparison passes and the honest module is denied.
@@ -8968,5 +8974,9 @@ the honest module are readers of *the same* entry (that is what the `ERR_BUSY` s
 question above — (a) per-node reassembly versus (b)/(c) — therefore stays open for the colliding
 case, and the CONFIRMED test named above is the characterisation to invert when it is answered.
 **Amends:** none. **Supersedes:** none; it answers as CONFIRMED the residual the 2026-12-21 #160
-entry left assumed. **Related:** #1343, #1327, #160, #110 F3, `docs/THREAT-MODEL.md` §3, §5,
-`docs/protocol-l3.md` §4, §4.2.
+entry left assumed, and quantifies — without editing — the CRC residual the 2026-09-28
+`T017-T023 (#688)` FR-008 cache-key entry recorded when it adopted this key.
+**Related:** the 2026-09-28 entry *"T017-T023 (#688): spec FR-008 keys the descriptor cache on a
+field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1343, #1327, #160,
+#110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §3.1 (the IDENTIFY response layout),
+§4, §4.1 (PARAM).
