@@ -317,6 +317,23 @@ fixed global event-rate cap with no per-node attribution — rejected: it cannot
 flooding node from a rig-wide burst of legitimate events (e.g. every node reporting a fault at
 once), and would throttle the legitimate case identically to the malicious one.
 
+**Amendment (2026-12-22, #1112): four rings, not three, and the fourth is drained first.**
+Maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core
+backlog", item 5 — gap 3 of the 2026-12-20 entry "T034-T036 (#704-#707): the shapes User Story 3
+needed that `data-model.md` §6 and `contracts/core-cpp.md` do not give", option (a), ratify the
+order as built. User Story 3 added a channel-switch FIFO (`ChannelSwitchItem`, `data-model.md`
+§6), `LIMIT_max_nodes` deep, at most one item per node. Each superframe's demand phase is now
+drained in this order: **channel switches**, then the FR-020 floor arbitration (2026-11-24,
+ratified), then event drains, descriptor chunks and parameter operations as decided above. The
+switch ring sits outside the floor and a pending switch is not counted as non-event demand work.
+Rationale as recorded in the 2026-12-20 entry: a switch is an application request whose own FR-012
+window runs once it is on the wire, and the ring cannot hold the demand phase the way the event
+ring can (one item per node, never re-queued, never re-issued — protocol-l3 §3.2). Accepted cost,
+**demonstrated** by `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): ...": an event
+waits behind every queued switch — 3 superframes behind 12, 111 behind 111 (the largest burst the
+API admits; `LIMIT_max_nodes` is not reachable because the module address window holds 112 ids) —
+which exceeds SC-002's bound (13970 us and 514680 us of simulated time against 8000 us).
+
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
 **Context**: the roadmap (`speckit-prompts.md`, F3's own plan line) says "unit tests with

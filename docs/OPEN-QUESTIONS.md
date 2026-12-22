@@ -8902,3 +8902,67 @@ are not demonstrated by a run recorded here.
 **Ruling:** human, 2026-12-22 (this entry is the record). **Amends:** none by itself; each item's
 amendments ride with the PR that implements it. **Supersedes:** none. **Related:** #1112, #1113,
 #1114, #1115, #1116, #1322, #1331, #1341, #1343, #1347, #1348.
+
+## 2026-12-22 — #1112, gap 3 applied: the switch-ring order ratified as built, and the falsifier it lacked
+
+**Context.** The 2026-12-20 entry "T034-T036 (#704-#707): the shapes User Story 3 needed that
+`data-model.md` §6 and `contracts/core-cpp.md` do not give", gap 3, put the channel-switch ring
+ahead of R-07's three rings and outside the FR-020 floor, and called itself "the only one with no
+falsifier". The 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 5, ruled
+option (a): ratify the order as built, measure and pin the worst-case event delay. This entry
+records that application; it changes no file under `core/`.
+
+**The measurement.** `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): an event waits
+behind EVERY queued channel switch ...": one module with one event armed beside N other Discovered
+modules whose switches are queued at the same instant; superframes counted from the event
+backplane's first STATUS poll after the arm to that node's GET_EVENT.
+
+| N queued switches | superframes waited | armed -> delivered (simulated) | SC-002 bound |
+|---|---|---|---|
+| 0 (control) | 0 | 3390 us | 8000 us |
+| 12 (reference rig) | 3 | 13970 us | 8000 us |
+| 111 (largest reachable) | 111 | 514680 us | 8000 us |
+
+**Consequences a human should see.**
+
+1. **SC-002 is exceeded under a switch burst, already at N = 12.** That is the cost the ruling
+   accepted; the case pins the superframe counts and reports, without asserting, the simulated
+   time. SC-002 as written (spec.md, amended 2026-11-26) carries no exception for a burst of
+   channel switches. Amending it is a human-ruling edit to `spec.md` and is NOT made here.
+   **Recommended:** a one-line SC-002 note that the bound holds "in the absence of queued channel
+   switches", citing this entry, so the spec and the ratified behaviour agree.
+2. **N = `LIMIT_max_nodes` (128), which #1112's criterion named, is not reachable** through the
+   API: `select_channel()` takes only a Discovered node with no switch outstanding, and the
+   generated module window `ADDR_module_min..ADDR_module_max` holds 112 ids, one of them the
+   event's own node. The case measures N = 111 instead and `static_assert`s the inequality, so
+   the case must be revisited if the window ever grows to the ring's capacity. Safe default: the
+   largest burst the engine can actually be driven to.
+3. **`tests/scenarios/SCHEMA.md` does not exist at this head** (CLAUDE.md names it), so no
+   rig-level burst scenario was added — there is no schema to say whether N queued switches plus
+   a pending event can be expressed. Scenarios are lint-only until F4's runner exists in any case.
+
+**Claim labels (CLAUDE.md rule 11).**
+- "Every queued switch reaches the wire before a concurrently pending event, and the event drains
+  in the superframe after the last switch" — **demonstrated by** the named case at N = 12 and
+  N = 111, on this rig. Its falsifier was run: with `drain_channel_switches()` moved after the
+  event ring in `issue_demand()` (local, not committed), the case printed "delay 0" at both N with
+  3 of 12 and 0 of 111 switches ahead of the drain, and all four per-N checks failed.
+- The superframe counts (3, 111) — **demonstrated** on this rig only. How many switches fit in a
+  superframe is `admit_demand()`'s budget arithmetic, which depends on the number of enrolled
+  backplanes and measured costs; that N = 111 costs one superframe per switch because the polls of
+  8 backplanes leave only the first-item exception is **inferred** from the counts, not traced.
+- "The switch ring cannot starve the event ring indefinitely" — **by construction from core/'s
+  current contents** (one item per node, never re-queued, never re-issued), as the 2026-12-20
+  entry labelled it; the case shows the event draining right after a finite burst, which is
+  consistent with but does not prove it.
+- `LIMIT_max_nodes` unreachable — **by construction** from the generated constants (asserted at
+  compile time in the case) plus `select_channel()`'s admission test, a property of the repo's
+  current contents.
+
+**Artefacts updated with the ruling** (it authorised them): `specs/003-host-core-engine/data-model.md`
+§6 and `research.md` R-07, each with an amendment marker citing the ruling.
+
+**Ruling:** human, 2026-12-22 (the rulings entry above, item 5); this entry applies it. Item 1's
+SC-002 note is a recommendation only. **Amends:** none. **Supersedes:** none — it supplies the
+falsifier the 2026-12-20 T034-T036 entry's gap 3 lacked. **Related:** #1112, #1090, #1127,
+spec FR-020 (floor), FR-015, SC-002.
