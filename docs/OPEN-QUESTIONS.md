@@ -9033,7 +9033,9 @@ is added or removed):
 
 **Claim labels (CLAUDE.md rule 11).** "N = 112 is reachable" — **by construction from `core/`'s
 current contents** (`select_channel()`'s two-check admission test), a control, not a guarantee.
-"N = 112 costs 112 superframes" and "the +1 relation fails at N <= 16" — **reported by the
+"N = 112 costs 112 superframes" and "the +1 relation fails at N = 1, 4, 5 and 16" (the four N that
+review sampled below 12 — NOT every N <= 16: at N = 12 the "+1" holds and is pinned and passing
+here) — **reported by the
 adversarial review of PR #1371**, each from a scratch harness that `#include`s this test file; NOT
 re-measured in that PR and NOT pinned by any committed case. Everything the committed case asserts
 is unchanged and remains **demonstrated by** that case at N = 0, 12 and 111.
