@@ -72,6 +72,10 @@ struct CoreEngineTestSeam {
     static size_t param_queued(CoreEngine& engine) {
         return engine.param_queue_.size();
     }
+    // #1355: the suppression counter itself, so a case can stand it at its ceiling.
+    static uint32_t& suppressed_param_reports(CoreEngine& engine) {
+        return engine.suppressed_param_reports_;
+    }
     static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
         return engine.nodes_[CoreEngine::node_index(node_id)];
     }
@@ -2135,4 +2139,67 @@ TEST_CASE(
     // Released exactly as before (R-10, #1125): a new Get is not refused RequestIdReused.
     ParamRequestId next = 0;
     CHECK(engine.get_param(node, 3, 0, next) == CoreStatus::Ok);
+}
+
+TEST_CASE("#1355: the generation advances by exactly one per assignment and skips 0 when it wraps "
+          "[params][us2]") {
+    // "Changed" is not enough: a release that overwrote the kept generation with any other value
+    // would still read as changed. Exact values pin both the release sites' keeping and the
+    // assignment's increment.
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    const uint8_t id = rig.a_discovered_node();
+    const uint8_t g1 = Bk::node(rig.engine(), id).enrol_generation;
+    REQUIRE(g1 == 1u);
+    const auto cycle_slot0 = [&] {
+        rig.unplug_slot(0);
+        rig.plug_slot(0);
+        rig.run_until("the module to be rediscovered", [&] {
+            return rig.engine().discovery_state(id) == DiscoveryState::Discovered;
+        });
+    };
+    cycle_slot0();
+    CHECK(Bk::node(rig.engine(), id).enrol_generation == 2u);
+    Bk::node(rig.engine(), id).enrol_generation = 255u; // 254 re-assignments, by the seam
+    cycle_slot0();
+    CHECK(Bk::node(rig.engine(), id).enrol_generation == 1u); // 0 means "never assigned"
+}
+
+TEST_CASE("#1355: a dropped Set whose id is still held by the SAME enrolment is delivered, not "
+          "suppressed [params][us2]") {
+    // Suppression keys on the enrolment, not on presence: report_param_dropped() fires whenever
+    // the target is not Discovered, and an id still in use by the enrolment the Set was accepted
+    // for is not a different module. The state is set through the seam (the record stays in use,
+    // same generation, but not Discovered); whether a rig path reaches it is not shown here.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    REQUIRE(engine.set_param(node, 7, 0xFF, 5) == CoreStatus::Ok);
+    Bk::node(engine, node).discovery = DiscoveryState::Undiscovered;
+    rig.run_until("the dropped Set to be reported", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) == 1u;
+    });
+    REQUIRE(Bk::node(engine, node).in_use);
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 1u);
+    CHECK(engine.suppressed_param_reports() == 0u);
+}
+
+TEST_CASE("#1355: the suppression counter saturates at UINT32_MAX and the report is still consumed "
+          "[params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{false, 0, omgp::ERR_NOT_PERMITTED});
+    REQUIRE(engine.set_param(node, 9, 1, 300) == CoreStatus::Ok);
+    rig.run_until("the failed Set to be reported", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) == 1u;
+    });
+    REQUIRE(hand_slot0_id_to_slot4(rig) == node);
+    Bk::suppressed_param_reports(engine) = UINT32_MAX;
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+    CHECK(engine.suppressed_param_reports() == UINT32_MAX);
 }

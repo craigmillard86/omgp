@@ -639,7 +639,9 @@ struct ParamOpItem {
     // LifecycleEvent::slot already stands in for §7). Recorded for ruling in
     // docs/OPEN-QUESTIONS.md (2026-12-19).
     bool retired = false;
-    // #1355: the target's NodeRecord::enrol_generation when the operation was accepted.
+    // #1355, Set only: the target's NodeRecord::enrol_generation when the Set was accepted.
+    // A Get's outcome is a ParamResult naming a request id, not a node, so nothing reads
+    // it for a Get and get_param() leaves it 0.
     uint8_t enrol_generation = 0;
 };
 

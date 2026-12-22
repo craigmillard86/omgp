@@ -231,7 +231,8 @@ struct ParamOpItem {
     uint16_t value;        // Set only
     ParamRequestId request_id;  // Get only (R-10); Set carries none — fire-and-forget except
                                  // for its own failure report (FR-023)
-    uint8_t enrol_generation;   // the target's NodeRecord::enrol_generation when accepted.
+    uint8_t enrol_generation;   // Set only: the target's NodeRecord::enrol_generation when
+                                 // accepted (a Get's result names no node).
                                  // (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
 };
 ```

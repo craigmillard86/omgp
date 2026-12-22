@@ -3279,7 +3279,6 @@ CoreStatus CoreEngine::get_param(uint8_t node_id, uint8_t param_id, uint8_t scop
     ParamOpItem item{};
     item.node_id = node_id;
     item.kind = ParamOpItem::Kind::Get;
-    item.enrol_generation = nodes_[node_index(node_id)].enrol_generation; // #1355
     item.param_id = param_id;
     item.scope = scope;
     item.request_id = id;
