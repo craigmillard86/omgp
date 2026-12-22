@@ -2794,13 +2794,20 @@ TEST_CASE("on_identify: what an IdentifyResp teaches the node, and what each ref
         REQUIRE(n->module_type == 0x06);
         REQUIRE(Bk::desc_queue_size(engine) == 0u);
     }
-    SECTION("an empty descriptor is complete on arrival") {
+    SECTION("an empty descriptor is rejected on arrival, never cached (#1257)") {
+        // Converted from "an empty descriptor is complete on arrival" on the maintainer ruling of
+        // 2026-12-21: the engine runs l3::validate_descriptor on EVERY descriptor before admitting
+        // it, and zero bytes carry none of protocol-l3 §4.1's required records. Premise asserted,
+        // not assumed.
+        omgp::l3::DescriptorReport report{};
+        REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) !=
+                omgp::l3::Status::Ok);
         NodeRecord* n = fresh_node();
         answer.set_identify(id, 0x07, 0, omgp::l3::descriptor_crc(nullptr, 0));
         Bk::on_identify(engine, answer.ev, 10);
-        REQUIRE(n->discovery == DiscoveryState::Discovered);
-        REQUIRE(n->descriptor != nullptr);
-        REQUIRE(n->descriptor->complete);
+        REQUIRE(n->discovery == DiscoveryState::DescriptorRejected);
+        REQUIRE(n->descriptor == nullptr);
+        REQUIRE(Bk::find(engine, 0x07, 0, omgp::l3::descriptor_crc(nullptr, 0)) == nullptr);
         REQUIRE(Bk::desc_queue_size(engine) == 0u);
     }
     SECTION("a full chunk ring returns the claimed entry and the node to Identifying") {

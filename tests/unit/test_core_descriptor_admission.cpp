@@ -1057,6 +1057,42 @@ TEST_CASE("#1257: a CRC-correct descriptor the streaming validator refuses is re
     }
 }
 
+TEST_CASE("#1257: a module advertising desc_len 0 is rejected FailsValidation — an empty blob "
+          "carries none of protocol-l3 §4.1's required records, and no READ_DESC is issued") {
+    // The one admission path that reads no chunk at all (on_identify()'s desc_len == 0 arm). The
+    // ruling is "every descriptor", so this blob is disposed of exactly as the four above.
+    // Premise: the streaming validator refuses zero bytes.
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) != omgp::l3::Status::Ok);
+    REQUIRE(report.status == omgp::l3::Status::MissingRequired);
+
+    // l3::descriptor_crc over zero bytes is defined, so the IDENTIFY answer is CRC-correct: the
+    // rejection is about content, as for every other case here.
+    const Served d = served(std::vector<uint8_t>{});
+    REQUIRE(d.bytes.empty());
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d));
+    run_to_rejection(rig);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::FailsValidation);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    // Nothing to read: the verdict is reached on the IDENTIFY answer itself.
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == 0u);
+    // Never cached — so no later cache hit can hand this blob to a node, and the MODEL_ID and
+    // SWITCHING fallbacks stay out of reach of a cached entry.
+    CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+    CHECK(Bk::node(rig.engine(), kNode).descriptor == nullptr);
+    CHECK(rig.engine().select_channel(kNode, 1) == CoreStatus::NotDiscovered);
+    CHECK(rig.engine().set_param(kNode, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+    rig.run_superframes(50u);
+    CHECK(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, kNode) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, kNode) == 0u);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 1u);
+}
+
 TEST_CASE("#1259: a module whose PARAM_ENUM labels a non-ENUM param is rejected by the engine, "
           "naming ParamEnumNotEnum") {
     const Served d = served(blob_of({channel(0), param(1, 0, kKindContinuous), param_enum(1, 0)}));
