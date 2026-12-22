@@ -206,8 +206,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // increments the total and exactly one of these, in enqueue_lifecycle() /
     // enqueue_param_result(); demonstrated by `#1061: a refused lifecycle push and a refused
     // param-result push are counted separately ...`). Never decrease; same wrap note as above.
-    // A refused NodeSuspect/NodeOffline/NodeRecovered is counted here once, at its refusal, even
-    // though it is later re-offered (#1066, report_node_health()).
+    // What they count is a delivery the application will never get, so an owed module health
+    // report moves NEITHER: a NodeSuspect/NodeOffline/NodeRecovered the lifecycle ring has no room
+    // for is re-offered until it lands and is never offered into a full ring at all (#1066,
+    // offer_node_health()). The one health report not owed this way is the episode that opens and
+    // closes entirely while the ring is full: nothing is reported for it and nothing is counted,
+    // because the application's view of that module never diverged. Demonstrated by `#1066/#1061:
+    // an owed health report is never counted as a lost delivery ...`.
     uint32_t dropped_lifecycle_deliveries() const;
     uint32_t dropped_param_result_deliveries() const;
 
@@ -623,15 +628,18 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // for a module. Brings what the application has been TOLD (NodeRecord::reported_suspect /
     // reported_offline) towards the latched state (suspect_or_worse / offline), one accepted
     // report at a time and in trunk §7's order — NodeRecovered first if an episode the application
-    // was told of has closed, then NodeSuspect, then NodeOffline — and stops at the first
-    // refusal, so a refused report stays OWED instead of being latched as delivered. `reoffer`
-    // is false on the transition itself (a refusal is counted, §8a) and true from the
-    // per-superframe re-offer, which offers only into a ring with room so that one owed report
-    // is never counted as dropped once per superframe.
-    void report_node_health(NodeRecord& node, uint8_t node_id, bool reoffer);
-    // Once per superframe from open_superframe(): report_node_health(reoffer = true) for every
-    // module whose reported state differs from its latched one. A no-op whenever the ring had
-    // room for every transition when it happened.
+    // was told of has closed, then NodeSuspect, then NodeOffline — and stops at the first one the
+    // ring cannot take, so that report stays OWED instead of being latched as delivered. Called
+    // identically from the transition itself and from the per-superframe re-offer: there is no
+    // state in which a report is enqueued one way and not the other.
+    void report_node_health(NodeRecord& node, uint8_t node_id);
+    // The one push site of the three kinds, and the reason an owed report costs no drop count:
+    // pushes ONLY into a ring with room, so §8a's counters never move for a notice that is still
+    // coming (#1061/#1066; see dropped_lifecycle_deliveries()). False = still owed.
+    bool offer_node_health(const LifecycleEvent& ev);
+    // Once per superframe from open_superframe(): report_node_health() for every module whose
+    // reported state differs from its latched one. A no-op whenever the ring had room for every
+    // transition when it happened.
     void reoffer_node_health();
     // Closes the bracket on every deferred module silence behind `backplane_addr` (the flags
     // complete_request() sets), on that backplane's OWN next transaction outcome. `answered` is

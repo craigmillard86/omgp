@@ -1531,7 +1531,10 @@ TEST_CASE("#1066: a NodeSuspect the full §8a ring refuses is re-offered, not la
     const uint32_t dropped_before = rig.engine().dropped_deliveries();
     rig.go_silent(bp);
     rig.run_until([&] { return Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
-    // The refusal happened and was counted (§8a): this is the precondition, not the property.
+    // The ring really was full when the cascade ran: this is the precondition, not the property.
+    // What the count moved for is the BackplaneSuspect that came with the same notice — a one-shot
+    // report, refused and genuinely lost. The module's NodeSuspect is owed, so §8a's counters do
+    // not move for it (offer_node_health(); asserted exactly by the #1066/#1061 counting case).
     REQUIRE(rig.engine().dropped_deliveries() > dropped_before);
 
     // The application drains: only filler comes out — the NodeSuspect was refused.
@@ -1639,8 +1642,11 @@ TEST_CASE("#1066: an episode whose NodeSuspect was refused and that closed befor
           "reported nothing — no NodeRecovered for a suspect the application never heard of") {
     // The other half of keeping the application's view well formed: NodeRecovered closes a
     // NodeSuspect the application RECEIVED (US5 AS5), so an episode that opened and closed
-    // entirely while the ring was full owes no report at all. (Its refusal is still counted, so
-    // the loss is visible in dropped_lifecycle_deliveries() — §8a.)
+    // entirely while the ring was full owes no report at all. Nothing is counted for it either:
+    // the reports were never offered into the full ring (offer_node_health()), and the
+    // application's view of this module never diverged from the engine's. Stated in
+    // dropped_lifecycle_deliveries()'s contract; it is the one health transition this engine
+    // reports nowhere.
     Rig rig;
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t node = rig.bring_up(bp);
@@ -1679,6 +1685,58 @@ TEST_CASE("#1066: the module's OWN liveness path shares the fix — a NodeSuspec
     rig.set_drain_each_step(true);
     rig.run_superframes(2);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+}
+
+TEST_CASE("#1066/#1061: an owed health report is never counted as a lost delivery — neither by a "
+          "later transition of the same episode nor by the per-superframe re-offer") {
+    // The counting half of the owe mechanism, asserted EXACTLY rather than as an inequality: a
+    // report the ring has no room for is owed, so it is offered only into a ring with room
+    // (offer_node_health()) and §8a's drop count — "deliveries the application will never get" —
+    // must not move for it. Without that, the SAME owed NodeSuspect is counted again on every
+    // later offer: once per transition of the episode (degrade_node()) and once per superframe
+    // (reoffer_node_health()), making dropped_lifecycle_deliveries() a false-positive generator
+    // for the very question #1061 added it to answer.
+    //
+    // The two notices are injected directly, as in R-03, because that is what makes the arithmetic
+    // exact: each costs exactly ONE refusal of its own — the Backplane* report, enqueued
+    // unconditionally by on_notice() and genuinely lost — so any further increment is an owed
+    // module report being counted.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+
+    const uint32_t d0 = rig.engine().dropped_lifecycle_deliveries();
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    REQUIRE(Bk::node(rig.engine(), node).suspect_or_worse);
+    const uint32_t d1 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d1 - d0) == 1u); // BackplaneSuspect, refused and lost; the NodeSuspect is owed
+
+    rig.engine().on_notice(Notice::OFFLINE, bp);
+    REQUIRE(Bk::node(rig.engine(), node).offline);
+    const uint32_t d2 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d2 - d1) == 1u); // BackplaneOffline only — NOT the still-owed NodeSuspect again
+
+    // The ring stays full across several superframes, so the re-offer runs several times. It must
+    // count nothing at all: the reports are still coming.
+    rig.run_superframes(3);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d2);
+
+    // And the proof that nothing was in fact lost: once the application drains, both owed reports
+    // arrive, exactly once each, in trunk §7's order — with the count still where it was.
+    drain_filler(rig, filler);
+    rig.set_drain_each_step(true);
+    rig.run_superframes(3);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d2);
+    // #1061's sum identity, over a run where both streams were exercised.
+    CHECK(rig.engine().dropped_lifecycle_deliveries() +
+              rig.engine().dropped_param_result_deliveries() ==
+          rig.engine().dropped_deliveries());
 }
 
 TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcome") {

@@ -9,8 +9,9 @@
 # schema; that file does not exist, so this follows the shape of the committed scenarios.)
 #
 # Verifies (once the runner exists): the application stops draining until the §8a lifecycle ring
-# is full; bp1 then goes silent, so its module's NodeSuspect is refused by the full ring (counted in
-# dropped_lifecycle_deliveries). Once the application drains again, the owed NodeSuspect is
+# is full; bp1 then goes silent, so its BackplaneSuspect is refused and counted in
+# dropped_lifecycle_deliveries while its module's NodeSuspect is owed instead — a report still on
+# its way is never counted as lost. Once the application drains again, the owed NodeSuspect is
 # delivered — and NodeOffline, when the dwell runs out, is never delivered for a module whose
 # NodeSuspect the application did not receive. The restore direction is the mirror: a
 # NodeRecovered the full ring refuses is re-offered once there is room.
@@ -38,7 +39,8 @@ script:
   - override: {source: bp1, answer: silence}
   - advance_ms: 100
   - expect: {node: bp1/slot0, state: SUSPECT}
-  - expect_counter: {name: dropped_lifecycle_deliveries, at_least: 1}
+  - expect_counter: {name: dropped_lifecycle_deliveries, at_least: 1}   # bp1's own notice
+
   - expect_counter: {name: dropped_param_result_deliveries, equals: 0}
   # The application drains again: the owed NodeSuspect arrives, exactly once.
   - app: {drain: true}

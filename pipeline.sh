@@ -399,11 +399,12 @@ unit_sources_plain() {
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
 # Raised 2026-12-22 by #1113 (the #1066/#1061 cases plus post-10682828 growth on main) to the same
-# total-5 rule: total 11701595 on two stage_unit runs at that branch's head; at
-# UNIT_TEST_FLOOR=11701596 `./pipeline.sh unit` printed "executed check count (11701595) below
-# floor (11701596)" (demonstrated on that branch; constant reverted before commit). Total-6
-# (test_link_interfaces stopping) is 11701589, below the floor — arithmetic, as above.
-UNIT_TEST_FLOOR=11701590
+# total-5 rule: total 11704794 at that branch's head after the review-fix round (the owed-report
+# counting case added 3199 checks over the 11701595 counted before it); at
+# UNIT_TEST_FLOOR=11704795 `./pipeline.sh unit` printed "executed check count (11704794) below
+# floor (11704795)" (demonstrated on that branch; constant reverted before commit). Total-6
+# (test_link_interfaces stopping) is 11704788, below the floor — arithmetic, as above.
+UNIT_TEST_FLOOR=11704789
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

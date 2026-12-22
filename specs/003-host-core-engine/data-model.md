@@ -349,13 +349,16 @@ struct ParamResultDelivery { ParamRequestId id; ParamResult result; };
 `dropped_deliveries_` and exactly one of the two per-stream counts, so an application can tell a
 lost lifecycle notice from a lost parameter result; `dropped_deliveries()` keeps its meaning (the
 total). All three are read-only accessors of the same name. **Owed health reports (#1066).** A
-module's `NodeSuspect`, `NodeOffline` or `NodeRecovered` that the full lifecycle ring refuses is
-counted here once and stays *owed* — the engine records per node what the application has been
-told and re-offers the difference once per superframe, only into a ring with room, in trunk §7's
-order (`NodeRecovered` for an episode the application was told of, then `NodeSuspect`, then
-`NodeOffline`). So the application never receives `NodeOffline` for a module whose `NodeSuspect`
-it did not receive, and an episode that opened and closed entirely while the ring was full is
-reported nothing (its refusal is still counted). Drop-newest is unchanged for every other kind.
+module's `NodeSuspect`, `NodeOffline` or `NodeRecovered` that the lifecycle ring has no room for is
+*owed*, not dropped — the engine records per node what the application has been told and re-offers
+the difference once per superframe, in trunk §7's order (`NodeRecovered` for an episode the
+application was told of, then `NodeSuspect`, then `NodeOffline`). These three kinds are therefore
+offered **only into a ring with room**, so none of the three counters moves for them: a counter
+that moved for a notice still on its way would be a false report of loss. So the application never
+receives `NodeOffline` for a module whose `NodeSuspect` it did not receive. An episode that opened
+and closed entirely while the ring was full is reported nothing and counted nothing — the
+application's view of that module never diverged. Drop-newest, and its counting, are unchanged for
+every other kind, this backplane's own `BackplaneSuspect`/`BackplaneOffline` included.
 
 ## 9. Superframe budget state (R-11)
 

@@ -116,8 +116,9 @@ class CoreEngine {
     uint32_t dropped_deliveries_ = 0;
     // #1061 (amended 2026-12-22, #1113): the same refusals split by ring, readable through
     // dropped_lifecycle_deliveries() / dropped_param_result_deliveries(); they sum to
-    // dropped_deliveries(), whose meaning is unchanged. A refused module health report is
-    // counted once and re-offered (#1066; data-model.md §8a).
+    // dropped_deliveries(), whose meaning is unchanged. A module health report the ring has no
+    // room for is re-offered and counted in NONE of the three: it is owed, not lost
+    // (#1066; data-model.md §8a).
     uint32_t dropped_lifecycle_deliveries_ = 0;
     uint32_t dropped_param_result_deliveries_ = 0;
 
