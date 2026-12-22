@@ -2800,8 +2800,7 @@ TEST_CASE("on_identify: what an IdentifyResp teaches the node, and what each ref
         // it, and zero bytes carry none of protocol-l3 §4.1's required records. Premise asserted,
         // not assumed.
         omgp::l3::DescriptorReport report{};
-        REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) !=
-                omgp::l3::Status::Ok);
+        REQUIRE(omgp::l3::validate_descriptor(nullptr, 0, report) != omgp::l3::Status::Ok);
         NodeRecord* n = fresh_node();
         answer.set_identify(id, 0x07, 0, omgp::l3::descriptor_crc(nullptr, 0));
         Bk::on_identify(engine, answer.ev, 10);
