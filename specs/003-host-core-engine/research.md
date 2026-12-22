@@ -149,6 +149,23 @@ alone restores no module, because trunk §7 clears a bus fault on the first vali
 address, which says nothing about the others; each backplane's own `RECOVERED` does the restore. A
 module-addressed liveness re-probe (the ruled entry's option (b)) was rejected for now.
 
+**A backplane blip launders no module failure** *(Amended 2026-12-22, #1353, recording #1068:
+maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer rulings on the f3-core backlog", item 1, which ratified the behaviour on `main` and settles part (2) of
+the 2026-12-20 "review round 3" entry)*: `restore_nodes_behind()` leaves a restored module's
+`consecutive_failures` **untouched**. It clears `suspect_or_worse`, `offline` and `suspect_since_us`
+only, because the module has answered nothing, and only an answer (the `Alive` path of
+`note_module_outcome()`) clears a trunk §7 run. The accepted cost: a module part-way through its own
+failure run when its backplane blips is re-condemned by the **remainder** of trunk §7's
+`TRUNK_suspect_after_failures` failures, not by a fresh run. What that buys, and why it was ratified
+rather than merely tolerated: with the counter cleared on every `RECOVERED`, a marginal backplane
+flapping under trunk §7 would let a module that answers §8's "no live module" for ever be reported
+`NodeRecovered` once per flap and `NodeOffline` never, leaving US5 AS4's "told of each transition"
+unmet. Pinned by two cases in `tests/unit/test_core_lifecycle.cpp`, both of which fail when the
+restore clears the counter: `US5 AS5: a module the cascade restored keeps its OWN part-finished run
+— a backplane blip launders no module failure` (which supersedes its own round-2 form, commit
+`8675b7b`, which asserted the opposite) and `US5 AS4/AS5: a flapping backplane never launders a dead
+module — it is re-condemned and reported NodeOffline, not reported live once per flap`.
+
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
 `HealthTracker` is hard-sized to `kAddrCount` (16) and is L2's own type, tied to `next_probe()`

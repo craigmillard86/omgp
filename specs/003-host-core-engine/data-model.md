@@ -305,6 +305,24 @@ struct LifecycleEvent {
 };
 ```
 
+**Presence precedes health** *(Amended 2026-12-22, #1353, recording #1065: maintainer ruling
+2026-12-22, `docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer rulings on the f3-core backlog", item 1, which ratified the behaviour on `main`)*: the three derived module-liveness
+kinds `NodeSuspect`, `NodeOffline` and `NodeRecovered` are delivered **only** for a node the
+application has already been told about by `NodeDiscovered` or `NodeRediscovered`. A slot that is
+occupied but not yet `Discovered` is reported no liveness at all, whether the liveness would arise
+from the module's own polling, from its backplane's cascade, or from a settled bridged silence.
+What makes it true is a `Discovered` gate in each of the four paths that can report module
+liveness: `complete_request()`, `degrade_nodes_behind()`, `restore_nodes_behind()` and
+`settle_bridged_silence()`. Two of those four are observable, and each is pinned by a named case
+that fails when its gate is removed: `US5 AS1/AS4: no liveness is reported for a module the
+application was never told was discovered` (`tests/unit/test_core_lifecycle.cpp`, the module's own
+polling) and `US5 AS1/AS4 (#1353): a backplane outage reports no liveness for a module behind it the
+application was never told was discovered` (the cascade). The other two are redundant under the
+engine's current transitions: `suspect_or_worse` and `silence_unattributed` are only ever set on a
+`Discovered` node, and `Discovered` is left only through a full `NodeRecord` reset that clears both.
+Removing either gate changes no outcome the suite observes. That is a control on the current
+transitions, not a guarantee, and both gates stay as defence in depth.
+
 ## 8. Parameter request result (R-10)
 
 ```cpp
