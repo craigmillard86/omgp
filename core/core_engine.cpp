@@ -2497,8 +2497,9 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         return;
     }
     // data-model.md §5: the cache key's MODEL_ID triple is only knowable now, from the blob's
-    // own MODEL_ID record (protocol-l3 §4.1). A descriptor without one keeps the zeroes: §4's
-    // unknown-record rule is skip-by-length, and a missing record is not a parse failure here.
+    // own MODEL_ID record (protocol-l3 §4.1). A descriptor without one keeps the zeroes — but since
+    // #1257 such a descriptor is rejected below (MODEL_ID is required), so the zeroes never reach
+    // a cached entry; the fallback stays as the defensive answer rather than a reachable path.
     l3::RecordCursor cursor(entry->blob, entry->len);
     l3::RecordView view{};
     while (!cursor.at_end() && cursor.next(view) == l3::Status::Ok) {
@@ -2520,6 +2521,17 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // rejected descriptor never becomes a cache entry, and a later cache hit (on_identify(),
     // resume_desc_read()) can only ever hand a node a descriptor that passed. The desc_len == 0
     // path in on_identify() skips it: zero bytes hold no reference, so the pass would return Ok.
+    //
+    // #1257 (maintainer ruling 2026-12-21): the streaming validator runs FIRST. A CRC-correct blob
+    // can still be malformed — a missing required record, a duplicate key, bad UTF-8, an
+    // out-of-range field, or a record too short to decode (which the pass below cannot see, so a
+    // malformed PARAM_ENUM would otherwise carry a dangling id straight past it: #1266). Such a
+    // blob is rejected the same way as a dangling reference, under its own verdict.
+    l3::DescriptorReport report{};
+    if (l3::validate_descriptor(entry->blob, entry->len, report) != l3::Status::Ok) {
+        reject_descriptor(*entry, AdmissionStatus::FailsValidation);
+        return;
+    }
     const AdmissionStatus verdict = admit_descriptor(entry->blob, entry->len);
     if (verdict != AdmissionStatus::Ok) {
         reject_descriptor(*entry, verdict);
@@ -3352,6 +3364,8 @@ uint16_t CoreEngine::descriptor_settle_ms(const NodeRecord& node) const {
             continue;
         }
         l3::SwitchingRec rec{};
+        // A cached blob passed l3::validate_descriptor (#1257), which requires a decodable
+        // SWITCHING record, so the `return 0` fallbacks below are defensive, not reachable paths.
         if (l3::decode_switching(view, rec) == l3::Status::Ok) {
             // l3/l3_descriptor.cpp already refuses a settle_ms above
             // LIMIT_switching_settle_ms_max at validate/decode time, so the value handed back here

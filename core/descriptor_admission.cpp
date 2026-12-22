@@ -50,8 +50,9 @@ class KeySet {
 AdmissionStatus admit_descriptor(const uint8_t* blob, size_t len) {
     // protocol-l3 §4: a SECOND pass, so a reference may precede what it names. Walk one collects
     // every declaration; walk two checks every reference against the complete sets.
-    KeySet channels; // declared CHANNEL.index values
-    KeySet params;   // declared PARAM.param_id values
+    KeySet channels;    // declared CHANNEL.index values
+    KeySet params;      // declared PARAM.param_id values
+    KeySet enum_params; // the subset of `params` whose PARAM.kind is ENUM (#1259)
     l3::RecordView view{};
 
     // Walk one: declarations. A record that overruns the blob ends the walk (RecordCursor returns
@@ -67,6 +68,9 @@ AdmissionStatus admit_descriptor(const uint8_t* blob, size_t len) {
             l3::ParamRec p{};
             if (l3::decode_param(view, p) == l3::Status::Ok) {
                 params.set(p.param_id);
+                if (p.kind == KIND_ENUM) {
+                    enum_params.set(p.param_id);
+                }
             }
         }
     }
@@ -82,8 +86,17 @@ AdmissionStatus admit_descriptor(const uint8_t* blob, size_t len) {
             }
         } else if (view.type == TLV_PARAM_ENUM) {
             l3::ParamEnumRec e{};
-            if (l3::decode_param_enum(view, e) == l3::Status::Ok && !params.has(e.param_id)) {
+            if (l3::decode_param_enum(view, e) != l3::Status::Ok) {
+                continue;
+            }
+            if (!params.has(e.param_id)) {
                 return AdmissionStatus::DanglingParamEnum;
+            }
+            // protocol-l3 §4.1 record 0x21 is "for enum params"; #1259 (maintainer ruling
+            // 2026-12-21) rejects a label on a declared PARAM of any other kind. param_id is unique
+            // in a validate_descriptor-accepted blob, so the declared kind is unambiguous there.
+            if (!enum_params.has(e.param_id)) {
+                return AdmissionStatus::ParamEnumNotEnum;
             }
         }
     }
