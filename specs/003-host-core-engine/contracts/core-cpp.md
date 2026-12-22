@@ -36,8 +36,9 @@ class CoreEngine {
     CoreEngine(link::ByteWire& wire, Clock& clock, uint8_t host_addr, CoreCallbacks callbacks);
 
     // Runs exactly one superframe (spec FR-001): drains link::Master's receive path, issues
-    // this superframe's status polls (FR-002) and one enrolment probe (FR-003) — both
-    // unconditional, never skipped or reduced by demotion (FR-028) — then demand items up to
+    // this superframe's status polls (FR-002: every enrolled backplane at N <= P, P round-robin
+    // above P, trunk §6; amended 2026-12-22, #1127) and one enrolment probe (FR-003) — neither
+    // skipped nor reduced by demotion (FR-028) — then demand items up to
     // the remaining budget in event/desc-chunk/param order (FR-020, R-07), each node's event
     // drain capped at one per its own turn (FR-025) with its delivery rate tracked (FR-026),
     // and finally advances link::HealthTracker::tick(). The remaining demand budget itself is
