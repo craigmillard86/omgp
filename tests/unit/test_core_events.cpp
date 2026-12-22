@@ -38,7 +38,8 @@
 //     detail layout is ruled (#110 F9) but absent from protocol/omgp-protocol.yaml, so this file
 //     keeps detail OPAQUE: a CHANNEL_SETTLED event here is asserted only as a ModuleEvent whose
 //     detail bytes arrive unchanged. No node here has a switch outstanding, so T036's later
-//     special case cannot change these expectations.
+//     special case cannot change these expectations — with one exception, the #1112 burst case,
+//     whose switches are on OTHER nodes and are never settled (no CHANNEL_SETTLED is ever queued).
 //   * It is NOT an oracle for an unallocated event code reaching the application:
 //     l3::decode_get_event_resp refuses an event_type outside §3.4's own set, so such an answer
 //     is IGNORED one layer below core/ (asserted directly, and recorded in
@@ -52,7 +53,12 @@
 //     period, 4000 us; derived, not executed). No case sweeps the arm phase. Beyond it the
 //     behaviour is the collision recorded in docs/OPEN-QUESTIONS.md 2026-11-23 and the RATIFIED
 //     2026-11-26 SC-002 entry (as corrected the same day). No case here asserts a breach as
-//     expected behaviour.
+//     expected behaviour, with ONE stated exception: `#1112 gap 3, ruled (a): ...` pins the
+//     superframe delay a burst of queued channel switches imposes on an event, which exceeds
+//     SC-002's bound at N = 12 already. That delay is what the maintainer's 2026-12-22 ruling on
+//     gap 3 (option (a), ratify the order as built) accepted; the case reports the simulated time
+//     against the bound and asserts only the superframe count (docs/OPEN-QUESTIONS.md 2026-12-22,
+//     #1112).
 //   * FR-026's fault threshold (a run of kEventRunFaultThreshold "more" answers, ruled 2026-11-24)
 //     and the fault's hold are core/core_types.hpp constants, read from there by every case
 //     below and never restated as literals — the engine's own policy where FR-026 says only
@@ -89,6 +95,7 @@ using omgp::core::LifecycleKind;
 using omgp::core::ParamRequestId;
 using omgp::core::ParamResult;
 using omgp::core::TranscriptEntry;
+using omgp_test::ChannelStep;
 using omgp_test::DescChunkStep;
 using omgp_test::ErrorStep;
 using omgp_test::EventStep;
@@ -484,6 +491,26 @@ class Rig {
         install(addr, pending, events);
     }
 
+    // `slots` occupied slots behind `addr`, every one answering IDENTIFY, READ_DESC and
+    // SELECT_CHANNEL from the same script and reporting NO events — the burst side of the #1112
+    // measurement. The SELECT_CHANNEL is ACCEPTED and never settled (protocol-l3 §3.2's acceptance
+    // with no completion), so no CHANNEL_SETTLED is ever queued and nothing behind these backplanes
+    // competes with the measured event for a GET_EVENT. A per-backplane script serves every slot,
+    // which is fine here for the same reason install_populated() gives: nothing is attributed by
+    // event to these modules.
+    void install_switchable(uint8_t addr, uint8_t slots) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        const uint32_t occupied = slots >= 32u ? 0xFFFFFFFFu : (1u << slots) - 1u;
+        steps.push_back(L3Step::of(SlotMapStep{slots, occupied, occupied}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(0u)}));
+        steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
+        steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
+                                                 static_cast<uint16_t>(descriptor_.bytes.size())}));
+        steps.push_back(L3Step::of(ChannelStep{false, 0u, 0u}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
     // A backplane with one occupied slot whose module NEVER answers IDENTIFY (the slot map and the
     // status block are scripted, nothing else), so it stays Identifying for ever and non-event
     // demand work stays pending for ever — the shape that keeps the FR-020 floor engaged.
@@ -716,6 +743,90 @@ size_t discovered_beside_flood(uint8_t flooders, uint8_t slots, uint32_t horizon
         }
     }
     return found;
+}
+
+// #1112 / gap 3 (docs/OPEN-QUESTIONS.md 2026-12-20 "T034-T036", ruled option (a) 2026-12-22): what
+// a burst of queued channel switches costs one module's event. Read off the transcript only.
+struct BurstDelay {
+    // The superframe of the event backplane's first STATUS poll after the arm.
+    uint32_t poll_sf = 0;
+    // The superframe of that node's first GET_EVENT.
+    uint32_t drain_sf = 0;
+    // SELECT_CHANNELs on the wire between the arm and the drain.
+    size_t switches_before = 0;
+    // SELECT_CHANNELs on the wire from the arm until the event is delivered.
+    size_t switches_total = 0;
+    // The superframe that carried the burst's last SELECT_CHANNEL.
+    uint32_t last_switch_sf = 0;
+    // Simulated time from the arm to the event's delivery by drain_callbacks().
+    uint64_t armed_to_delivery_us = 0;
+};
+
+// One module (behind its own backplane, so its event is attributable — the Rig comment's reason)
+// with ONE event armed, beside `others` Discovered modules that each have a channel switch queued
+// at the SAME instant the event is armed. `others` are spread over further backplanes at
+// LIMIT_max_slots_per_backplane each. Nothing else is pending: every module is Discovered, no
+// parameter operation is queued, so the FR-020 floor (which arbitrates only against non-event
+// work) is not what is measured.
+BurstDelay event_behind_switches(uint8_t others) {
+    Rig rig;
+    const uint8_t event_bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(event_bp);
+    uint8_t left = others;
+    uint8_t addr = static_cast<uint8_t>(event_bp + 1u);
+    while (left > 0u) {
+        REQUIRE(addr <= omgp::ADDR_backplane_max);
+        const uint8_t slots = left < omgp::LIMIT_max_slots_per_backplane
+                                  ? left
+                                  : static_cast<uint8_t>(omgp::LIMIT_max_slots_per_backplane);
+        rig.install_switchable(addr, slots);
+        left = static_cast<uint8_t>(left - slots);
+        ++addr;
+    }
+    rig.run_until([&] { return rig.discovered_ids().size() == others + 1u; }, 6000u);
+
+    size_t queued = 0;
+    for (const uint8_t id : rig.discovered_ids()) {
+        if (id == node) {
+            continue; // the event's own node has no switch: the burst is the OTHER nodes'
+        }
+        REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
+        ++queued;
+    }
+    REQUIRE(queued == others);
+    const size_t mark = rig.transcript().lines.size();
+    const uint64_t armed_us = rig.now_us();
+    rig.arm(event_bp, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0u, {0xE1u})});
+    rig.run_until([&] { return rig.recorder().events_of(node).size() == 1u; },
+                  static_cast<uint32_t>(others) + 64u);
+
+    BurstDelay out;
+    out.armed_to_delivery_us = rig.recorder().events_of(node).front().at_us - armed_us;
+    const std::vector<Line>& lines = rig.transcript().lines;
+    size_t poll = lines.size();
+    size_t drain = lines.size();
+    for (size_t i = mark; i < lines.size(); ++i) {
+        const TranscriptEntry& e = lines[i].entry;
+        if (poll == lines.size() && e.opcode == omgp::OP_GET_STATUS && e.dst == event_bp) {
+            poll = i;
+        }
+        if (drain == lines.size() && e.opcode == omgp::OP_GET_EVENT && e.node_id == node) {
+            drain = i;
+        }
+        if (e.opcode == omgp::OP_SELECT_CHANNEL) {
+            ++out.switches_total;
+            out.last_switch_sf = e.superframe;
+            if (drain == lines.size()) {
+                ++out.switches_before;
+            }
+        }
+    }
+    REQUIRE(poll < lines.size());
+    REQUIRE(drain < lines.size());
+    REQUIRE(poll < drain); // the drain was provoked by a poll issued AFTER the arm
+    out.poll_sf = lines[poll].entry.superframe;
+    out.drain_sf = lines[drain].entry.superframe;
+    return out;
 }
 
 } // namespace
@@ -1171,6 +1282,79 @@ TEST_CASE("FR-020 floor: events keep making progress while non-event work is pen
             INFO("drain " << i << " at superframe " << at[i] << ", previous " << at[i - 1]);
             CHECK(at[i] - at[i - 1] <= 2u); // the floor's "at least every second superframe"
         }
+    }
+}
+
+TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel switch — the burst "
+          "delay measured at N = 12 and at the largest reachable N, and pinned [events][us4]") {
+    // docs/OPEN-QUESTIONS.md 2026-12-20 "T034-T036", gap 3, ruled option (a) on 2026-12-22 ("ratify
+    // the order as built"; the 2026-12-22 rulings entry, item 5): channel switches are drained
+    // ahead of all three of R-07's rings and ahead of the FR-020 floor, and a pending switch is not
+    // counted by non_event_demand_pending(). This case is the falsifier gap 3 lacked and the
+    // ratified bound's pin. It asserts the delay the ruling ACCEPTED — never "no delay" — read off
+    // the transcript: superframes from the first STATUS poll of the event's backplane after the
+    // event is armed, to that node's first GET_EVENT.
+    //
+    // N: the switches queued for OTHER nodes at the instant the event is armed. 12 is the spec's
+    // reference rig. The issue named the ring's capacity, LIMIT_max_nodes, as the other end, but
+    // that is NOT REACHABLE through the API: select_channel() takes only a Discovered node, at most
+    // one switch per node (contracts/core-cpp.md §Engine; a property of core/'s current contents),
+    // and the generated module window holds fewer ids than the ring has slots (static_assert below)
+    // — one of which is the event's own node. So the worst case this engine can be driven to is
+    // every OTHER module id.
+    constexpr uint8_t kReference = 12;
+    constexpr uint8_t kLargest =
+        static_cast<uint8_t>(omgp::ADDR_module_max - omgp::ADDR_module_min);
+    static_assert(kLargest + 1u < omgp::LIMIT_max_nodes,
+                  "the module window is smaller than the channel ring; N = LIMIT_max_nodes would "
+                  "be reachable if this fails, and the case should measure it");
+    // Superframes the event waited, MEASURED 2026-12-22 on this rig and pinned as the ratified
+    // bound. Each is a structural consequence plus one rig fact: every queued switch goes on the
+    // wire before the event (the ruling), and the drain lands in the superframe AFTER the last
+    // switch; how many switches one superframe carries is admit_demand()'s budget on this rig,
+    // about four behind 4 enrolled backplanes (12 -> 3) and one behind 8 (111 -> 111). That the
+    // latter is the first-item exception alone, the polls of 8 backplanes leaving no room for a
+    // second item, is INFERRED from the counts, not traced.
+    constexpr uint32_t kReferenceDelay = 3;
+    constexpr uint32_t kLargestDelay = 111;
+
+    // Control: no burst, the drain rides in the same superframe as the poll that reported it. What
+    // makes the two measurements below a statement about the SWITCHES and not about the rig.
+    const BurstDelay none = event_behind_switches(0u);
+    CHECK(none.switches_total == 0u);
+    CHECK(none.drain_sf == none.poll_sf);
+
+    struct Arm {
+        uint8_t n;
+        uint32_t delay;
+    };
+    for (const Arm arm : {Arm{kReference, kReferenceDelay}, Arm{kLargest, kLargestDelay}}) {
+        const BurstDelay d = event_behind_switches(arm.n);
+        // Printed on failure. Had gap 3's ruled order NOT held, this would have printed a delay of
+        // 0, like the control above, with switches_before short of N — MEASURED 2026-12-22 by
+        // locally moving drain_channel_switches() after the event ring in issue_demand() (not
+        // committed): "N=12: ... GET_EVENT in 30 (delay 0), switches before the drain 3 of 4" and
+        // "N=111: ... (delay 0), switches before the drain 0 of 0", all four checks below red at
+        // both N. That is what makes the pinned numbers evidence rather than decoration. The
+        // simulated-time figure is reported, NOT asserted: it
+        // is what the ruling accepted against SC-002's bound (13970 us at N = 12 and 514680 us at
+        // N = 111 against 8000 us, measured 2026-12-22 — recorded in docs/OPEN-QUESTIONS.md).
+        INFO("N=" << static_cast<unsigned>(arm.n) << ": poll in superframe " << d.poll_sf
+                  << ", GET_EVENT in " << d.drain_sf << " (delay " << (d.drain_sf - d.poll_sf)
+                  << "), switches before the drain " << d.switches_before << " of "
+                  << d.switches_total << ", last switch in " << d.last_switch_sf << "; armed to "
+                  << "delivered " << d.armed_to_delivery_us << " us against SC-002's "
+                  << sc002_bound_us() << " us");
+        // N SELECT_CHANNELs reached the wire, and ALL of them before the event: the order the
+        // ruling ratified. (A count, not per-node identity: that each node's switch goes out once
+        // is tests/unit/test_core_channel.cpp's subject, not this case's.)
+        CHECK(d.switches_total == static_cast<size_t>(arm.n));
+        CHECK(d.switches_before == static_cast<size_t>(arm.n));
+        // The event was not starved past the burst: it drains in the very next superframe.
+        CHECK(d.drain_sf == d.last_switch_sf + 1u);
+        // The pin. A change in EITHER direction means the ratified bound in docs/OPEN-QUESTIONS.md
+        // (2026-12-22, #1112) no longer describes this engine and must be revisited by a human.
+        CHECK(d.drain_sf - d.poll_sf == arm.delay);
     }
 }
 
