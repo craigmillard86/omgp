@@ -8998,3 +8998,49 @@ more" is **inferred** from the pinned delay-equals-N relation, not measured.
 decision; the 2026-12-22 maintainer ruling (item 5) is untouched. **Amends:** the entry above,
 "#1112, gap 3 applied" (its table row and consequence 2), by this appended correction rather than
 by editing it. **Supersedes:** none. **Related:** #1112, PR #1371, spec SC-002.
+
+## 2026-12-22 — #1112 second correction: the pinned case's own name and comment carried the overclaim the entry above said they did not
+
+**Context.** The entry above ("#1112 correction") states that "the case's own comment was already
+accurate ... only the prose promoting that design choice into an API limit was wrong". That
+statement is itself wrong, raised by both the review and the red team of PR #1371 at head
+`66e266a` and confirmed here by reading the file. At that head
+`tests/unit/test_core_events.cpp` carried the overclaim in two places the correction did not touch:
+
+- the TEST_CASE identity string — "the burst delay measured at N = 12 and at **the largest
+  reachable N**" — the one string every reader, every `ctest -R`/Catch2 filter and both amended
+  `specs/` artefacts reach the pinned case by; and
+- the in-body comment "— one of which is the event's own node. So **the worst case this engine can
+  be driven to** is every OTHER module id", which states the API-limit reading in terms.
+
+**What changed.** `tests/unit/test_core_events.cpp` only, and in prose only — no assertion, pinned
+number, `static_assert`, rig or `core/` file changes, and `UNIT_TEST_FLOOR` is unaffected (no check
+is added or removed):
+
+- the case name's tail now reads "at N = 111, the largest burst queued for OTHER nodes"; the
+  `"#1112 gap 3, ruled (a): ..."` prefix that `data-model.md` §6 and `research.md` R-07 cite is
+  deliberately unchanged;
+- the comment now says N = 111 is this case's design choice and that N = 112 — the event's own node
+  included — is reachable, with the reachability labelled *by construction from `core/`'s current
+  contents* and the 112-superframe figure labelled as *reported by PR #1371's red team on a scratch
+  harness, not re-run and not pinned here*;
+- `kLargest`/`kLargestDelay` are renamed `kOtherNodes`/`kOtherNodesDelay`, so the identifier does
+  not carry the claim either;
+- the comment calling `drain_sf == last_switch_sf + 1` "a structural consequence" is corrected: it
+  is a measurement at the two pinned N. PR #1371's red team reports the drain landing in the SAME
+  superframe as the last switch at N = 1, 4, 5 and 16, so the "+1" does not generalise. The
+  assertion is retained unchanged — it is pinned at N = 12 and N = 111, where it was measured.
+
+**Claim labels (CLAUDE.md rule 11).** "N = 112 is reachable" — **by construction from `core/`'s
+current contents** (`select_channel()`'s two-check admission test), a control, not a guarantee.
+"N = 112 costs 112 superframes" and "the +1 relation fails at N <= 16" — **reported by the
+adversarial review of PR #1371**, each from a scratch harness that `#include`s this test file; NOT
+re-measured in that PR and NOT pinned by any committed case. Everything the committed case asserts
+is unchanged and remains **demonstrated by** that case at N = 0, 12 and 111.
+
+**Ruling:** none required — a factual correction to agent-written prose, as the entry above was;
+the 2026-12-22 maintainer ruling (item 5) and every pinned number stay untouched. **Amends:** the
+entry above, "#1112 correction" (its "What stands unchanged" paragraph: the sentence absolving the
+case's own comment, and its "No test, pin or `core/` file changes" — a test file's prose does change
+here), by this appended correction rather than by editing it. **Supersedes:** none. **Related:**
+#1112, PR #1371, spec SC-002.

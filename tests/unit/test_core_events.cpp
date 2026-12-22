@@ -1286,7 +1286,8 @@ TEST_CASE("FR-020 floor: events keep making progress while non-event work is pen
 }
 
 TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel switch — the burst "
-          "delay measured at N = 12 and at the largest reachable N, and pinned [events][us4]") {
+          "delay measured at N = 12 and at N = 111, the largest burst queued for OTHER nodes, and "
+          "pinned [events][us4]") {
     // docs/OPEN-QUESTIONS.md 2026-12-20 "T034-T036", gap 3, ruled option (a) on 2026-12-22 ("ratify
     // the order as built"; the 2026-12-22 rulings entry, item 5): channel switches are drained
     // ahead of all three of R-07's rings and ahead of the FR-020 floor, and a pending switch is not
@@ -1299,24 +1300,33 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
     // reference rig. The issue named the ring's capacity, LIMIT_max_nodes, as the other end, but
     // that is NOT REACHABLE through the API: select_channel() takes only a Discovered node, at most
     // one switch per node (contracts/core-cpp.md §Engine; a property of core/'s current contents),
-    // and the generated module window holds fewer ids than the ring has slots (static_assert below)
-    // — one of which is the event's own node. So the worst case this engine can be driven to is
-    // every OTHER module id.
+    // and the generated module window holds fewer ids than the ring has slots (static_assert
+    // below). N = 111 is NOT the largest burst either, and this case does not claim it is: the
+    // window holds 112 ids and the whole of select_channel()'s admission test (param_target_ready()
+    // then switch_outstanding) excludes neither a node with an event pending nor the event's own
+    // node, so a burst of 112 — the event's own node included — is reachable (BY CONSTRUCTION from
+    // core/'s current contents) and was measured at 112 superframes by the adversarial review of
+    // PR #1371 on a scratch harness (REPORTED there, not re-run and not pinned here). Measuring the
+    // OTHER-nodes burst is this case's design choice; N = 112 is docs/OPEN-QUESTIONS.md 2026-12-22
+    // ("#1112 correction") and a follow-up.
     constexpr uint8_t kReference = 12;
-    constexpr uint8_t kLargest =
+    constexpr uint8_t kOtherNodes =
         static_cast<uint8_t>(omgp::ADDR_module_max - omgp::ADDR_module_min);
-    static_assert(kLargest + 1u < omgp::LIMIT_max_nodes,
+    static_assert(kOtherNodes + 1u < omgp::LIMIT_max_nodes,
                   "the module window is smaller than the channel ring; N = LIMIT_max_nodes would "
                   "be reachable if this fails, and the case should measure it");
     // Superframes the event waited, MEASURED 2026-12-22 on this rig and pinned as the ratified
-    // bound. Each is a structural consequence plus one rig fact: every queued switch goes on the
-    // wire before the event (the ruling), and the drain lands in the superframe AFTER the last
-    // switch; how many switches one superframe carries is admit_demand()'s budget on this rig,
-    // about four behind 4 enrolled backplanes (12 -> 3) and one behind 8 (111 -> 111). That the
-    // latter is the first-item exception alone, the polls of 8 backplanes leaving no room for a
-    // second item, is INFERRED from the counts, not traced.
+    // bound. One structural part, two rig facts: every queued switch goes on the wire before the
+    // event (the ruling) is structural; that the drain lands in the superframe AFTER the last
+    // switch is MEASURED AT THESE TWO N ONLY and is NOT a structural consequence (the adversarial
+    // review of PR #1371 REPORTS it landing in the SAME superframe as the last switch at N = 1, 4,
+    // 5 and 16 — not re-run here, and no N below 12 is pinned by this case); and how many switches
+    // one superframe carries is admit_demand()'s budget on this rig, about four behind 4 enrolled
+    // backplanes (12 -> 3) and one behind 8
+    // (111 -> 111). That the latter is the first-item exception alone, the polls of 8 backplanes
+    // leaving no room for a second item, is INFERRED from the counts, not traced.
     constexpr uint32_t kReferenceDelay = 3;
-    constexpr uint32_t kLargestDelay = 111;
+    constexpr uint32_t kOtherNodesDelay = 111;
 
     // Control: no burst, the drain rides in the same superframe as the poll that reported it. What
     // makes the two measurements below a statement about the SWITCHES and not about the rig.
@@ -1328,7 +1338,7 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
         uint8_t n;
         uint32_t delay;
     };
-    for (const Arm arm : {Arm{kReference, kReferenceDelay}, Arm{kLargest, kLargestDelay}}) {
+    for (const Arm arm : {Arm{kReference, kReferenceDelay}, Arm{kOtherNodes, kOtherNodesDelay}}) {
         const BurstDelay d = event_behind_switches(arm.n);
         // Printed on failure. Had gap 3's ruled order NOT held, this would have printed a delay of
         // 0, like the control above, with switches_before short of N — MEASURED 2026-12-22 by
@@ -1350,7 +1360,10 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
         // is tests/unit/test_core_channel.cpp's subject, not this case's.)
         CHECK(d.switches_total == static_cast<size_t>(arm.n));
         CHECK(d.switches_before == static_cast<size_t>(arm.n));
-        // The event was not starved past the burst: it drains in the very next superframe.
+        // The event was not starved past the burst: at both pinned N it drains in the superframe
+        // right after the last switch. A MEASUREMENT at these N, not a general relation (see above:
+        // at small N the drain shares the last switch's superframe), pinned for the same reason the
+        // delay is.
         CHECK(d.drain_sf == d.last_switch_sf + 1u);
         // The pin. A change in EITHER direction means the ratified bound in docs/OPEN-QUESTIONS.md
         // (2026-12-22, #1112) no longer describes this engine and must be revisited by a human.
