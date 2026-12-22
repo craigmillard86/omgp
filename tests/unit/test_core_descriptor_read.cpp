@@ -29,6 +29,7 @@
 #include "link/link_types.hpp"
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
+#include "required_records.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -209,6 +210,9 @@ Descriptor make_descriptor() {
                                           static_cast<uint8_t>(__builtin_strlen(name))}) ==
             omgp::l3::Status::Ok);
     REQUIRE(writer.add_model_id(omgp::l3::ModelIdRec{0x5150, 7, 1}) == omgp::l3::Status::Ok);
+    // #1257: the engine admits only a descriptor the streaming validator accepts, so the
+    // records this fixture does not care about are completed with §4.1's required set.
+    omgp_test::add_missing_required(writer, buf);
     Descriptor d;
     d.bytes.assign(buf, buf + writer.size());
     d.crc = omgp::l3::descriptor_crc(d.bytes.data(), d.bytes.size());
