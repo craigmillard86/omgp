@@ -1,0 +1,60 @@
+# Scenario: a backplane cascade against an application that does not drain (#1113 / #1066;
+# spec FR-021, FR-022, User Story 5 AS4/AS5; data-model.md §8a).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only and asserts nothing about
+# the host-core today. The rig-level half of #1066 is pinned, for now, by the `#1066: ...` cases in
+# tests/unit/test_core_lifecycle.cpp. (CLAUDE.md names tests/scenarios/SCHEMA.md as the scenario
+# schema; that file does not exist, so this follows the shape of the committed scenarios.)
+#
+# Verifies (once the runner exists): the application stops draining until the §8a lifecycle ring
+# is full; bp1 then goes silent, so its BackplaneSuspect is refused and counted in
+# dropped_lifecycle_deliveries while its module's NodeSuspect is owed instead — a report still on
+# its way is never counted as lost. Once the application drains again, the owed NodeSuspect is
+# delivered — and NodeOffline, when the dwell runs out, is never delivered for a module whose
+# NodeSuspect the application did not receive. The restore direction is the mirror: a
+# NodeRecovered the full ring refuses is re-offered once there is room.
+name: f3-cascade-report-lost
+requirement: "spec-003 FR-021, FR-022, US5 AS4/AS5 (data-model.md §8a; #1113, #1066, #1061)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/ts808.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  # The application stops draining and falls a whole ring behind.
+  - app: {drain: false}
+  - fill_lifecycle_ring: {}
+  # bp1 goes silent: BackplaneSuspect and the cascade's NodeSuspect meet a full ring.
+  - override: {source: bp1, answer: silence}
+  - advance_ms: 100
+  - expect: {node: bp1/slot0, state: SUSPECT}
+  - expect_counter: {name: dropped_lifecycle_deliveries, at_least: 1}   # bp1's own notice
+
+  - expect_counter: {name: dropped_param_result_deliveries, equals: 0}
+  # The application drains again: the owed NodeSuspect arrives, exactly once.
+  - app: {drain: true}
+  - advance_ms: 50
+  - expect_event_count: {source: bp1/slot0, type: NODE_SUSPECT, count: 1}
+  # The dwell runs out: NodeOffline follows the NodeSuspect, never alone.
+  - advance_ms: 1100
+  - expect_event_order: {source: bp1/slot0, types: [NODE_SUSPECT, NODE_OFFLINE]}
+  # Restore direction: the ring is full again when bp1 recovers.
+  - app: {drain: false}
+  - fill_lifecycle_ring: {}
+  - clear_override: {source: bp1}
+  - advance_ms: 200
+  - expect: {node: bp1/slot0, state: READY}
+  - app: {drain: true}
+  - advance_ms: 50
+  - expect_event_count: {source: bp1/slot0, type: NODE_RECOVERED, count: 1}

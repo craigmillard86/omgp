@@ -479,6 +479,9 @@ TEST_CASE("the lifecycle ring refuses the NEWEST enqueue when full, counts it, a
     // than silently reordering or evicting an older, possibly more urgent, notice".
     REQUIRE_FALSE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::BusFault, 0xEE)));
     REQUIRE(rig.engine.dropped_deliveries() == 1);
+    // #1061: the refusal is attributed to the lifecycle stream, and only to it.
+    REQUIRE(rig.engine.dropped_lifecycle_deliveries() == 1);
+    REQUIRE(rig.engine.dropped_param_result_deliveries() == 0);
 
     rig.engine.drain_callbacks();
 
@@ -508,6 +511,9 @@ TEST_CASE("the param-result ring refuses the NEWEST enqueue when full, counts it
     REQUIRE(rig.engine.dropped_deliveries() == 0);
     REQUIRE_FALSE(Seam::enqueue_param_result(rig.engine, 0xEE, ok_result(0xFFFF)));
     REQUIRE(rig.engine.dropped_deliveries() == 1);
+    // #1061: the refusal is attributed to the param-result stream, and only to it.
+    REQUIRE(rig.engine.dropped_param_result_deliveries() == 1);
+    REQUIRE(rig.engine.dropped_lifecycle_deliveries() == 0);
 
     rig.engine.drain_callbacks();
     REQUIRE(rig.rec.param_calls == kCap);
@@ -544,6 +550,43 @@ TEST_CASE("the two pending rings are independent", "[core][callbacks]") {
         REQUIRE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::NodeRemoved, 4)));
         REQUIRE(rig.engine.dropped_deliveries() == 1);
     }
+}
+
+TEST_CASE("#1061: a refused lifecycle push and a refused param-result push are counted separately "
+          "and sum to dropped_deliveries()",
+          "[core][callbacks]") {
+    // data-model.md §8a: one total, now split by stream so an application that sees the total
+    // move can tell a lost health/presence notice from a lost parameter result. Distinct refusal
+    // counts per stream (3 and 2), so a swapped attribution or a counter fed by both sites fails.
+    Rig rig;
+    for (size_t i = 0; i < kCap; ++i) {
+        REQUIRE(Seam::enqueue_lifecycle(
+            rig.engine, lifecycle(LifecycleKind::NodeDiscovered, static_cast<uint8_t>(i))));
+        REQUIRE(Seam::enqueue_param_result(rig.engine, static_cast<ParamRequestId>(i),
+                                           ok_result(static_cast<uint16_t>(i))));
+    }
+    REQUIRE(rig.engine.dropped_lifecycle_deliveries() == 0);
+    REQUIRE(rig.engine.dropped_param_result_deliveries() == 0);
+
+    for (unsigned i = 0; i < 3; ++i) {
+        REQUIRE_FALSE(
+            Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::NodeSuspect, 0xEE)));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE_FALSE(Seam::enqueue_param_result(rig.engine, 0xEE, ok_result(0xFFFF)));
+    }
+    CHECK(rig.engine.dropped_lifecycle_deliveries() == 3);
+    CHECK(rig.engine.dropped_param_result_deliveries() == 2);
+    CHECK(rig.engine.dropped_deliveries() == 5);
+    CHECK(rig.engine.dropped_lifecycle_deliveries() +
+              rig.engine.dropped_param_result_deliveries() ==
+          rig.engine.dropped_deliveries());
+
+    // A drain frees room but forgives nothing: the counts never decrease.
+    rig.engine.drain_callbacks();
+    CHECK(rig.engine.dropped_lifecycle_deliveries() == 3);
+    CHECK(rig.engine.dropped_param_result_deliveries() == 2);
+    CHECK(rig.engine.dropped_deliveries() == 5);
 }
 
 TEST_CASE("a default drain delivers what was pending when it was called, not what a callback "

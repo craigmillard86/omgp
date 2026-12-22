@@ -398,7 +398,27 @@ unit_sources_plain() {
 # before commit). That run also reproduced the total on a second stage_unit run at this head.
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
-UNIT_TEST_FLOOR=10682823
+# Raised 2026-12-22 by #1113 (the #1066/#1061 cases plus post-10682828 growth on main) to the same
+# total-5 rule: total 11704794 at that branch's head after the review-fix round (the owed-report
+# counting case added 3199 checks over the 11701595 counted before it); at
+# UNIT_TEST_FLOOR=11704795 `./pipeline.sh unit` printed "executed check count (11704794) below
+# floor (11704795)" (demonstrated on that branch; constant reverted before commit). Total-6
+# (test_link_interfaces stopping) is 11704788, below the floor — arithmetic, as above.
+# Raised again 2026-12-22 by #1113's review-fix round 2 (the two cancelled-owed-report cases, red
+# team round 2 finding 1, added 6405 checks): total 11711199, floor total-5.
+# Raised again 2026-12-22 by #1113's review-fix round 3 (review round 4 finding 1): round 2's
+# floor was left at 11711194 after commit 5603342 added the two mutant-killing cases
+# (tests/unit/test_core_lifecycle.cpp), which took the total to 11716985 — total-5791, so the
+# "total-5" rule above had stopped holding and the smallest binary stopping would no longer have
+# fired the gate. Restored to the rule: total 11716985, floor total-5 = 11716980 (demonstrated by
+# `./pipeline.sh build unit` at 5603342: "executed 11716985 check(s) (ctest path)", 35/35 passed).
+# Total-6 (test_link_interfaces, still the smallest at 6 checks in this run's per-binary EXECUTED
+# lines) is 11716979, below the floor — arithmetic, as above, and a property of the repo's current
+# contents. The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=11716986, one above
+# the total, `./pipeline.sh unit` printed "executed check count (11716985) below floor (11716986)"
+# and exited 1 while all 35 binaries passed (demonstrated on this branch; constant reverted before
+# commit).
+UNIT_TEST_FLOOR=11716980
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

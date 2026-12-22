@@ -347,7 +347,34 @@ struct ParamResultDelivery { ParamRequestId id; ParamResult result; };
 // uint32_t dropped_deliveries_ = 0;  // enqueue onto a full ring refuses (drop-newest) and
                                        // counts here rather than silently reordering or
                                        // evicting an older, possibly more urgent, notice
+// uint32_t dropped_lifecycle_deliveries_ = 0;     // #1061: the same refusals, split by
+// uint32_t dropped_param_result_deliveries_ = 0;  // ring; the two always sum to the total
 ```
+
+*(Amended 2026-12-22, #1113.)* **Per-stream counts (#1061).** Every refusal increments
+`dropped_deliveries_` and exactly one of the two per-stream counts, so an application can tell a
+lost lifecycle notice from a lost parameter result; `dropped_deliveries()` keeps its meaning (the
+total). All three are read-only accessors of the same name. **Owed health reports (#1066).** A
+module's `NodeSuspect`, `NodeOffline` or `NodeRecovered` that the lifecycle ring has no room for is
+*owed*, not dropped — the engine records per node what the application has been told and re-offers
+the difference once per superframe, in trunk §7's order (`NodeRecovered` for an episode the
+application was told of, then `NodeSuspect`, then `NodeOffline`). These three kinds are therefore
+offered **only into a ring with room**, so none of the three counters ever moves for them: a counter
+that moved for a notice still on its way would be a false report of loss. So the application never
+receives `NodeOffline` for a module whose `NodeSuspect` it did not receive. *(Amended again
+2026-12-22, red team round 2.)* A later transition of the same module may **cancel** an owed report
+rather than let it land — the engine converges what the application has been told towards the
+latched state, so a report the state has moved past is never offered again. A cancelled report is
+reported nowhere and counted nowhere, and that is a **class**, not a single case: an owed
+`NodeSuspect` or `NodeOffline` cancelled by the module recovering (an episode that opened and
+closed entirely while the ring was full is one shape of this) and an owed `NodeRecovered` cancelled
+by a fresh degrade. What the application loses is the knowledge that an intermediate transition
+happened; what it never loses, for a module that stays in use, is agreement about the module's
+*current* state — which is why no count is raised: module health is readable through the callback
+stream alone, so a count here would name nothing the application could re-read. Recorded in
+docs/OPEN-QUESTIONS.md (2026-12-22) as a ruling a maintainer may overturn. Drop-newest, and its
+counting, are unchanged for every other kind, this backplane's own
+`BackplaneSuspect`/`BackplaneOffline` and a departing module's `NodeRemoved` included.
 
 ## 9. Superframe budget state (R-11)
 
