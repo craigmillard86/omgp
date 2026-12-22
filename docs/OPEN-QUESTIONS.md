@@ -8673,7 +8673,7 @@ being absent from that run's failure output. That demotion never reads `cost_est
 `duration_us` equals `last_measured_duration_us` at `:1333`, are **by construction** from the
 current source — a control on today's code, not a guarantee.
 
-**Ruling:** pending — human. **Amends:** none. **Supersedes:** none. **Related:** #719, #1293,
+**Ruling:** human, 2026-12-22, in the maintainer-directed session: **(b)**, the backplane demotion comparison in `account_overrun()` ("use the demotion comparison"); quickstart §4 corrected accordingly (#1293). **Amends:** none. **Supersedes:** none. **Related:** #719, #1293,
 spec SC-007/FR-027/FR-028, research.md R-11.
 
 ## 2026-12-22 — T049 (#720): `core/` does nothing with IDENTIFY's `major`, so protocol-l3 §4.2's major-mismatch refusal is unimplemented and unspecified for feature 003
