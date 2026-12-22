@@ -27,13 +27,19 @@ discriminated anything, at either the original 248 cap or the corrected 232 one 
 ```bash
 python3 tools/diffcheck.py                            # includes the new bp_slot_map_* vectors
 ```
-Expected: the L3 payload differential line reports the new vectors byte-identical both ways.
+Expected: the diffcheck line reports C++ and Python agreeing on every case (`diffcheck: N cases,
+C++ and Python agree (...)`). There is no per-vector line: the golden vectors reach diffcheck only
+as its `invalid` truncation corpus, and the vectors themselves are checked by the `unit` stage.
 **Discriminating check** (do not commit): in `l3/l3_payload.cpp`, off-by-one the bitmap length
 computation (`ceil(slot_count/8)` → `slot_count/8`) → `decode_bp_slot_map_resp` reports
 `LengthMismatch` on `msg_bp_slot_map_resp` (`slot_count = 4`; `ceil(4/8) = 1` byte per bitmap,
 but plain integer division gives 0 — a slot_count that is *not* a multiple of 8 is required for
 this to discriminate at all, unlike the full-occupancy vector's `slot_count = 232`, exactly
-`8 × 29`), diffcheck fails naming the vector; restore → passes.
+`8 × 29`). That `LengthMismatch` is reported by the **unit** stage (`test_l3_payload` names
+`msg_bp_slot_map_resp`); diffcheck fails too, but on a *random* `BP_SLOT_MAP` message whose
+`slot_count` is not a multiple of 8 (`diffcheck: MESSAGE MISMATCH (seed=..., index=...)`), not
+on the vector. Restore → both pass. *(Corrected 2026-12-22, #1293 item 1: observed in T048's run,
+#719.)*
 
 ## 3. A newly powered rig discovers itself (US1)
 
@@ -60,18 +66,27 @@ the burst's last item completes after `ceil(40 / items-per-superframe)` superfra
 fewer (budget honoured) and never stalling past that (no starvation). **Discriminating check**:
 swap the demand-drain order in `core_engine.cpp` to param-queue-first → a concurrent
 `EventDrainItem` scripted for the same superframes is delayed past `backplane poll period + 2
-× TRUNK_T_poll_us`, and the SC-002 latency assertion in this same binary fails naming the
-event's actual vs. bound latency.
+× TRUNK_T_poll_us`. `test_core_scheduler` fails on its superframe-count and ordering
+assertions; the SC-002 actual-vs-bound latency assertion fails in **`test_core_events`**, in its
+`[concurrent-load]` case "AS1/FR-020/SC-002: the bound holds while a 40-operation parameter burst
+competes for the same budget" (the case §6 says is shared). *(Corrected 2026-12-22, #1293 item 2:
+the latency assertion is not in `test_core_scheduler`.)*
 
 **SC-007 (2026-09-21 hardening amendment)**: a backplane scripted to answer every status poll
 costing several times an honest poll's duration (padded `ERROR.detail`) has its own modules'
 demand items demoted within a bounded number of superframes — `LifecycleKind::Demoted`
 delivered, `demoted_is_backplane` set — while every OTHER enrolled backplane's own status poll
 still appears in every superframe's transcript throughout, unaffected. **Discriminating
-check**: hardcode the worst-case-bound estimate instead of using
-`last_measured_duration_us` → the demotion never fires (or fires against the wrong target),
-and the transcript assertion naming which backplane got demoted, and by which superframe,
-fails.
+check**: in `CoreEngine::account_overrun()` (`core/core_engine.cpp`), the backplane arm's demotion
+comparison, replace the measured `duration_us` with the worst-case bound (`const bool over =
+worst_case_transaction_us(wire_rate_) > share;`) → demotion fires against the wrong target: the
+SC-007 case "SC-007/FR-027/FR-028: a backplane whose answers cost several times an honest poll
+..." in `test_core_scheduler` fails, and so does the honest-rig case that expects no backplane
+demoted. *(Corrected 2026-12-22, #1293 item 3, maintainer ruling: this is the mutation meant. The
+earlier wording, "hardcode the worst-case-bound estimate instead of using
+`last_measured_duration_us`", read literally lands in `cost_estimate()`; that breaks admission and
+ordering cases but leaves the SC-007 case green, because demotion is decided in
+`account_overrun()` from the measured duration, not from `cost_estimate()`.)*
 
 ## 5. A channel switch completes and the application is told (US3)
 
@@ -100,8 +115,12 @@ traffic" case (shared with #4's binary via a tagged `[concurrent-load]` case).
 SC-002 bound in the same run; once the flooding node's measured delivery rate exceeds budget,
 `LifecycleKind::NodeEventFault` is delivered and no further `Master::begin` calls target that
 node's `GET_EVENT` until a later window brings its rate back down. **Discriminating check**:
-remove the K=1 cap (drain a node's whole backlog per turn) → the well-behaved node's event
-latency assertion fails once the flooding node's script is added to the same run.
+remove the K=1 cap (drain a node's whole backlog per turn) → the FR-025 per-turn assertions
+fail: in `test_core_events`, "FR-025: at most one GET_EVENT per node per superframe turn, whatever
+remaining_count ..."; in `test_core_scheduler`, "FR-025: at most one GET_EVENT per node per
+superframe, however many events that node ..." and "FR-025: one node's queued events do not delay
+another node's". *(Corrected 2026-12-22, #1293 item 4: no SC-006 latency case is among the
+failures; the FR-025 cases are the ones that discriminate.)*
 
 ## 7. The application always knows which nodes are live (US5, R-03)
 
