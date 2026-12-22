@@ -58,9 +58,10 @@
 //   * It is NOT a rig-level oracle. The scenario runner, VirtualTransport and the virtual rig are
 //     F4's and do not exist (sim/, cli/, transport/ are empty); MockL3Node is a message-level
 //     double, not a rig substitute (R-08). Rig-level evidence for User Story 5 is owed when F4
-//     lands; the scenario YAML that is committed for it — tests/scenarios/f3-settle-timeout.yaml
-//     and, for the #1350 cases at the foot of this file, f3-bridged-error-not-alive.yaml — is
-//     checked for SHAPE only today, and says so in its own header.
+//     lands; the scenario YAML that is committed for it — tests/scenarios/f3-settle-timeout.yaml,
+//     and f3-bridged-error-not-alive.yaml for the #1350 ERROR allowlist, whose cases are
+//     tests/unit/test_core_evidence.cpp's — is checked for SHAPE only today, and says so in its
+//     own header.
 //   * "No callback fires from inside run_superframe()" is PROVED BY CONSTRUCTION only for the
 //     ring mechanism (data-model.md §8a: drain_callbacks() holds the only two call sites). That no
 //     producer bypasses it is DEMONSTRATED BY `FR-021: ...` below over the superframes that
@@ -87,9 +88,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
-#include <string>
 #include <vector>
 
 using omgp::core::CoreCallbacks;
@@ -141,21 +140,6 @@ struct CoreEngineTestSeam {
     // demonstrated by the rig-level AS4 case, which never touches this accessor.
     static void tick_liveness(CoreEngine& engine, uint64_t now_us) {
         engine.tick_node_liveness(now_us);
-    }
-    // #1350: classify_module_answer() for a GET_EVENT answer, by name, so a case can pin the
-    // classifier's verdict on a frame the mock cannot script (an ERROR code this build does not
-    // allocate: l3::encode_error_resp() refuses to emit one, by design).
-    static const char* classify_event_drain(const CoreEngine& engine, const uint8_t* resp,
-                                            size_t len) {
-        switch (engine.classify_module_answer(CoreEngine::TxKind::EventDrain, resp, len)) {
-        case CoreEngine::ModuleEvidence::Alive:
-            return "Alive";
-        case CoreEngine::ModuleEvidence::Unreachable:
-            return "Unreachable";
-        case CoreEngine::ModuleEvidence::Inconclusive:
-            return "Inconclusive";
-        }
-        return "?";
     }
 };
 } // namespace omgp::core
@@ -1680,138 +1664,4 @@ TEST_CASE("CLAUDE.md rule 4: the module thresholds ARE trunk §7's generated sym
     CHECK(kModuleOfflineAfterSuspectUs ==
           static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u);
     CHECK(omgp::TRUNK_suspect_after_failures > 1u);
-}
-
-// =================================================================================================
-// #1350 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core
-// backlog", item 2): only a bridged ERROR code that shows the MODULE parsed the request is proof of
-// life — ERR_BAD_PAYLOAD, ERR_UNKNOWN_OPCODE, ERR_NOT_PERMITTED. ERR_INTERNAL, which trunk §8 lets
-// a backplane answer on the module's behalf, and any code this build does not allocate are neutral.
-// =================================================================================================
-
-namespace {
-
-// A module taken to a delivered NodeOffline by its backplane disowning the slot, then answered on
-// every further GET_EVENT with ERROR/`code`. Returns the module's id.
-//
-// The dwell is crossed through the tick_liveness SEAM, at the exact instant it expires, rather
-// than by running the engine for a second of simulated time (`run_for`). What these two cases are
-// an oracle for is what a LATER bridged answer does to a NodeOffline the application has already
-// been told about, so the PRECONDITION they need is a delivered NodeOffline and nothing else, and
-// it is REQUIREd below either way. That the production superframe reaches NodeOffline on its own,
-// with no seam, is DEMONSTRATED BY the `US5 AS4: the production superframe reaches NodeOffline on
-// its own, with no seam` case, which is written for exactly that and touches no accessor; the
-// exact-instant boundary is `US5 AS4: a SUSPECT module is reported NodeOffline after exactly
-// TRUNK_offline_after_suspect_ms`, whose idiom this is. Neither case's assertions change here.
-//
-// WHY IT MATTERS, since it is otherwise a stylistic choice (#1377, CI run 51128298656): run_for()
-// drives the engine one BYTE time (10 us at TRUNK_bit_rate) at a time, so one dwell is ~100 200
-// superframe steps and ~54 ms of this binary's ~770 ms — and under Mull's instrumentation the
-// whole binary runs ~24x slower (MEASURED: that run's test_core_events, test_core_discovery and
-// test_core_descriptor_read each took 23-24x their ctest time), which puts it at Mull's 20 s
-// per-run timeout (tools/mutate.cfg timeout_ms). Two more dwells took the oracle for this very
-// diff's own changed lines OVER it: its warmup run was killed, the runner wrote no report, and the
-// four mutants on core/core_engine.cpp's new allowlist — which the cases below DO kill — were
-// counted as unlabelled survivors. The seam leaves the behaviour asserted identical and the
-// binary cheaper than it was before this feature.
-uint8_t offline_then_answered_with(Rig& rig, uint8_t code) {
-    const uint8_t bp = omgp::ADDR_backplane_min;
-    const uint8_t node = rig.bring_up(bp);
-    rig.recorder().clear();
-    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET); // the module dies
-    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_drain_transaction(node);
-    }
-    REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
-    const uint64_t since = Bk::node(rig.engine(), node).suspect_since_us;
-    REQUIRE(since != 0u);
-    // trunk §7's dwell, expired to the microsecond. tick_node_liveness() stamps nothing from the
-    // instant it is handed, so the rig's own clock — which the drains below go on advancing from
-    // where it stands — is left consistent; an already-offline node is skipped by that same
-    // function, so no later tick re-reports it either (asserted by both callers).
-    Bk::tick_liveness(rig.engine(), since + kModuleOfflineAfterSuspectUs);
-    rig.engine().drain_callbacks();
-    REQUIRE(rig.recorder().count(LifecycleKind::NodeOffline) == 1u);
-    rig.arm_bridged_error(bp, code);
-    return node;
-}
-
-} // namespace
-
-TEST_CASE(
-    "#1350: a bridged ERR_INTERNAL never reverses a delivered NodeOffline — trunk §8 lets the "
-    "backplane send it on the module's behalf") {
-    Rig rig;
-    const uint8_t node = offline_then_answered_with(rig, omgp::ERR_INTERNAL);
-    const uint8_t failures_before = Bk::node(rig.engine(), node).consecutive_failures;
-    for (unsigned i = 0; i < 2u * omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_drain_transaction(node);
-    }
-    CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
-    CHECK(Bk::node(rig.engine(), node).offline);
-    CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
-    // Neutral, not a failure either: the run stands exactly where it stood.
-    CHECK(static_cast<unsigned>(Bk::node(rig.engine(), node).consecutive_failures) ==
-          static_cast<unsigned>(failures_before));
-    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
-    CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 1u);
-}
-
-TEST_CASE("#1350: a bridged ERR_BAD_PAYLOAD from the same offline module IS proof of life — "
-          "reported NodeRecovered once, its run cleared") {
-    // The discriminating twin of the case above: the byte-identical shape, one payload byte
-    // apart, reaching the opposite state.
-    Rig rig;
-    const uint8_t node = offline_then_answered_with(rig, omgp::ERR_BAD_PAYLOAD);
-    rig.module_drain_transaction(node);
-    CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 1u);
-    CHECK_FALSE(Bk::node(rig.engine(), node).offline);
-    CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
-    CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
-    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
-        rig.module_drain_transaction(node);
-    }
-    CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 1u); // once, not once per answer
-}
-
-TEST_CASE("#1350 (CLAUDE.md rule 7): the classifier's verdict per bridged ERROR code, including a "
-          "code this build does not allocate") {
-    Rig rig;
-    const uint8_t node = omgp::ADDR_module_min;
-    // The lowest code ERROR_CODES does not allocate, derived so allocating it in the YAML moves
-    // the case on instead of silently testing a known code.
-    uint8_t unallocated = 0;
-    for (unsigned c = 1u; c <= 0xFFu && unallocated == 0u; ++c) {
-        bool known = false;
-        for (const uint8_t k : omgp::ERROR_CODES) {
-            known = known || k == static_cast<uint8_t>(c);
-        }
-        if (!known) {
-            unallocated = static_cast<uint8_t>(c);
-        }
-    }
-    REQUIRE(unallocated != 0u);
-    struct Row {
-        uint8_t code;
-        const char* expect;
-    };
-    const Row rows[] = {
-        {omgp::ERR_BAD_PAYLOAD, "Alive"},
-        {omgp::ERR_UNKNOWN_OPCODE, "Alive"},
-        {omgp::ERR_NOT_PERMITTED, "Alive"},
-        {omgp::ERR_INTERNAL, "Inconclusive"},
-        {omgp::ERR_BUSY, "Inconclusive"},
-        {omgp::ERR_UNKNOWN_TARGET, "Unreachable"}, // GET_EVENT: trunk §8's reading only
-        {unallocated, "Inconclusive"},
-    };
-    for (const Row& r : rows) {
-        INFO("code 0x" << std::hex << static_cast<unsigned>(r.code));
-        // A whole L3 message, header + one code byte, in a heap buffer sized EXACTLY, so an
-        // over-read is an ASan finding rather than a silent pass.
-        const std::vector<uint8_t> msg = {omgp::OP_ERROR, node, 0x00u, 0x03u, 0x01u, r.code};
-        std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
-        std::memcpy(exact.get(), msg.data(), msg.size());
-        CHECK(std::string(Bk::classify_event_drain(rig.engine(), exact.get(), msg.size())) ==
-              r.expect);
-    }
 }

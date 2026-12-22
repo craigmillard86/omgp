@@ -5,7 +5,7 @@
 # says of itself: tests/scenarios/ has no runner on main — pipeline.sh's stage_scenarios falls back
 # to tools/scenario_lint.py until F4 delivers build/native/scenario_runner — so this file is checked
 # for SHAPE only and asserts nothing about the host-core today. The same two outcomes are pinned now
-# by the "#1350" cases in tests/unit/test_core_lifecycle.cpp (the ERR_INTERNAL case red before the
+# by the "#1350" cases in tests/unit/test_core_evidence.cpp (the ERR_INTERNAL case red before the
 # fix, the ERR_BAD_PAYLOAD twin green before and after, which is what makes the pair discriminating).
 # The `override:` keys name virtual-backplane behaviours F4 does not have yet.
 #
@@ -21,7 +21,7 @@
 # for the slot, which is spec FR-015's trigger ("the most recent poll's count", re-read as a LEVEL
 # on every poll that still reports one) and so keeps the host draining events from the slot for as
 # long as it stands — exactly the demand the #1350 unit cases use (ready_status(1) inside
-# arm_bridged_error(), tests/unit/test_core_lifecycle.cpp). A `set_param:` would NOT serve here,
+# arm_bridged_error(), tests/unit/test_core_evidence.cpp). A `set_param:` would NOT serve here,
 # and that is the engine's deliberate behaviour rather than an omission: an ERR_UNKNOWN_TARGET to a
 # PARAMETER operation is protocol-l3 §3.1's "unknown param/channel", a live module's own refusal,
 # and is counted as no failure at all ("US5 AS4: a module-addressed ERR_UNKNOWN_TARGET to a

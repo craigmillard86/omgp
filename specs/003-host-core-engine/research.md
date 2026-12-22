@@ -159,7 +159,7 @@ internal fault is one a bridge can report as readily as a module. A code the YAM
 is neutral too (the codec refuses it, rule 7), and a code allocated later is neutral by default
 until a ruling lists it. `ERR_BUSY` stays neutral and `ERR_UNKNOWN_TARGET` keeps its per-opcode
 reading, both unchanged. A neutral answer neither advances nor clears the module's trunk §7 run.
-Pinned by the `#1350` cases in `tests/unit/test_core_lifecycle.cpp`.
+Pinned by `tests/unit/test_core_evidence.cpp` (its own binary; the file header says why).
 
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
