@@ -1,0 +1,44 @@
+# Scenario: a module serves a CRC-correct descriptor the streaming validator refuses, beside an
+# honest control (#1257; maintainer ruling 2026-12-21, docs/OPEN-QUESTIONS.md 2026-12-22).
+#
+# NOT EVIDENCE YET, as for f7-descriptor-dangling-ref.yaml: there is no scenario runner on main, so
+# tools/scenario_lint.py checks this file's shape only. The same outcomes are pinned by
+# tests/unit/test_core_descriptor_admission.cpp, "#1257: a CRC-correct descriptor the streaming
+# validator refuses is rejected, ...". The `override:` key names a virtual-module behaviour F4 does
+# not have yet; it is configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): bp1/slot0 serves a descriptor with no POWER_LV record, which
+# protocol-l3 §4.1 requires, under a matching desc_crc. The host reads it once, rejects it, reports
+# NODE_DESCRIPTOR_REJECTED once with status FAILS_VALIDATION, and sends that node no SET_PARAM.
+# bp2/slot0 is the honest control.
+name: f7-descriptor-invalid
+requirement: "#1257 (host validates a descriptor before admitting it; protocol-l3 §4.1 required records)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {descriptor_drop: POWER_LV}             # a required record removed; CRC recomputed
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json            # honest control
+
+script:
+  - boot: {}
+  - advance_ms: 200                                     # enrolment, IDENTIFY and the full read
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, status: FAILS_VALIDATION}
+  - expect: {node: bp2/slot0, state: READY}
+  - set_param: {node: bp1/slot0, param: 1, value: 100}  # refused by the host: not discovered
+  - set_param: {node: bp2/slot0, param: 1, value: 100}
+  - advance_ms: 1500
+  - expect_request_count: {target: bp1/slot0, opcode: SET_PARAM, count: 0}
+  - expect_request_count: {target: bp2/slot0, opcode: SET_PARAM, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, count: 1}
