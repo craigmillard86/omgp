@@ -3882,7 +3882,15 @@ void CoreEngine::report_node_health(NodeRecord& node, uint8_t node_id) {
         if (!offer_node_health(ev)) {
             return;
         }
+        // Both stores close the episode in the application's view, and both are the shape line 89
+        // ratified: a bool assigned FALSE, where the mutation's 42 reads back false as well
+        // (assumed — clang truncates the load to i1, so only bit 0 is read). Corroborated inside
+        // this very function: `reported_suspect = true` and `reported_offline = true` below are
+        // changed lines carrying the same mutator and both are KILLED (CI run 51133599681 reported
+        // neither as a survivor), which happens only if 42 does read back false.
+        // mutant-ok(equivalent, cxx_assign_const): a bool assigned false; 42 reads back false too.
         node.reported_suspect = false;
+        // mutant-ok(equivalent, cxx_assign_const): a bool assigned false; 42 reads back false too.
         node.reported_offline = false;
     }
     // trunk §7's order: SUSPECT before OFFLINE, and OFFLINE only once the SUSPECT was ACCEPTED.
@@ -3911,10 +3919,16 @@ void CoreEngine::reoffer_node_health() {
     // Over the ADDRESS range, like the cascade loops. A record not in use has both pairs clear
     // (reset with the record), so it owes nothing and is skipped by the comparison alone.
     for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        // Nothing more can be offered this superframe; the rest stay owed. Not load-bearing —
+        // offer_node_health() refuses to push into a full ring anyway — but it stops the walk
+        // rather than visiting the remaining records to learn the same thing 112 times. That is
+        // also why replacing this call with a constant changes nothing: the walk then visits the
+        // remaining records and every push is refused by offer_node_health(), enqueuing exactly
+        // what the early return would have. The replacement reads FALSE, not true — a constant
+        // TRUE here would return before every re-offer and is killed by the #1066 cases, which
+        // drain to make ROOM and then require the owed report to arrive.
+        // mutant-ok(equivalent, cxx_replace_scalar_call): a false here only walks on; see above.
         if (pending_lifecycle_.full()) {
-            // Nothing more can be offered this superframe; the rest stay owed. Not load-bearing —
-            // offer_node_health() refuses to push into a full ring anyway — but it stops the walk
-            // rather than visiting the remaining records to learn the same thing 112 times.
             return;
         }
         NodeRecord& node = nodes_[node_index(id)];

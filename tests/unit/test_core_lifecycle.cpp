@@ -145,6 +145,22 @@ struct CoreEngineTestSeam {
     // it pushes only filler (kFillerNodeId, a value no module address takes) so a case can tell the
     // filler apart from anything the production path reports. Returns how many it pushed.
     static constexpr uint8_t kFillerNodeId = 0xFE;
+    // #1113: a module at a CHOSEN id, which discovery alone cannot place in this binary. R-06
+    // assigns the first FREE id (reconcile_slot_map()'s first-fit scan reads one field, `in_use`),
+    // so the only way a case can put a module on ADDR_module_max — the one record a walk that
+    // stops one short of the range's end never visits — is to spend the ids below it first, and
+    // doing that through discovery would mean scripting the whole 112-id pool. This reserves ONE
+    // such id and nothing else: Discovered is what keeps the reserved record inert (nothing owes it
+    // an IDENTIFY — scan_identify() takes Undiscovered and Identifying only; its backplane_addr
+    // stays NodeRecord's own "no backplane" 0 sentinel, so no per-backplane cascade selects it;
+    // both report pairs stay clear, so it owes no health report and reoffer_node_health() skips it
+    // on the comparison alone). It is not a node-state API: the module the case then asserts on is
+    // discovered, degraded, refused and re-offered entirely by the production path.
+    static void reserve_id(CoreEngine& engine, uint8_t node_id) {
+        NodeRecord& record = engine.nodes_[CoreEngine::node_index(node_id)];
+        record.in_use = true;
+        record.discovery = DiscoveryState::Discovered;
+    }
     static size_t fill_lifecycle(CoreEngine& engine) {
         size_t pushed = 0;
         LifecycleEvent filler{};
@@ -1843,6 +1859,83 @@ TEST_CASE("#1066/#1061: an owed NodeRecovered CANCELLED by a fresh degrade of th
     CHECK(Bk::node(rig.engine(), node).reported_suspect ==
           Bk::node(rig.engine(), node).suspect_or_worse);
     CHECK(Bk::node(rig.engine(), node).reported_offline == Bk::node(rig.engine(), node).offline);
+}
+
+TEST_CASE("#1113: the per-superframe re-offer walks the WHOLE module address range — a report "
+          "owed by the module at ADDR_module_max is delivered, not left behind at the end of the "
+          "walk") {
+    // reoffer_node_health() iterates ADDR_module_min..ADDR_module_max INCLUSIVE and upwards. Both
+    // halves of that are load-bearing and neither was observable before this case: every other
+    // case in this file runs one module, which R-06 puts on ADDR_module_min — the one address a
+    // walk that stopped one short of the top, or ran downwards from the bottom, would still visit.
+    // So this case puts the owed module on the LAST address instead, and asserts the same owe
+    // property the cases above assert at the first one.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    for (unsigned id = omgp::ADDR_module_min; id < omgp::ADDR_module_max; ++id) {
+        Bk::reserve_id(rig.engine(), static_cast<uint8_t>(id));
+    }
+    const uint8_t node = rig.bring_up(bp);
+    REQUIRE(node == omgp::ADDR_module_max); // the precondition, not the property
+    rig.recorder().clear();
+
+    // Same shape as the first #1066 case: the ring is full when the cascade degrades the module,
+    // so its NodeSuspect is owed and only the per-superframe re-offer can still deliver it.
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    REQUIRE(Bk::node(rig.engine(), node).suspect_or_worse);
+    drain_filler(rig, filler);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+}
+
+TEST_CASE("#1113: a module whose NodeSuspect was DELIVERED and whose NodeOffline the full ring "
+          "refused is still owed that NodeOffline — the re-offer skips per REPORT, not per "
+          "module") {
+    // The state reoffer_node_health()'s skip has to get right one report at a time: the suspect
+    // pair AGREES (the application was told, and the module is still suspect) while the offline
+    // pair does NOT (the module is offline and the application has not been told). Both conditions
+    // of the skip are read together, so a record owing only its NodeOffline must not be passed
+    // over because its suspect half is settled. Every #1066 case above refuses the NodeSuspect
+    // first, which leaves the suspect half DISAGREEING and so says nothing about this one; the
+    // cancelled-report cases just above close the episode instead of ever delivering the owed
+    // NodeOffline, so they do not reach this state either.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // The SUSPECT half lands with room: the application IS told the module is suspect.
+    rig.engine().on_notice(Notice::SUSPECT, bp);
+    REQUIRE(Bk::node(rig.engine(), node).suspect_or_worse);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    REQUIRE(Bk::node(rig.engine(), node).reported_suspect);
+
+    // The OFFLINE half meets a full ring, so it alone is owed.
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    rig.recorder().clear();
+    rig.engine().on_notice(Notice::OFFLINE, bp);
+    REQUIRE(Bk::node(rig.engine(), node).offline);
+    REQUIRE_FALSE(Bk::node(rig.engine(), node).reported_offline);
+    drain_filler(rig, filler);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 0u);
+
+    // With room again the owed NodeOffline arrives, exactly once, and the settled suspect half is
+    // not reported a second time with it.
+    rig.set_drain_each_step(true);
+    rig.run_superframes(3);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    rig.run_superframes(3);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
 }
 
 TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcome") {
