@@ -335,10 +335,19 @@ producer of the `NodeOffline` transition, since `degrade_node()` reports that ki
 cascade's `to_offline`. So for that one transition the "**only**" above is held up by the
 `suspect_or_worse` invariant of the previous paragraph — which this section labels a control on the
 current transitions and not a guarantee — and not by a test of `discovery` (by construction from
-`core/core_engine.cpp:3880-3889` and its single call site at `:230`; the five paths enumerated by
-`grep -n "report(LifecycleKind::Node\(Suspect\|Offline\|Recovered\)" core/core_engine.cpp`, which
-returns six sites in five functions). Giving the dwell its own gate would change `core/`, not this
-ruling, and is out of scope for #1353.
+`core/core_engine.cpp:3880-3889` and its single call site at `:230`). Enumerating the five paths
+takes two greps, not one, because paths and functions are not the same count.
+`grep -n "report(LifecycleKind::Node\(Suspect\|Offline\|Recovered\)" core/core_engine.cpp` returns
+six `report()` sites in **four** functions — `restore_nodes_behind()` (`:3770`), `degrade_node()`
+(`:3818`, `:3822`), `note_module_outcome()` (`:3846`, `:3870`) and `tick_node_liveness()` (`:3889`).
+`grep -n "note_module_outcome\|degrade_node(" core/core_engine.cpp` then resolves the two of those
+four that only report on a caller's behalf: `note_module_outcome()` is called from
+`complete_request()` (`:1855`) and from `settle_bridged_silence()` (`:3801`), and `degrade_node()`
+only from `degrade_nodes_behind()` (`:3723`). The other two, `restore_nodes_behind()` and
+`tick_node_liveness()`, are paths in their own right. Four report-site functions, five paths;
+`complete_request()`, `settle_bridged_silence()` and `degrade_nodes_behind()` hold no matching
+`report()` line of their own, which is why one grep cannot enumerate the paths. Giving the dwell its
+own gate would change `core/`, not this ruling, and is out of scope for #1353.
 
 Each of those four gates tests the *state*, so "already reached `Discovered`" is the whole of the
 claim: it is not "the application has been told", and under §8a the two come apart.
