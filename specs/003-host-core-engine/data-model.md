@@ -307,9 +307,10 @@ struct LifecycleEvent {
 
 **Presence precedes health** *(Amended 2026-12-22, #1353, recording #1065: maintainer ruling
 2026-12-22, `docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer rulings on the f3-core backlog", item 1, which ratified the behaviour on `main`)*: the three derived module-liveness
-kinds `NodeSuspect`, `NodeOffline` and `NodeRecovered` are delivered **only** for a node the
-application has already been told about by `NodeDiscovered` or `NodeRediscovered`. A slot that is
-occupied but not yet `Discovered` is reported no liveness at all, whether the liveness would arise
+kinds `NodeSuspect`, `NodeOffline` and `NodeRecovered` are delivered **only** for a node that has
+already reached `Discovered` (§2) — the one transition on which `NodeDiscovered` or
+`NodeRediscovered` is *offered* to the application. A slot that is occupied but not yet
+`Discovered` is reported no liveness at all, whether the liveness would arise
 from the module's own polling, from its backplane's cascade, or from a settled bridged silence.
 What makes it true is a `Discovered` gate in each of the four paths that can report module
 liveness: `complete_request()`, `degrade_nodes_behind()`, `restore_nodes_behind()` and
@@ -320,8 +321,24 @@ polling) and `US5 AS1/AS4 (#1353): a backplane outage reports no liveness for a 
 application was never told was discovered` (the cascade). The other two are redundant under the
 engine's current transitions: `suspect_or_worse` and `silence_unattributed` are only ever set on a
 `Discovered` node, and `Discovered` is left only through a full `NodeRecord` reset that clears both.
-Removing either gate changes no outcome the suite observes. That is a control on the current
+Removing either gate changes no outcome the suite observes (demonstrated by the #1353 gate-removal
+runs: with either gate deleted all 35 unit binaries stayed green). That is a control on the current
 transitions, not a guarantee, and both gates stay as defence in depth.
+
+The gate tests the *state*, so "already reached `Discovered`" is the whole of the claim: it is not
+"the application has been told", and under §8a the two come apart. `mark_discovered()` discards the
+result of its `enqueue_lifecycle()`, so a `NodeDiscovered`/`NodeRediscovered` that the drop-newest
+ring refuses is counted in `dropped_deliveries()` and never re-offered, while the node stays
+`Discovered` — an application that lets the ring fill can therefore be handed `NodeSuspect` or
+`NodeOffline` for an id it has seen no presence event for (by construction from
+`core/core_engine.cpp:2902`, `:2914`, `:3054` and the gate at `:3714`; the precondition that the
+ring does refuse is demonstrated by `R-06: a standing node-id shortage is reported once per slot,
+and the presence events behind it are still delivered` in `tests/unit/test_core_discovery.cpp`,
+which asserts `dropped_deliveries() > 0u`). The loss is never
+silent — it is counted — but it is counted, not ordered. `reconcile_slot_map()`'s
+`NodeIdPoolExhausted` notice does draw the stronger "has been TOLD" distinction, setting its
+told-bit only when the enqueue succeeded; `mark_discovered()` carries no such bit. Closing that gap
+would change `core/`, not this ruling, and is out of scope for #1353.
 
 ## 8. Parameter request result (R-10)
 

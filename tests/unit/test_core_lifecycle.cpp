@@ -1693,5 +1693,9 @@ TEST_CASE("US5 AS1/AS4 (#1353): a backplane outage reports no liveness for a mod
     rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u; },
                   400u);
     REQUIRE(rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u);
+    // Round-trip consistency only: this pins nothing on its own, because restore_nodes_behind()
+    // returns early on !suspect_or_worse for a node the degrade path never touched, so it holds
+    // however the restore gate is mutated. It is here so the case covers the whole blip, not
+    // just the outage.
     CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, omgp::ADDR_module_min) == 0u);
 }
