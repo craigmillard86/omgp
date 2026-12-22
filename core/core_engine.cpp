@@ -803,7 +803,7 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
                 // returns to Discovered is offered again by the next poll that reports a count
                 // (FR-015). A node whose record was cleared by reconcile_slot_map() already has
                 // the flag false — this is for the one still in the table but out of Discovered.
-                // mutant-ok(equivalent, cxx_assign_const): 42 in a bool reads false (assumed).
+                // mutant-ok(equivalent, cxx_assign_const): reads i8 42's low bit: false (#1277).
                 nodes_[idx].event_drain_pending = false;
             }
             continue; // the slot emptied (FR-010), or was never discovered: drop, never address
