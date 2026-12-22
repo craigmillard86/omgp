@@ -324,6 +324,12 @@ struct LifecycleEvent {
                                          // reference dangled (never Ok on that kind; #160), a
                                          // label on a non-ENUM param (#1259), or the streaming
                                          // validator's refusal, FailsValidation (#1257)
+    l3::Status rejected_l3_status = l3::Status::Ok;  // FailsValidation ONLY: the validator's
+    uint8_t rejected_record_type = 0;    // own DescriptorReport (status, offending record type,
+    uint16_t rejected_offset = 0;        // its byte offset; for MissingRequired the ABSENT type
+                                         // and the blob length, for BlobTooLarge both 0). "No
+                                         // detail" (Ok, 0, 0) on every other verdict and kind.
+                                         // (Amended 2026-12-22, #1331.)
 };
 ```
 

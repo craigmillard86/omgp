@@ -293,7 +293,9 @@ confirm the application is told it has become unreachable and later told when it
   demand budget is computed from what was actually measured for that backplane (FR-027),
   not an assumed cost, and a backplane or node whose measured cost stays high is demoted
   in demand-traffic priority and reported (FR-028) — but its own mandatory status poll
-  (FR-002) and the enrolment probe (FR-003) are never skipped by demotion.
+  (FR-002) and the enrolment probe (FR-003) are never skipped by demotion. (Demotion never
+  skips a status poll; above trunk §6's capacity P, FR-002's round-robin schedules each
+  backplane's poll, and demotion does not change that schedule — amended 2026-12-22, #1127.)
 - What happens when the application-facing callback is invoked for a lifecycle event,
   an event drain, or a channel-switch outcome and the application is slow to return
   control? The callback interface is non-blocking from the scheduler's point of view:
@@ -312,9 +314,13 @@ confirm the application is told it has become unreachable and later told when it
 
 - **FR-001**: The control engine MUST run a fixed-period superframe scheduler with a 2 ms
   period (trunk §6, `T_poll`), driving every request the engine makes of the link layer.
-- **FR-002**: Each superframe MUST issue one status poll to every enrolled backplane
-  before any other traffic in that superframe, and MUST collect that poll's
-  `event_pending` count for every node it reports on.
+- **FR-002**: Each superframe MUST issue its status polls before any other traffic in that
+  superframe, and MUST collect each poll's `event_pending` count for every node it reports on.
+  With N enrolled backplanes and P the trunk §6 status-poll capacity at the rate in use
+  (P = 3 at the reference rate): at N ≤ P, each superframe MUST poll every enrolled backplane;
+  at N > P, each superframe MUST issue P status polls round-robin, so every enrolled backplane
+  is polled at least once every ⌈N / P⌉ superframes (staleness bound ⌈N / P⌉ × T_poll)
+  (amended 2026-12-22, #1127, maintainer instruction: aligns with trunk §6's two-regime rule, ruled 2026-12-20 — `docs/OPEN-QUESTIONS.md` "#155 … trunk §6's poll regime is ruled" and trunk §6, "Status-poll capacity and staleness").
 - **FR-003**: Each superframe MUST issue exactly one enrolment probe, to the next
   unenrolled address in rotation, so a newly attached backplane is discovered within 15
   superframes of being enrollable.
@@ -334,8 +340,9 @@ confirm the application is told it has become unreachable and later told when it
 - **FR-028**: The engine MUST reduce the demand-traffic scheduling priority of a node, or
   of the modules behind a backplane, whose measured transaction durations consistently
   exceed their fair share of the superframe budget, and MUST report the demotion to the
-  application — without ever skipping that backplane's own status poll (FR-002) or the
-  enrolment probe (FR-003), both of which stay unconditional — so a single slow or
+  application — without ever skipping that backplane's own status poll as FR-002 schedules
+  it (every superframe at N ≤ P, its round-robin turn above P) or the enrolment probe (FR-003),
+  neither of which demotion touches (amended 2026-12-22, #1127) — so a single slow or
   hostile talker's demand traffic cannot make the schedule unsatisfiable for its
   siblings' demand traffic (amended 2026-09-21, `docs/OPEN-QUESTIONS.md` "#110 F2c").
 - **FR-006**: The engine MUST discover a newly enrolled node's identity by issuing
@@ -399,7 +406,11 @@ confirm the application is told it has become unreachable and later told when it
   `docs/OPEN-QUESTIONS.md` "T039 (#710): PROPOSED ruling — FR-026's flood fault must not
   depend on the drain rate the floor allows" and its RATIFIED entry. A rate cannot serve as the
   signal: with FR-025's one drain per node per superframe and FR-020's floor it measures the
-  scheduler, not the node. SC-002 is amended separately, 2026-11-26.)
+  scheduler, not the node. SC-002 is amended separately, 2026-11-26.) Because `remaining_count`
+  saturates at 255, an honest queue deep enough to report "more" on N consecutive answers is
+  faulted too, and is released when the hold runs out; this is accepted, and N stays 256
+  (ruling R2, maintainer, 2026-12-22, #1116; `docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer
+  rulings on the f3-core backlog", item 8).
 - **FR-016**: The engine MUST deliver every drained event to the application through the
   callback interface, in the order the module reported them.
 - **FR-017**: The engine MUST report node lifecycle transitions — discovered/live,
@@ -494,8 +505,9 @@ confirm the application is told it has become unreachable and later told when it
   backplanes has to be guessed by a probe is still not bounded by this period — see the
   2026-11-23 entry and the attribution ruling.)
 - **SC-003**: A burst of 40 parameter-set operations submitted at once completes without
-  a single superframe, from submission to completion, skipping its status poll to any
-  enrolled backplane.
+  a single superframe, from submission to completion, omitting a status poll FR-002 schedules
+  for it: every enrolled backplane in every superframe at N ≤ P, and P round-robin polls per
+  superframe above P (amended 2026-12-22, #1127).
 - **SC-004**: When a module with the same MODEL_ID and descriptor CRC as a previously
   seen module reappears (the same physical module reinserted, or a like-for-like
   replacement), its descriptor is not re-read from the module — only its presence and
@@ -511,7 +523,8 @@ confirm the application is told it has become unreachable and later told when it
   transaction's duration (the amplification scenario in `docs/OPEN-QUESTIONS.md` "#110
   F2c": a legal but padded `ERROR` response) is demoted and reported within a bounded
   number of superframes, and every other enrolled backplane continues receiving its own
-  unconditional status poll throughout (FR-002 unaffected).
+  status poll on FR-002's schedule throughout — every superframe at N ≤ P, at least once every
+  ⌈N / P⌉ superframes above P (FR-002 unaffected; amended 2026-12-22, #1127).
 - **SC-005**: The same scripted scenario produces the same sequence of operations and
   the same end state regardless of how quickly the simulated clock is advanced between
   steps.

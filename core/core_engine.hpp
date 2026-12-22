@@ -396,8 +396,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     void finish_descriptor(DescriptorCacheEntry& entry);
     // protocol-l3 §4 "Referential integrity" (#160): the just-completed `entry` failed the
     // integrity pass with `verdict`. Every node reading it enters DescriptorRejected and is
-    // reported once; the entry is freed, never cached.
-    void reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict);
+    // reported once; the entry is freed, never cached. `detail` is the validator's report on the
+    // FailsValidation arm and a default-constructed one ("no detail") on every other (#1331).
+    void reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
+                           const l3::DescriptorReport& detail);
     // Records the outstanding request's identity for the ERR_BUSY budget (#157).
     void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
     // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:
