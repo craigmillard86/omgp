@@ -8851,3 +8851,64 @@ until F4's runner exists — **not evidence**.
 a human. **Amends:** none. **Supersedes:** none — it narrows the claim in the entry above, which is
 now true as written. **Related:** #1257, #1266, #160, `docs/protocol-l3.md` §4, §4.1,
 `protocol/omgp-protocol.yaml` tlv_types.
+
+---
+
+## 2026-12-22 — #1343 CONFIRMED: `reject_descriptor()`'s sweep keys on a triple the forging module chooses, so a co-keyed module can deny an honest one
+
+**Context.** #1343 asked whether cross-node rejection poisoning via a forged descriptor cache key is
+real. It is. `core/core_engine.cpp`'s `reject_descriptor()` moves *every* node in
+`ReadingDescriptor` whose `(module_type, desc_len, desc_crc)` matches the entry's to
+`DescriptorRejected`, and protocol-l3 §4.2's IDENTIFY answer — where all three key fields come
+from — is authored by the module (`docs/THREAT-MODEL.md` §3). Two modules on different backplanes
+that advertise the same triple therefore share one reassembly entry, and a verdict about one
+module's bytes is delivered to both.
+
+The only thing in front of that path is the content-CRC comparison in `on_desc_chunk()`:
+`l3::descriptor_crc(entry->blob, entry->len) != entry->desc_crc` discards the entry before
+`finish_descriptor()` can reject it. That is a 16-bit check over bytes the forging module picks
+itself. An exhaustive search over three PARAM `name` bytes — 94³ = 830 584 candidates, and neither
+`l3::validate_descriptor()` nor `admit_descriptor()` constrains a name beyond UTF-8 — finds a
+collision in milliseconds, after which the comparison passes and the honest module is denied.
+
+**The question for a human.** What is the correct scope of a descriptor rejection when the cache
+key is attacker-chosen? Candidate answers:
+
+- **(a) Per-node reassembly.** Give each node in `ReadingDescriptor` its own buffer and share by key
+  only once an entry is complete and admitted. Closes the whole class — a module can then only harm
+  itself — but costs RAM on the ESP32-S3 target (`DescriptorCacheEntry::blob` is
+  `LIMIT_max_descriptor_bytes` = 2048 bytes per entry), which is why the buffer is shared at all.
+- **(b) Reject only the node that completed the read.** Cheap, but it does not close the class: in
+  the rig below the honest module supplied chunk 0 of the refused splice and would still be left
+  reading a buffer another module wrote into, and a forging module can arrange to be the waiter
+  rather than the claimant.
+- **(c) Accept the denial as a documented residual risk** in `docs/THREAT-MODEL.md`, alongside #110
+  F3's already-accepted descriptor inheritance.
+
+**Recommended answer: (a).** The 2026-12-21 ruling on #160 made `DescriptorRejected` terminal until
+re-attach, so this is a permanent denial of service against an honest module, mounted by any module
+that can be plugged into a second backplane. (b) narrows the blast radius without closing it and
+would leave the next red-team pass re-finding the same class; (c) accepts a denial qualitatively
+worse than F3's inheritance, because inheritance at least leaves the honest module working. Note
+that the "reject per entry" shape #1343's own hypothesis assumed does **not** close this variant:
+here the forger and the honest module are readers of *the same* entry.
+
+**Why nothing was changed here.** #1343 is a confirm-or-refute task; (a) changes the core's memory
+model on the embedded path (CLAUDE.md rule 5) and is a maintainer's call, not a safe default an
+agent may pick. A follow-up issue is proposed on PR #1359 for whichever answer is ruled.
+
+**Claim label (CLAUDE.md rule 11).** The denial is **demonstrated by the named test**
+`tests/unit/test_core_descriptor_admission.cpp` "#1343 CONFIRMED: a co-keyed module serving refused
+bytes whose CRC-16 EQUALS the honest descriptor's …": the honest node ends `DescriptorRejected`
+with `rejected_status == DanglingParamScope`, is never reported `NodeDiscovered`, and `set_param()`
+on it fails. That the *non*-colliding rig is safe is **demonstrated by** the sibling case "#1343: a
+co-keyed module serving refused same-length bytes whose CRC-16 DIFFERS …"; the two cases differ
+only in whether the forged bytes' CRC-16 equals the advertised one, so the comparison is shown to
+be the pivot — a **control on the current contents of the repo**, not a guarantee.
+**ASSUMED, not demonstrated:** that the denial is equally reachable in the other identification
+order and with the collision placed in chunk 0 — nothing in `reject_descriptor()` distinguishes
+them, but only one row was built.
+
+**Ruling:** none yet — this entry is the question. **Amends:** none. **Supersedes:** none; it
+answers as CONFIRMED the residual the 2026-12-21 #160 entry left assumed. **Related:** #1343,
+#1327, #160, #110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §4, §4.2.

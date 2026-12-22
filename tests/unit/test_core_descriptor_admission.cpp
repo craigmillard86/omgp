@@ -1158,26 +1158,38 @@ TEST_CASE("#1259: a module whose PARAM_ENUM labels a non-ENUM param is rejected 
 //   * if the forger's contributed chunk happens to equal the honest blob's (its forged bytes
 //     differ only in the OTHER chunk), the splice IS the honest blob, so it is admitted and both
 //     nodes are Discovered on it.
-// In no row is the honest module denied, and no NodeDescriptorRejected is reported at all.
+// In no such row is the honest module denied, and no NodeDescriptorRejected is reported at all.
 //
-// VERDICT: REFUTED for this rig. Rule 11 labels:
-//   * Demonstrated by this case: the honest node is Discovered, on the honest bytes, in all
-//     four rows (two identification orders x two placements of the forged difference). It is
-//     reported exactly once and never rejected, never unreadable, never changed, and does not
-//     loop in Identifying (asserted after running 100 superframes past quiescence).
-//   * What makes it safe is a CONTROL, not a guarantee: the content-CRC comparison in
-//     on_desc_chunk(), which runs before finish_descriptor() (the current contents of
-//     core/core_engine.cpp). It holds only as long as the refused bytes' CRC-16 differs from
-//     the advertised one.
-//   * ASSUMED, NOT demonstrated here: CRC-16 is not collision-resistant. A module that CHOOSES
-//     refused bytes whose CRC-16 equals the honest blob's would pass that comparison and reach
-//     reject_descriptor(), and its key sweep would then reject a co-keyed honest waiter. The
-//     sweep itself is demonstrated with byte-identical blobs by "#160: every node reading the
-//     SAME rejected descriptor ...". Constructing such bytes is out of scope for #1343 (no
-//     collision search), so that stronger variant is neither confirmed nor refuted by this file.
-//   * The forging module is ALSO Discovered on the honest bytes in every row. It inherits the
-//     honest descriptor, which docs/THREAT-MODEL.md §5's #110 F3 row already accepts. That is
-//     characterisation, not endorsement.
+// VERDICT: CONFIRMED. The first case below is the CRC-DIFFERING half of the rig: there the
+// content-CRC comparison in on_desc_chunk() does discard the shared read and the honest module
+// survives. The second case removes that comparison's protection the way an attacker does — by
+// CHOOSING refused bytes whose CRC-16 equals the honest descriptor's — and the honest module IS
+// dragged into DescriptorRejected. The comparison is a 16-bit check standing in front of bytes the
+// forging module picks itself, so it is a CONTROL, not a guarantee, and a cheap exhaustive search
+// over three free bytes defeats it. Rule 11 labels:
+//   * Demonstrated by the first case ("#1343: ... whose CRC-16 DIFFERS ..."): when the forged
+//     bytes' CRC-16 differs from the advertised one, the honest node is Discovered, on the honest
+//     bytes, in all four rows (two identification orders x two placements of the forged
+//     difference). It is reported exactly once and never rejected, never unreadable, never
+//     changed, and does not loop in Identifying (asserted after running 100 superframes past
+//     quiescence).
+//   * Demonstrated by the second case ("#1343 CONFIRMED: ..."): with a CRC-16 collision found by
+//     exhaustive search over three PARAM `name` bytes — bytes neither l3::validate_descriptor()
+//     nor admit_descriptor() constrains beyond UTF-8 — the splice clears the content-CRC
+//     comparison, finish_descriptor() refuses it DanglingParamScope, and reject_descriptor()'s
+//     key sweep puts the co-keyed HONEST node in DescriptorRejected. The honest module is denied:
+//     it is never reported NodeDiscovered and set_param() on it fails.
+//   * ASSUMED (not demonstrated here): that the same denial is reachable in the three other rows
+//     of the first case's matrix (the other identification order, and a collision placed in
+//     chunk 0). Only "honest first; forged difference in chunk 1" is built below. Nothing in
+//     reject_descriptor() distinguishes those rows, but this file does not show it.
+//   * The remedy is a design ruling, NOT taken here: the cache key is attacker-chosen, so no
+//     tightening of the content check fixes it (see docs/OPEN-QUESTIONS.md, 2026-12-22, #1343).
+//     The second case therefore asserts the denial as a KNOWN-BAD characterisation. When the
+//     ruling lands it must be inverted, not deleted.
+//   * The forging module is ALSO Discovered on the honest bytes in every row of the first case.
+//     It inherits the honest descriptor, which docs/THREAT-MODEL.md §5's #110 F3 row already
+//     accepts. That is characterisation, not endorsement.
 
 namespace {
 
@@ -1244,10 +1256,10 @@ bool same_bytes(const omgp::core::DescriptorCacheEntry* e, const std::vector<uin
 
 } // namespace
 
-TEST_CASE("#1343 REFUTED: a co-keyed module serving refused same-length bytes under the honest "
-          "descriptor's CRC does not deny the honest module — in both identification orders the "
-          "shared read is discarded by the content-CRC comparison or completes as the honest "
-          "blob, and no node is rejected") {
+TEST_CASE("#1343: a co-keyed module serving refused same-length bytes whose CRC-16 DIFFERS from "
+          "the honest descriptor's does not deny the honest module — in both identification "
+          "orders the shared read is discarded by the content-CRC comparison or completes as the "
+          "honest blob, and no node is rejected") {
     struct Row {
         const char* name;
         First first;
@@ -1431,4 +1443,175 @@ TEST_CASE("#1343 REFUTED: a co-keyed module serving refused same-length bytes un
             CHECK(identify_h == 2u);
         }
     }
+}
+
+// =================================================================================================
+// #1343, the other half: the same rig with a CHOSEN CRC-16 collision — CONFIRMED
+// =================================================================================================
+//
+// The case above is safe only because the refused bytes' CRC-16 differs from the advertised one.
+// That is a 16-bit check standing in front of bytes the forging module authors itself, so it is a
+// CONTROL on the current contents of core/core_engine.cpp, not a guarantee. This case removes it
+// the way an attacker does: by searching for refused bytes whose CRC-16 EQUALS the honest
+// descriptor's. The search runs over three PARAM `name` bytes, which neither
+// l3::validate_descriptor() nor admit_descriptor() constrains beyond UTF-8, so every candidate is
+// a structurally valid descriptor; 94^3 = 830 584 candidates against a 16-bit code expects ~12.7
+// hits, and the search is exhaustive and deterministic (no randomness, no flake: it either finds
+// one on this blob or the case FAILS loudly rather than passing vacuously).
+//
+// All three bytes, and the re-scoped PARAM that makes the blob refusable, lie in CHUNK 1, so the
+// splice the engine assembles — the honest claimant's chunk 0 plus the forging waiter's chunk 1 —
+// IS the forged blob. on_desc_chunk()'s content-CRC comparison passes, finish_descriptor() runs,
+// admit_descriptor() refuses it DanglingParamScope, and reject_descriptor() sweeps every node in
+// ReadingDescriptor carrying the entry's key — which includes the HONEST module.
+//
+// KNOWN-BAD CHARACTERISATION, not an endorsement. The assertions below state the denial that
+// happens today. The remedy is a design ruling a human must make (the key is attacker-chosen, so
+// no tightening of the content check closes it — see docs/OPEN-QUESTIONS.md, 2026-12-22, #1343).
+// When that ruling lands this case must be INVERTED to assert the honest node survives — never
+// deleted or weakened.
+
+namespace {
+
+// Offsets of the single-byte PARAM `name` fields in `b`. protocol-l3 §4.1's PARAM is
+// {id, scope, kind, default:u16, name...}, so the name begins at value + 5.
+std::vector<size_t> param_name_offsets(const std::vector<uint8_t>& b) {
+    std::vector<size_t> offs;
+    size_t i = 0;
+    while (i + 2u <= b.size()) {
+        const uint8_t type = b[i];
+        const uint8_t len = b[i + 1u];
+        const size_t val = i + 2u;
+        if (val + len > b.size()) {
+            break;
+        }
+        if (type == omgp::TLV_PARAM && len > 5u) {
+            offs.push_back(val + 5u);
+        }
+        i = val + len;
+    }
+    return offs;
+}
+
+// The honest blob with (a) its last PARAM re-scoped to undeclared channel 5 — the Differs::
+// InChunk1Only refusal above — and (b) three PARAM `name` bytes chosen so that
+// descriptor_crc(forged) == `target_crc`. Every byte it changes lies in chunk 1.
+std::vector<uint8_t> crc_colliding_refused_blob(const std::vector<uint8_t>& honest,
+                                                uint16_t target_crc) {
+    std::vector<Rec> tail = honest_tail();
+    tail.back() = param(3, 5); // undeclared channel -> AdmissionStatus::DanglingParamScope
+    std::vector<Rec> all = required_base();
+    all.insert(all.end(), tail.begin(), tail.end());
+    std::vector<uint8_t> b = serialise(all);
+    REQUIRE(b.size() == honest.size());
+    const std::vector<size_t> names = param_name_offsets(b);
+    REQUIRE(names.size() >= 3u);
+    const size_t p0 = names[names.size() - 1u];
+    const size_t p1 = names[names.size() - 2u];
+    const size_t p2 = names[names.size() - 3u];
+    // All three are free bytes in chunk 1, so the splice is exactly this blob.
+    REQUIRE(p0 >= kChunk);
+    REQUIRE(p1 >= kChunk);
+    REQUIRE(p2 >= kChunk);
+    // Printable ASCII only: every candidate stays valid UTF-8, so the streaming validator keeps
+    // passing it and the refusal stays the referential one.
+    for (uint8_t x = 0x21u; x <= 0x7Eu; ++x) {
+        b[p0] = x;
+        for (uint8_t y = 0x21u; y <= 0x7Eu; ++y) {
+            b[p1] = y;
+            for (uint8_t z = 0x21u; z <= 0x7Eu; ++z) {
+                b[p2] = z;
+                if (omgp::l3::descriptor_crc(b.data(), b.size()) == target_crc) {
+                    return b;
+                }
+            }
+        }
+    }
+    FAIL("no CRC-16 collision in 94^3 candidates over three PARAM name bytes");
+    return b;
+}
+
+} // namespace
+
+TEST_CASE("#1343 CONFIRMED: a co-keyed module serving refused bytes whose CRC-16 EQUALS the "
+          "honest descriptor's clears the content-CRC comparison and drags the honest module into "
+          "DescriptorRejected — known-bad until the cache-key ruling") {
+    const std::vector<uint8_t> honest_bytes = poison_honest_blob();
+    const Served honest = served(honest_bytes);
+    const std::vector<uint8_t> refused_bytes = crc_colliding_refused_blob(honest_bytes, honest.crc);
+
+    // --- Premises: without every one of these the denial below would prove nothing. ---
+    REQUIRE(refused_bytes.size() == honest_bytes.size());
+    REQUIRE(refused_bytes != honest_bytes);
+    // THE COLLISION: recomputed over the whole blob with the engine's own function, so the
+    // search's shortcuts cannot flatter it.
+    REQUIRE(omgp::l3::descriptor_crc(refused_bytes.data(), refused_bytes.size()) == honest.crc);
+    // Confined to chunk 1, so "honest chunk 0 + forger chunk 1" is the forged blob itself.
+    REQUIRE(std::memcmp(honest_bytes.data(), refused_bytes.data(), kChunk) == 0);
+    // Structurally valid, refused only by the referential pass — the path to reject_descriptor().
+    omgp::l3::DescriptorReport report{};
+    REQUIRE(omgp::l3::validate_descriptor(refused_bytes.data(), refused_bytes.size(), report) ==
+            omgp::l3::Status::Ok);
+    REQUIRE(admit(refused_bytes) == AdmissionStatus::DanglingParamScope);
+    REQUIRE(admit(honest_bytes) == AdmissionStatus::Ok);
+
+    // The honest module claims the entry and its bridge stalls with ERR_BUSY (trunk §8); the
+    // forging module joins the entry as a waiter and supplies chunk 1.
+    const Served forged = served_as(refused_bytes, honest.crc);
+    Rig rig;
+    rig.install(kBp, stalling_slot_script(honest));
+    rig.install(kBp2, slot_script(0x01u, forged));
+
+    bool shared = false;
+    const auto terminal = [](DiscoveryState s) {
+        return s == DiscoveryState::Discovered || s == DiscoveryState::DescriptorRejected ||
+               s == DiscoveryState::DescriptorUnreadable;
+    };
+    rig.run_until(
+        [&] {
+            const uint8_t hh = rig.node_behind(kBp);
+            const uint8_t ff = rig.node_behind(kBp2);
+            if (hh == 0 || ff == 0) {
+                return false;
+            }
+            const DiscoveryState a = rig.engine().discovery_state(hh);
+            const DiscoveryState b = rig.engine().discovery_state(ff);
+            if (a == DiscoveryState::ReadingDescriptor && b == DiscoveryState::ReadingDescriptor) {
+                shared = true;
+            }
+            return terminal(a) && terminal(b);
+        },
+        600u);
+
+    const uint8_t h = rig.node_behind(kBp);
+    const uint8_t f = rig.node_behind(kBp2);
+    REQUIRE(h != 0);
+    REQUIRE(f != 0);
+    REQUIRE(h != f);
+    // The rig really did collide on ONE entry: both nodes in ReadingDescriptor at once, same key.
+    REQUIRE(shared);
+    const omgp::core::NodeRecord& hn = Bk::node(rig.engine(), h);
+    const omgp::core::NodeRecord& fn = Bk::node(rig.engine(), f);
+    CHECK(hn.module_type == fn.module_type);
+    CHECK(hn.desc_len == fn.desc_len);
+    CHECK(hn.desc_crc == fn.desc_crc);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, f) >= 1u);
+    rig.run_superframes(100u);
+
+    // --- The denial. This is the defect #1343 asked about, and it is REAL. ---
+    const DiscoveryState hs = rig.engine().discovery_state(h);
+    INFO("honest node state = " << static_cast<int>(hs));
+    CHECK(hs == DiscoveryState::DescriptorRejected);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDescriptorRejected, h) == 1u);
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, h).rejected_status ==
+          AdmissionStatus::DanglingParamScope);
+    // The honest module is never usable: never reported discovered, no descriptor attached, and
+    // the API refuses to drive it. Terminal until re-attach (#160), so 100 superframes change
+    // nothing.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, h) == 0u);
+    CHECK(hn.descriptor == nullptr);
+    CHECK(rig.engine().set_param(h, 1, kModuleScope, 1) != CoreStatus::Ok);
+    // Denied by a verdict about bytes it never served: its own blob is admissible (above).
+    CHECK(Bk::entry_for(rig.engine(), h) == nullptr); // freed, never cached (#160)
+    CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
 }
