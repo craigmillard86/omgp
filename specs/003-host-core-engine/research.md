@@ -149,6 +149,18 @@ alone restores no module, because trunk §7 clears a bus fault on the first vali
 address, which says nothing about the others; each backplane's own `RECOVERED` does the restore. A
 module-addressed liveness re-probe (the ruled entry's option (b)) was rejected for now.
 
+**Which bridged `ERROR` codes are proof of life** *(Amended 2026-12-22, #1350: maintainer ruling
+2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 2)*: a
+module-addressed answer that is not an `ERROR` is the module's own and is proof of life. Of the
+`ERROR` codes, **only** `ERR_BAD_PAYLOAD`, `ERR_UNKNOWN_OPCODE` and `ERR_NOT_PERMITTED` are: each
+shows the module parsed the request. `ERR_INTERNAL` is neutral (no evidence either way), because
+trunk §8 lets a backplane answer "the applicable protocol error ... on the module's behalf" and an
+internal fault is one a bridge can report as readily as a module. A code the YAML does not allocate
+is neutral too (the codec refuses it, rule 7), and a code allocated later is neutral by default
+until a ruling lists it. `ERR_BUSY` stays neutral and `ERR_UNKNOWN_TARGET` keeps its per-opcode
+reading, both unchanged. A neutral answer neither advances nor clears the module's trunk §7 run.
+Pinned by the `#1350` cases in `tests/unit/test_core_lifecycle.cpp`.
+
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
 `HealthTracker` is hard-sized to `kAddrCount` (16) and is L2's own type, tied to `next_probe()`
