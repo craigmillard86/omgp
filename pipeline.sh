@@ -354,9 +354,51 @@ unit_sources_plain() {
 # The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=7599777, one above the
 # total, `./pipeline.sh unit` printed "executed check count (7599776) below floor (7599777)"
 # while all 33 binaries passed (demonstrated on this branch; constant reverted before commit).
+# 10682823 = 10682828 executed (35 binaries) minus 5 slack — raised 2026-12-22 at the T049/#720
+# final polish checkpoint of feature 003 (slack rule carried over exactly as the T037 entry above
+# states). Was 7599771. Measured on the ctest path at 157636a (main at branch point; this
+# branch changes only this comment, this constant and docs/OPEN-QUESTIONS.md, none of them an
+# input to any binary): stage_unit printed `unit: executed 10682828 check(s) (ctest path)` over
+# `unit: verified 35 test binaries`, and the 35 EXECUTED lines in
+# build/native/Testing/Temporary/LastTest.log sum to that total exactly.
+# Where the +3083052 since the T044 entry's 7599776 comes from (rule 11), one hop, 039b0a6
+# (the commit that set 7599771) ..157636a. `git diff --name-status 039b0a6..157636a -- tests/unit
+# tests/property tests/support CMakeLists.txt protocol` is two A lines and five M lines, and
+# CMakeLists.txt's only change is two additive omgp_add_catch_test lines (no flag, no preset, no
+# removal) registering the two A lines, which are new binaries: test_core_busy_budget 1179257
+# (#157; added by 2e73261) and test_core_descriptor_admission 608075 (#160; added by 5c63fda) =
+# +1787332 — neither adding commit is an ancestor of 039b0a6 (`git merge-base --is-ancestor`,
+# both false), so neither is inside the old floor. Three binaries with a figure recorded at T044
+# moved: test_core_descriptor_read 472748 -> 1481492 (+1008744; its source is in the M list, #161
+# follow-ups), test_core_discovery 1069817 -> 1359727 (+289910; source in the M list) and
+# test_core_response_filter 80041 -> 77107 (-2934). +1787332 +1008744 +289910 -2934 = +3083052,
+# the whole delta, so the closure is exact and no compensating pair hides in the aggregate.
+# The -2934 is a binary that SHRANK with its own source unchanged (test_core_response_filter.cpp is
+# not in the M list). Its assertions run once per transcript line and per delivery, and core/
+# changed in the range (trunk §7's ERR_BUSY back-off, #157), so fewer lines is the likely cause —
+# ASSUMED, not demonstrated; no case was removed or renamed (the SET gate names the same 35).
+# test_mock_l3_node 3277 and test_mock_wire 6372 are byte-identical to the T044 figures although
+# tests/support/mock_{l3_node,wire}.cpp are in the M list, and every other test_core_* figure
+# recorded there matches byte-for-byte (lifecycle 2429013, events 1847534, scheduler 573884,
+# params 138930, channel 369959, callback_queue 2411, types 897, response_filter_property 116).
+# The l3/link binaries have no changed source of their own and are unchanged in aggregate by the
+# exact closure above; per binary they are assumed equal, as at T044.
+# What it is NOT, in the SC-009 sense: none of the growth is T001-T048 test content arriving —
+# feature 003's write-first suites were all inside the floor by T044. At f376613 (the head #720's
+# body was read at; an ancestor of 157636a) no tests/unit/test_core_*.cpp existed at all, so all
+# twelve here postdate it; ten were already counted in 7599771, and the two A lines above are the
+# #157/#160 follow-up suites. This final raise is the ratchet catching up to post-T044 growth.
+# At total-5 the gate still fires if ANY ONE of the 35 binaries stops reporting: the smallest
+# (test_link_interfaces, 6 checks) leaves 10682822, below the floor — demonstrated by that
+# arithmetic over this run's per-binary EXECUTED lines, and only while no binary shrinks to
+# 5 checks or fewer, which is a property of the repo's current contents, not a guarantee.
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=10682829, one above the
+# total, `./pipeline.sh unit` printed "executed check count (10682828) below floor (10682829)"
+# and exited 1 while all 35 binaries passed (demonstrated on this branch; constant reverted
+# before commit). That run also reproduced the total on a second stage_unit run at this head.
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
-UNIT_TEST_FLOOR=7599771
+UNIT_TEST_FLOOR=10682823
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
