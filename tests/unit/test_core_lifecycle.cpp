@@ -1693,6 +1693,27 @@ namespace {
 
 // A module taken to a delivered NodeOffline by its backplane disowning the slot, then answered on
 // every further GET_EVENT with ERROR/`code`. Returns the module's id.
+//
+// The dwell is crossed through the tick_liveness SEAM, at the exact instant it expires, rather
+// than by running the engine for a second of simulated time (`run_for`). What these two cases are
+// an oracle for is what a LATER bridged answer does to a NodeOffline the application has already
+// been told about, so the PRECONDITION they need is a delivered NodeOffline and nothing else, and
+// it is REQUIREd below either way. That the production superframe reaches NodeOffline on its own,
+// with no seam, is DEMONSTRATED BY the `US5 AS4: the production superframe reaches NodeOffline on
+// its own, with no seam` case, which is written for exactly that and touches no accessor; the
+// exact-instant boundary is `US5 AS4: a SUSPECT module is reported NodeOffline after exactly
+// TRUNK_offline_after_suspect_ms`, whose idiom this is. Neither case's assertions change here.
+//
+// WHY IT MATTERS, since it is otherwise a stylistic choice (#1377, CI run 51128298656): run_for()
+// drives the engine one BYTE time (10 us at TRUNK_bit_rate) at a time, so one dwell is ~100 200
+// superframe steps and ~54 ms of this binary's ~770 ms — and under Mull's instrumentation the
+// whole binary runs ~24x slower (MEASURED: that run's test_core_events, test_core_discovery and
+// test_core_descriptor_read each took 23-24x their ctest time), which puts it at Mull's 20 s
+// per-run timeout (tools/mutate.cfg timeout_ms). Two more dwells took the oracle for this very
+// diff's own changed lines OVER it: its warmup run was killed, the runner wrote no report, and the
+// four mutants on core/core_engine.cpp's new allowlist — which the cases below DO kill — were
+// counted as unlabelled survivors. The seam leaves the behaviour asserted identical and the
+// binary cheaper than it was before this feature.
 uint8_t offline_then_answered_with(Rig& rig, uint8_t code) {
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t node = rig.bring_up(bp);
@@ -1702,7 +1723,14 @@ uint8_t offline_then_answered_with(Rig& rig, uint8_t code) {
         rig.module_drain_transaction(node);
     }
     REQUIRE(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
-    rig.run_for(kModuleOfflineAfterSuspectUs + static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    const uint64_t since = Bk::node(rig.engine(), node).suspect_since_us;
+    REQUIRE(since != 0u);
+    // trunk §7's dwell, expired to the microsecond. tick_node_liveness() stamps nothing from the
+    // instant it is handed, so the rig's own clock — which the drains below go on advancing from
+    // where it stands — is left consistent; an already-offline node is skipped by that same
+    // function, so no later tick re-reports it either (asserted by both callers).
+    Bk::tick_liveness(rig.engine(), since + kModuleOfflineAfterSuspectUs);
+    rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeOffline) == 1u);
     rig.arm_bridged_error(bp, code);
     return node;
