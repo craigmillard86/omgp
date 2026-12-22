@@ -112,8 +112,9 @@ using omgp_test::StatusStep;
 
 // The private state these cases read. CoreEngineTestSeam is forward-declared and friended by
 // core_engine.hpp so a test can name it without a public setter existing; each test binary defines
-// the accessors it needs. Nothing here pushes onto a delivery ring: every event below is produced
-// by the production path from a scripted answer or from a real link::Notice.
+// the accessors it needs. Every event a case below asserts on is produced by the production path
+// from a scripted answer or from a real link::Notice; the one ring writer, fill_lifecycle(), pushes
+// only filler, to create #1066's full-ring precondition.
 namespace omgp::core {
 struct CoreEngineTestSeam {
     static void set_transcript(CoreEngine& engine, TranscriptFn fn, void* ctx) {
@@ -137,6 +138,23 @@ struct CoreEngineTestSeam {
     // demonstrated by the rig-level AS4 case, which never touches this accessor.
     static void tick_liveness(CoreEngine& engine, uint64_t now_us) {
         engine.tick_node_liveness(now_us);
+    }
+    // #1066's precondition — a FULL §8a lifecycle ring at the moment a health transition is
+    // reported — made reachable without an application having to fall ~LIMIT_max_nodes deliveries
+    // behind through real traffic. The ONE seam in this file that pushes onto a delivery ring, and
+    // it pushes only filler (kFillerNodeId, a value no module address takes) so a case can tell the
+    // filler apart from anything the production path reports. Returns how many it pushed.
+    static constexpr uint8_t kFillerNodeId = 0xFE;
+    static size_t fill_lifecycle(CoreEngine& engine) {
+        size_t pushed = 0;
+        LifecycleEvent filler{};
+        filler.kind = LifecycleKind::NodeRemoved;
+        filler.node_id = kFillerNodeId;
+        while (!engine.pending_lifecycle_.full()) {
+            REQUIRE(engine.enqueue_lifecycle(filler));
+            ++pushed;
+        }
+        return pushed;
     }
 };
 } // namespace omgp::core
@@ -1477,6 +1495,189 @@ TEST_CASE("R-03 cascade: a backplane's SUSPECT degrades ITS OWN modules and no o
     CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, n2) == 0u);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, n2) == 0u);
     CHECK_FALSE(Bk::node(rig.engine(), n2).suspect_or_worse);
+}
+
+// =================================================================================================
+// #1113 (#1066): a health transition the full §8a lifecycle ring refuses is owed, not lost
+// (spec FR-022 "each as its own distinct event", US5 AS4/AS5; data-model.md §8a drop-newest)
+// =================================================================================================
+
+namespace {
+
+// The filler fill_lifecycle() pushed, drained away by one default drain so a case starts its
+// assertions from an empty recorder. Asserts the drain really delivered only filler, so a case
+// cannot mistake a production report that slipped in before the fill for a re-offer.
+void drain_filler(Rig& rig, size_t filler) {
+    rig.recorder().clear();
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().deliveries.size() == filler);
+    for (const Delivery& d : rig.recorder().deliveries) {
+        REQUIRE(d.ev.node_id == Bk::kFillerNodeId);
+    }
+    rig.recorder().clear();
+}
+
+} // namespace
+
+TEST_CASE("#1066: a NodeSuspect the full §8a ring refuses is re-offered, not latched as reported") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // The application stops draining and the ring is full when the cascade degrades the module.
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    const uint32_t dropped_before = rig.engine().dropped_deliveries();
+    rig.go_silent(bp);
+    rig.run_until([&] { return Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    // The refusal happened and was counted (§8a): this is the precondition, not the property.
+    REQUIRE(rig.engine().dropped_deliveries() > dropped_before);
+
+    // The application drains: only filler comes out — the NodeSuspect was refused.
+    drain_filler(rig, filler);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+
+    // One superframe later, with room, the owed NodeSuspect is delivered — exactly once.
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+}
+
+TEST_CASE("#1066: the application never sees NodeOffline for a module whose NodeSuspect the ring "
+          "refused") {
+    // core/core_engine.hpp's degrade_node() note: "the application never sees NodeOffline for a
+    // module it was never told was suspect". The ring is full when the suspect notice is enqueued
+    // and has room when the offline one is (tick_node_liveness(), one dwell later).
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    rig.go_silent(bp);
+    rig.run_until([&] { return Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    REQUIRE_FALSE(Bk::node(rig.engine(), node).offline);
+    drain_filler(rig, filler);
+
+    rig.set_drain_each_step(true);
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    // And in trunk §7's order: SUSPECT before OFFLINE in the delivered stream.
+    size_t suspect_at = rig.recorder().deliveries.size();
+    size_t offline_at = rig.recorder().deliveries.size();
+    for (size_t i = 0; i < rig.recorder().deliveries.size(); ++i) {
+        const LifecycleEvent& ev = rig.recorder().deliveries[i].ev;
+        if (ev.node_id != node) {
+            continue;
+        }
+        if (ev.kind == LifecycleKind::NodeSuspect && suspect_at == rig.recorder().deliveries.size()) {
+            suspect_at = i;
+        }
+        if (ev.kind == LifecycleKind::NodeOffline && offline_at == rig.recorder().deliveries.size()) {
+            offline_at = i;
+        }
+    }
+    CHECK(suspect_at < offline_at);
+}
+
+TEST_CASE("#1066: with room throughout, NodeSuspect and NodeOffline are still reported exactly once "
+          "per episode") {
+    // Regression guard on the fix, NOT red evidence (it passes before the fix too): the re-offer
+    // must not turn the monotone, once-per-episode report into a report every superframe.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.go_silent(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    rig.run_for(2u * kModuleOfflineAfterSuspectUs);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+    CHECK(rig.engine().dropped_deliveries() == 0u);
+}
+
+TEST_CASE("#1066: a NodeRecovered the full §8a ring refuses does not leave the module silently "
+          "restored") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    // The degrade is delivered normally: the application KNOWS the module is suspect.
+    rig.go_silent(bp);
+    rig.run_until([&] { return rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u; },
+                  400u);
+
+    // Then the ring is full when the backplane's RECOVERED restores it (restore_nodes_behind()).
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    rig.arm_answering(bp);
+    rig.run_until([&] { return !Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    drain_filler(rig, filler);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+
+    // With room again, the owed NodeRecovered closes the episode the application was told of.
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
+}
+
+TEST_CASE("#1066: an episode whose NodeSuspect was refused and that closed before the re-offer is "
+          "reported nothing — no NodeRecovered for a suspect the application never heard of") {
+    // The other half of keeping the application's view well formed: NodeRecovered closes a
+    // NodeSuspect the application RECEIVED (US5 AS5), so an episode that opened and closed
+    // entirely while the ring was full owes no report at all. (Its refusal is still counted, so
+    // the loss is visible in dropped_lifecycle_deliveries() — §8a.)
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    rig.go_silent(bp);
+    rig.run_until([&] { return Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    rig.arm_answering(bp);
+    rig.run_until([&] { return !Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    drain_filler(rig, filler);
+
+    rig.set_drain_each_step(true);
+    rig.run_superframes(4);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+}
+
+TEST_CASE("#1066: the module's OWN liveness path shares the fix — a NodeSuspect its own failures "
+          "raise against a full ring is re-offered") {
+    // note_module_outcome()'s threshold crossing, not the cascade: the backplane stays healthy at
+    // L2 and answers ERR_UNKNOWN_TARGET for its slot (trunk §8).
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    rig.set_drain_each_step(false);
+    const size_t filler = Bk::fill_lifecycle(rig.engine());
+    rig.run_until([&] { return Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    drain_filler(rig, filler);
+
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
 }
 
 TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcome") {
