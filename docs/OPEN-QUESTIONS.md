@@ -6572,7 +6572,7 @@ are silent, in the shape `kMinFairShareUs` and `kDemoteAfterOverrunSuperframes` 
    poll, and without the flag one item per poll would fill §6's drop-newest ring and then refuse
    the re-enqueue of a node that really does have a backlog.
 
-**Ruling:** pending — human. **Amends:** nothing yet; the recommendation above would amend
+**Ruling:** human, 2026-12-22: **ratify the fan-out** (recommendation above). The `docs/protocol-l3.md` §3.3 sentence is the maintainer's to add. See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 7. **Amends:** nothing yet; the recommendation above would amend
 `protocol-l3` §3.3 and `spec.md` FR-002/FR-015, both human-ruling artefacts. **Supersedes:**
 none. **Related:** #709, #710, the 2026-09-03 "Bridged replies after ERR_BUSY" entry (same
 prefetch-cache reading), 2026-09-06 "#110 F6", spec FR-002/FR-015/FR-025/FR-026, SC-002, SC-006,
@@ -7054,7 +7054,7 @@ host accept a form the vectors never produce; (c) police neither bit, which is t
 hole and is rejected. (a) is recommended: it is a documentation change that matches every
 existing artefact, and a protocol-prose change is a human ruling by policy either way.
 
-**Ruling:** pending — human. **Amends:** proposes `docs/protocol-l3.md` §3.1 (human-authored;
+**Ruling:** human, 2026-12-22: **option (a)**, `ERROR` carries bit0 as well as bit1; `docs/protocol-l3.md` §3.1 amended by the maintainer (#999). See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 11. **Amends:** proposes `docs/protocol-l3.md` §3.1 (human-authored;
 agents do not edit the three authoritative documents). **Related:** #701, `tasks.md` T030, spec
 FR-023, `docs/protocol-l3.md` §3/§3.1, `tools/refimpl/genvectors.py`, `tests/vectors/`.
 
@@ -7098,7 +7098,7 @@ and is stated nowhere. (a) is recommended: it makes the current, conservative be
 the document and leaves the conforming `ERROR` route — which already carries the code — as the
 only way to name one.
 
-**Ruling:** pending — human. **Amends:** proposes `docs/protocol-l3.md` §3.1 (human-authored;
+**Ruling:** human, 2026-12-22: **option (a)**, such a response is MALFORMED; `docs/protocol-l3.md` §3.1 amended by the maintainer (#992). See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 11. **Amends:** proposes `docs/protocol-l3.md` §3.1 (human-authored;
 agents do not edit the three authoritative documents). **Related:** #701, `tasks.md` T030, spec
 FR-023, CLAUDE.md golden rule 6, `docs/protocol-l3.md` §3/§3.1, and the bit0 entry immediately
 above, which this one mirrors.
@@ -7275,7 +7275,7 @@ ambiguity everywhere but is a YAML + `docs/protocol-l3.md` change and therefore 
 (CLAUDE.md golden rule 1). (a) now; (b) is the one to revisit when parameter validation lands,
 and it would let the `ParamSet`/`ParamGet` arm of `classify_module_answer()` become `Unreachable`.
 
-**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+**Ruling:** human, 2026-12-22: **ratified as built** (#1065; all liveness paths gate on `Discovered`). See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 1. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
 (Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
 #714, PR #1064 review round 1, `tasks.md` T043, spec US5 AS4/AS5 / FR-022 / FR-023 / FR-024,
 `protocol/omgp-protocol.yaml` `error_codes`, `docs/protocol-l3.md` §3.1,
@@ -7393,7 +7393,7 @@ the module's own next failure reports it anyway. If the 2026-12-19 entry's alter
 module-addressed liveness re-probe) is ever ruled in it subsumes (2) entirely: the restore would
 then rest on an answer and the Alive path's reset would be the only one.
 
-**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
+**Ruling:** human, 2026-12-22: **part (2) ratified as built** (#1068; the cascade's restore leaves the module's own `consecutive_failures` alone). See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 1. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03
 (Spec Kit artefact; agents do not edit them outside the Spec Kit workflow). **Related:** #712,
 #713, #714, PR #1064 review round 3 and red team round 3 (ATK-2/ATK-8), the 2026-12-19
 T042/T043 entry above, spec US5 AS4/AS5 / FR-022, `docs/trunk-link-layer.md` §5/§7/§8,
@@ -7458,7 +7458,7 @@ recent evidence (the 2026-12-19 T042/T043 entry's alternative (b)) — not rejec
 better if ruled in, but it is new scheduled traffic and a spec question (FR-002 polls backplanes
 only), so it is not taken unattended here.
 
-**Ruling:** pending — human. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03 and
+**Ruling:** human, 2026-12-22: **charge exactly one party** (#1074): a bridged silence is settled to the module when the bridge's own answers bracket it, otherwise to the backplane, never both. #1075 needs one pinning case, no ruling. See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 3. **Amends:** proposes `specs/003-host-core-engine/research.md` R-03 and
 the matching §7 wording in `quickstart.md` (Spec Kit artefacts; agents do not edit them outside the
 Spec Kit workflow). **Related:** #712, #713, #714, PR #1064 red team round 4 (ATK-A/ATK-B), the
 superseded 2026-12-20 entry and the 2026-12-19 T042/T043 entry above, spec US5 AS4/AS5 / FR-022,
@@ -7575,7 +7575,7 @@ enrolled backplane's status poll precedes every other transaction" forbids as wr
 host-side scheduling and vocabulary, which `CLAUDE.md` rule 1 leaves to this layer. The one that
 most deserves a second opinion is 3, because it is the only one with no falsifier.
 
-**Ruling:** pending — human (Spec Kit artefacts; agents do not edit `specs/**` outside the Spec Kit
+**Ruling:** human, 2026-12-22, gap 3: **option (a), ratify the order as built** (#1112). See the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 5. Previously pending — human (Spec Kit artefacts; agents do not edit `specs/**` outside the Spec Kit
 workflow, and `data-model.md`/`research.md` are where three of these four belong).
 
 **Amends:** none. **Supersedes:** none. **Related:** #704, #705, #706, #707, the 2026-10-07
@@ -8851,3 +8851,54 @@ until F4's runner exists — **not evidence**.
 a human. **Amends:** none. **Supersedes:** none — it narrows the claim in the entry above, which is
 now true as written. **Related:** #1257, #1266, #160, `docs/protocol-l3.md` §4, §4.1,
 `protocol/omgp-protocol.yaml` tlv_types.
+
+## 2026-12-22 — Maintainer rulings on the f3-core backlog (#1112–#1116, #1322, #1341, #1343, #1348)
+
+Answered by the maintainer in session on 2026-12-22, one question at a time, each against a
+recommended option. Pending fields of the entries named below are filled in place and point here.
+Each item names the issue that carries the work. Claim label (CLAUDE.md rule 11): the "already
+fixed" readings in item 1 are from the enrichment of #1114, read from the code at `4de685e`; they
+are not demonstrated by a run recorded here.
+
+1. **#1065, #1068 — ratified as built.** Liveness events gate on `Discovered`; the cascade's restore
+   leaves the module's own `consecutive_failures` alone. Record-only.
+2. **#1071 — which bridged `ERROR` codes prove a module alive.** Only codes that show the module
+   parsed the request: `ERR_BAD_PAYLOAD`, `ERR_UNKNOWN_OPCODE`, `ERR_NOT_PERMITTED`. `ERR_INTERNAL`,
+   and any code the YAML does not define, are neutral (no evidence either way). `ERR_BUSY` and
+   `ERR_UNKNOWN_TARGET` keep their existing treatment.
+3. **#1074 — a bridged silence is charged to exactly one party**: the module when the bridge's own
+   answers bracket it, otherwise the backplane, never both.
+4. **#1067 — demand for a module that is, or is behind a backplane that is, SUSPECT/OFFLINE is held
+   and rotated past**, as FR-028 demotion rotates past: never dropped, served after
+   `NodeRecovered`, and a ring whose every target is unreachable still terminates in one pass.
+5. **#1112, gap 3 — option (a):** channel switches stay drained ahead of the three rings and the
+   FR-020 floor; the worst-case event delay is measured and pinned.
+6. **#1113 — released as written.** #1048's question is split out as #1348.
+7. **#1116 R1 — ratify the fan-out:** a backplane's `event_pending` is a summary over the modules it
+   bridges for, with no per-slot attribution in v1. The `protocol-l3` §3.3 sentence is
+   maintainer-authored.
+8. **#1116 R2 — FR-026 keeps N = 256.** An honest queue deeper than `remaining_count`'s `u8`
+   saturation is faulted and released after the hold; accepted and to be documented at FR-026.
+9. **#1116 R3 — FR-026's hold is keyed to (backplane, slot)**, so a slot flap cannot shed it. A
+   different module placed in the held slot inherits the remainder of the hold (accepted). #1347.
+10. **#1115 A (#996) — option (a):** `LifecycleEvent` gains a fixed-size `failed_scope` field.
+11. **#1115 B (#999) and C (#992) — option (a) for both:** `ERROR` carries bit0 and bit1; a
+    request-opcode response with the error flag set is MALFORMED (failure, no code, payload not
+    interpreted). Both are `docs/protocol-l3.md` §3.1 amendments by the maintainer; no C++ change.
+12. **#1115 D (#1062) — option (a):** a queued parameter report carries the enrolment generation; a
+    report whose node id was re-assigned is suppressed and counted, never silently dropped.
+13. **#1115 E (#975) — no ruling owed;** scope decision: the responding-`node_id` check covers
+    GET/SET answers, `IDENTIFY` and `BP_SLOT_MAP` in one story.
+14. **#1322 — demotion on a windowed count** (N overruns within the last M superframes). The
+    maintainer authorises rewriting the case "FR-028: the overrun counter is CONSECUTIVE — an
+    intermittent overrun never demotes" to the windowed rule, and amending `research.md` R-11's
+    mechanism clause to match its rationale clause.
+15. **#1348 (§8a) — reserve headroom:** one lifecycle ring stays, but module events cannot fill the
+    last slots, which are reserved for health and presence notices.
+16. **#1341 — admit unknown MODULE_TYPE and PARAM.kind codes** (rule 7); the `protocol-l3`
+    §4.1/§4.2 wording is maintainer-authored. **#1343 — reject per cache entry.** **#1331 — carry
+    the validator's report in `NodeDescriptorRejected`.**
+
+**Ruling:** human, 2026-12-22 (this entry is the record). **Amends:** none by itself; each item's
+amendments ride with the PR that implements it. **Supersedes:** none. **Related:** #1112, #1113,
+#1114, #1115, #1116, #1322, #1331, #1341, #1343, #1347, #1348.
