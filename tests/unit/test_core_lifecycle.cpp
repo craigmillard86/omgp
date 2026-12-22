@@ -1568,25 +1568,26 @@ TEST_CASE("#1066: the application never sees NodeOffline for a module whose Node
     REQUIRE(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
     // And in trunk §7's order: SUSPECT before OFFLINE in the delivered stream.
-    size_t suspect_at = rig.recorder().deliveries.size();
-    size_t offline_at = rig.recorder().deliveries.size();
-    for (size_t i = 0; i < rig.recorder().deliveries.size(); ++i) {
+    const size_t none = rig.recorder().deliveries.size();
+    size_t suspect_at = none;
+    size_t offline_at = none;
+    for (size_t i = 0; i < none; ++i) {
         const LifecycleEvent& ev = rig.recorder().deliveries[i].ev;
         if (ev.node_id != node) {
             continue;
         }
-        if (ev.kind == LifecycleKind::NodeSuspect && suspect_at == rig.recorder().deliveries.size()) {
+        if (ev.kind == LifecycleKind::NodeSuspect && suspect_at == none) {
             suspect_at = i;
         }
-        if (ev.kind == LifecycleKind::NodeOffline && offline_at == rig.recorder().deliveries.size()) {
+        if (ev.kind == LifecycleKind::NodeOffline && offline_at == none) {
             offline_at = i;
         }
     }
     CHECK(suspect_at < offline_at);
 }
 
-TEST_CASE("#1066: with room throughout, NodeSuspect and NodeOffline are still reported exactly once "
-          "per episode") {
+TEST_CASE("#1066: with room throughout, NodeSuspect and NodeOffline are still reported exactly "
+          "once per episode") {
     // Regression guard on the fix, NOT red evidence (it passes before the fix too): the re-offer
     // must not turn the monotone, once-per-episode report into a report every superframe.
     Rig rig;

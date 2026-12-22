@@ -282,6 +282,16 @@ struct NodeRecord {
     bool suspect_or_worse = false;    // true once SUSPECT; cleared by a valid answer
     bool offline = false;             // true once TRUNK_offline_after_suspect_ms elapses in
                                       // SUSPECT
+    // #1066: what the APPLICATION has been told of the two latches above — set only when the §8a
+    // ring ACCEPTED the NodeSuspect / NodeOffline, cleared only when it accepted the NodeRecovered
+    // (CoreEngine::report_node_health()). A difference from the latches is a report still OWED
+    // and is re-offered every superframe until the ring has room, so a transition the full ring
+    // refused is neither latched as delivered nor lost (spec FR-022). Reset with the record, so a
+    // departed module owes nothing (its NodeRemoved closes it, FR-010). NOT a data-model.md §3
+    // field, for the same reason silence_unattributed below is not: §3 holds the liveness state,
+    // and this records only how far its §8a delivery has got.
+    bool reported_suspect = false;
+    bool reported_offline = false;
     // One module-addressed transaction of this node's went UNANSWERED while its backplane's own
     // last own-behalf transaction (status poll, slot map or enrolment probe) had answered — a
     // silence whose party is not yet decided. It becomes this module's failure only when the

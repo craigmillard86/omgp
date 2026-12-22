@@ -228,6 +228,10 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     // module that has stopped answering is issued no further request once its discovery and demand
     // work are done, so no outcome of its own could ever notice that its dwell had run out.
     tick_node_liveness(now_us);
+    // #1066: any NodeSuspect/NodeOffline/NodeRecovered the full §8a ring refused is re-offered
+    // here, once per superframe, after the tick — a transition the tick has just latched was
+    // already offered by the tick itself, and is re-offered only if that offer was refused.
+    reoffer_node_health();
     // spec FR-026: the one place a faulted node's hold is ENDED (and the fault therefore cleared)
     // — once per superframe, from the injected time source only. It has to be here rather than on
     // the drain path: a faulted node is not drained at all, so no drain of its own could ever
@@ -3056,6 +3060,7 @@ bool CoreEngine::enqueue_lifecycle(const LifecycleEvent& ev) {
     // evicting (core/core_types.hpp); the counting is this engine's, per §8a.
     if (!pending_lifecycle_.push(ev)) {
         ++dropped_deliveries_;
+        ++dropped_lifecycle_deliveries_; // #1061: the lifecycle stream's share of the total
         return false;
     }
     return true;
@@ -3537,7 +3542,8 @@ bool CoreEngine::enqueue_param_result(ParamRequestId id, const ParamResult& resu
     delivery.id = id;
     delivery.result = result;
     if (!pending_param_results_.push(delivery)) {
-        ++dropped_deliveries_; // §8a: one counter for both rings
+        ++dropped_deliveries_;              // §8a: one total for both rings ...
+        ++dropped_param_result_deliveries_; // ... and #1061's per-stream share of it
         // R-10 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 3; #1125): an id is released
         // when its result is delivered OR WHEN THAT DELIVERY IS REFUSED. The request is over
         // here: its outcome is lost and counted just above, and no queued record names the id
@@ -3597,6 +3603,14 @@ bool CoreEngine::backplane_enrolled(uint8_t addr) const {
 
 uint32_t CoreEngine::dropped_deliveries() const {
     return dropped_deliveries_;
+}
+
+uint32_t CoreEngine::dropped_lifecycle_deliveries() const {
+    return dropped_lifecycle_deliveries_;
+}
+
+uint32_t CoreEngine::dropped_param_result_deliveries() const {
+    return dropped_param_result_deliveries_;
 }
 
 void CoreEngine::report(LifecycleKind kind, uint8_t node_id) {
@@ -3767,7 +3781,8 @@ void CoreEngine::restore_nodes_behind(uint8_t backplane_addr) {
         // Demonstrated by `US5 AS4/AS5: a flapping backplane never launders a dead module ...` and
         // `US5 AS5: a module the cascade restored keeps its OWN part-finished run ...` (red team
         // round 3, ATK-8/ATK-2); recorded in docs/OPEN-QUESTIONS.md 2026-12-20.
-        report(LifecycleKind::NodeRecovered, id);
+        // #1066: owed, not latched — a NodeRecovered the full ring refuses is re-offered.
+        report_node_health(node, id, /*reoffer=*/false);
     }
 }
 
@@ -3815,11 +3830,81 @@ void CoreEngine::degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline
     if (!node.suspect_or_worse) {
         node.suspect_or_worse = true;
         node.suspect_since_us = now_us;
-        report(LifecycleKind::NodeSuspect, node_id);
     }
     if (to_offline && !node.offline) {
         node.offline = true;
-        report(LifecycleKind::NodeOffline, node_id);
+    }
+    // #1066: the latches above are the module's state; what the application is told follows them
+    // through report_node_health(), which leaves a refused report OWED instead of latching it as
+    // delivered — the shape set_exhaustion_reported(bp, slot, enqueue_lifecycle(...)) already
+    // defends against one concern away. With room throughout this enqueues exactly what the two
+    // former report() calls did: each latch is set at most once per episode above, and a report
+    // already accepted is never offered again.
+    report_node_health(node, node_id, /*reoffer=*/false);
+}
+
+void CoreEngine::report_node_health(NodeRecord& node, uint8_t node_id, bool reoffer) {
+    // The re-offer pushes only into a ring with ROOM: this report's refusal was already counted
+    // once, when it happened (§8a), and offering it into a full ring every superframe would count
+    // the same owed notice again each time. Tested once here rather than per push, so a re-offer
+    // of two reports into a ring with exactly one free slot counts the second's refusal — a stated
+    // over-count of at most one per module per superframe, only while the ring is one short of
+    // full.
+    if (reoffer && pending_lifecycle_.full()) {
+        return;
+    }
+    LifecycleEvent ev{};
+    ev.node_id = node_id;
+    // NodeRecovered first: an episode the application was TOLD of has closed — the module is not
+    // suspect at all any more, or the application was told OFFLINE and the module is now only
+    // suspect. The latter is reachable only through a restore and then a fresh degrade (both
+    // latches clear together, in restore_nodes_behind() and note_module_outcome()'s Alive path),
+    // so it is a recovery followed by a new episode. An episode the application was never told of
+    // owes no NodeRecovered: US5 AS5's "told it is live again" closes a NodeSuspect it received.
+    if (node.reported_suspect &&
+        (!node.suspect_or_worse || (node.reported_offline && !node.offline))) {
+        ev.kind = LifecycleKind::NodeRecovered;
+        if (!enqueue_lifecycle(ev)) {
+            return;
+        }
+        node.reported_suspect = false;
+        node.reported_offline = false;
+    }
+    // trunk §7's order: SUSPECT before OFFLINE, and OFFLINE only once the SUSPECT was ACCEPTED.
+    // The early return on a refused NodeSuspect is what makes "never NodeOffline for a module the
+    // application was never told was suspect" hold under a full ring — by construction of this
+    // function's order, given that this is the only enqueue site for the three kinds (a property
+    // of the current contents of core/, not a language guarantee); demonstrated by `#1066: the
+    // application never sees NodeOffline for a module whose NodeSuspect the ring refused`.
+    if (node.suspect_or_worse && !node.reported_suspect) {
+        ev.kind = LifecycleKind::NodeSuspect;
+        if (!enqueue_lifecycle(ev)) {
+            return;
+        }
+        node.reported_suspect = true;
+    }
+    if (node.offline && !node.reported_offline) {
+        ev.kind = LifecycleKind::NodeOffline;
+        if (!enqueue_lifecycle(ev)) {
+            return;
+        }
+        node.reported_offline = true;
+    }
+}
+
+void CoreEngine::reoffer_node_health() {
+    // Over the ADDRESS range, like the cascade loops. A record not in use has both pairs clear
+    // (reset with the record), so it owes nothing and is skipped by the comparison alone.
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        if (pending_lifecycle_.full()) {
+            return; // nothing more can be offered this superframe; the rest stay owed
+        }
+        NodeRecord& node = nodes_[node_index(id)];
+        if (node.reported_suspect == node.suspect_or_worse &&
+            node.reported_offline == node.offline) {
+            continue;
+        }
+        report_node_health(node, id, /*reoffer=*/true);
     }
 }
 
@@ -3843,7 +3928,8 @@ void CoreEngine::note_module_outcome(uint8_t node_id, NodeRecord& node, ModuleEv
             // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             node.offline = false;
             node.suspect_since_us = 0;
-            report(LifecycleKind::NodeRecovered, node_id);
+            // #1066: owed, not latched (report_node_health()).
+            report_node_health(node, node_id, /*reoffer=*/false);
         }
         return;
     }
@@ -3867,7 +3953,7 @@ void CoreEngine::note_module_outcome(uint8_t node_id, NodeRecord& node, ModuleEv
     if (!node.suspect_or_worse && node.consecutive_failures >= TRUNK_suspect_after_failures) {
         node.suspect_or_worse = true;
         node.suspect_since_us = now_us;
-        report(LifecycleKind::NodeSuspect, node_id);
+        report_node_health(node, node_id, /*reoffer=*/false); // #1066: owed, not latched
     }
 }
 
@@ -3886,7 +3972,9 @@ void CoreEngine::tick_node_liveness(uint64_t now_us) {
             now_us >= node.suspect_since_us ? now_us - node.suspect_since_us : 0u;
         if (elapsed_us >= kModuleOfflineAfterSuspectUs) {
             node.offline = true;
-            report(LifecycleKind::NodeOffline, id);
+            // #1066: owed, not latched — and never ahead of an owed NodeSuspect, which
+            // report_node_health() offers first.
+            report_node_health(node, id, /*reoffer=*/false);
         }
     }
 }

@@ -199,6 +199,17 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // UINT32_MAX is not modelled, and at one drop per superframe that is ~99 days of wrap-free
     // counting — stated, not enforced.
     uint32_t dropped_deliveries() const;
+    // #1061: the same refusals split by stream, so an application that sees dropped_deliveries()
+    // move can tell a lost lifecycle notice (presence, health, module event, ...) from a lost
+    // parameter result and decide what to re-read. dropped_deliveries() keeps its meaning — the
+    // total across both rings — and equals the sum of these two (by construction: every refusal
+    // increments the total and exactly one of these, in enqueue_lifecycle() /
+    // enqueue_param_result(); demonstrated by `#1061: a refused lifecycle push and a refused
+    // param-result push are counted separately ...`). Never decrease; same wrap note as above.
+    // A refused NodeSuspect/NodeOffline/NodeRecovered is counted here once, at its refusal, even
+    // though it is later re-offered (#1066, report_node_health()).
+    uint32_t dropped_lifecycle_deliveries() const;
+    uint32_t dropped_param_result_deliveries() const;
 
     // --- parameters (spec FR-023/FR-024, R-10) ----------------------------------------------
 
@@ -317,8 +328,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     bool param_target_ready(uint8_t node_id) const;
 
     // data-model.md §8a: the two enqueue points. Both are drop-NEWEST — a full ring refuses this
-    // item, leaves every queued item untouched, and counts the refusal in dropped_deliveries_,
-    // rather than evicting an older (possibly more urgent) notice or reordering the queue.
+    // item, leaves every queued item untouched, and counts the refusal in dropped_deliveries_
+    // and in that ring's own per-stream count (#1061), rather than evicting an older (possibly
+    // more urgent) notice or reordering the queue.
     // Return false = refused, nothing queued. Private: the application never enqueues; the
     // engine's own producers (T018/T020-T022/T027/T042) and T014's seam do.
     bool enqueue_lifecycle(const LifecycleEvent& ev);
@@ -602,10 +614,25 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // otherwise. A module that condemned itself answers for itself.
     void restore_nodes_behind(uint8_t backplane_addr);
     // One module's step of that cascade, and of nothing else. MONOTONE: a healthy module is
-    // reported NodeSuspect, a suspect one NodeOffline, and neither kind is reported twice — so the
-    // application never sees NodeOffline for a module it was never told was suspect, and a
-    // standing condition re-observed by a later notice enqueues nothing.
+    // latched suspect, a suspect one offline, and neither latch is set twice; what is REPORTED is
+    // report_node_health()'s, which is what makes the application never see NodeOffline for a
+    // module it was never told was suspect — even when the §8a ring refused the NodeSuspect
+    // (#1066) — and a standing condition re-observed by a later notice enqueue nothing new.
     void degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us);
+    // #1066 / spec FR-022: the ONE place NodeSuspect, NodeOffline and NodeRecovered are enqueued
+    // for a module. Brings what the application has been TOLD (NodeRecord::reported_suspect /
+    // reported_offline) towards the latched state (suspect_or_worse / offline), one accepted
+    // report at a time and in trunk §7's order — NodeRecovered first if an episode the application
+    // was told of has closed, then NodeSuspect, then NodeOffline — and stops at the first
+    // refusal, so a refused report stays OWED instead of being latched as delivered. `reoffer`
+    // is false on the transition itself (a refusal is counted, §8a) and true from the
+    // per-superframe re-offer, which offers only into a ring with room so that one owed report
+    // is never counted as dropped once per superframe.
+    void report_node_health(NodeRecord& node, uint8_t node_id, bool reoffer);
+    // Once per superframe from open_superframe(): report_node_health(reoffer = true) for every
+    // module whose reported state differs from its latched one. A no-op whenever the ring had
+    // room for every transition when it happened.
+    void reoffer_node_health();
     // Closes the bracket on every deferred module silence behind `backplane_addr` (the flags
     // complete_request() sets), on that backplane's OWN next transaction outcome. `answered` is
     // that outcome: true charges each held silence to its module as `Unreachable` — the bridge
@@ -814,6 +841,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<LifecycleEvent, LIMIT_max_nodes> pending_lifecycle_;
     Ring<ParamResultDelivery, LIMIT_max_nodes> pending_param_results_;
     uint32_t dropped_deliveries_ = 0;
+    uint32_t dropped_lifecycle_deliveries_ = 0;    // #1061: the lifecycle ring's share
+    uint32_t dropped_param_result_deliveries_ = 0; // #1061: the param-result ring's share
 
     // The engine-owned detail arena LifecycleEvent::module_event_detail points into
     // (core/core_types.hpp's LIFETIME block, docs/OPEN-QUESTIONS.md 2026-09-27's recommendation,

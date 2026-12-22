@@ -114,6 +114,12 @@ class CoreEngine {
     Ring<LifecycleEvent, LIMIT_max_nodes> pending_lifecycle_;
     Ring<ParamResultDelivery, LIMIT_max_nodes> pending_param_results_;
     uint32_t dropped_deliveries_ = 0;
+    // #1061 (amended 2026-12-22, #1113): the same refusals split by ring, readable through
+    // dropped_lifecycle_deliveries() / dropped_param_result_deliveries(); they sum to
+    // dropped_deliveries(), whose meaning is unchanged. A refused module health report is
+    // counted once and re-offered (#1066; data-model.md §8a).
+    uint32_t dropped_lifecycle_deliveries_ = 0;
+    uint32_t dropped_param_result_deliveries_ = 0;
 
     // #158: one discard counter per trunk address, and the bus-level one as the last entry
     // (fixed size, rule 5).
