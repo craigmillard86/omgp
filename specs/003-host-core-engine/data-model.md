@@ -67,6 +67,12 @@ duplicate key, invalid UTF-8, an out-of-range field, a record too short to decod
 `FailsValidation`. (2) A `PARAM_ENUM` naming a declared `PARAM` whose `kind` is not ENUM is
 rejected as `ParamEnumNotEnum`.
 
+Both run in `CoreEngine::finish_descriptor()`, the only site that marks a cache entry complete. A
+module advertising `desc_len = 0` reaches it from `on_identify()` without a single READ_DESC and is
+rejected `FailsValidation` there, since zero bytes carry none of protocol-l3 §4.1's required
+records: the ruling is "every descriptor", so there is no empty-descriptor exception (#1257,
+`docs/OPEN-QUESTIONS.md` 2026-12-22).
+
 ## 3. Node record (module)
 
 Fixed table, `LIMIT_max_nodes` entries, indexed by `node_id - ADDR_module_min` (R-05):
