@@ -1321,8 +1321,9 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
     // switch is MEASURED AT THESE TWO N ONLY and is NOT a structural consequence (the adversarial
     // review of PR #1371 REPORTS it landing in the SAME superframe as the last switch at N = 1, 4,
     // 5 and 16 — not re-run here, and no N below 12 is pinned by this case); and how many switches
-    // one superframe carries is admit_demand()'s budget on this rig, about four behind 4 enrolled
-    // backplanes (12 -> 3) and one behind 8
+    // one superframe carries is admit_demand()'s budget on this rig, about four behind the 2
+    // backplanes N = 12 enrols (12 -> 3; 12 others fit one LIMIT_max_slots_per_backplane backplane,
+    // beside the event's own) and one behind the 8 that N = 111 enrols
     // (111 -> 111). That the latter is the first-item exception alone, the polls of 8 backplanes
     // leaving no room for a second item, is INFERRED from the counts, not traced.
     constexpr uint32_t kReferenceDelay = 3;

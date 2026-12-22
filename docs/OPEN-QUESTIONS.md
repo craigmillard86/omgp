@@ -8975,8 +8975,9 @@ is an overclaim, raised in review of PR #1371 and confirmed here by reading the 
 `select_channel()`'s admission test (`core/core_engine.cpp`, `param_target_ready()` then
 `switch_outstanding`) excludes neither a node with an event pending nor the event's own node. All
 112 ids in the module window `ADDR_module_min..ADDR_module_max` are therefore admissible at once,
-so **N = 112 is reachable** and, by the delay-equals-N relation the pinned case asserts, would cost
-one superframe more than the 111 pinned there.
+so **N = 112 is reachable**, and PR #1371's red team REPORTS that burst costing 112 superframes on
+a scratch harness — one more than the 111 pinned there. The pinned case asserts NO delay-equals-N
+relation to extrapolate from: it pins 3 at N = 12 and 111 at N = 111.
 
 **What stands unchanged.** The measurement, the pinned superframe counts (0, 3, 111), the simulated
 times (3390 / 13970 / 514680 us), the `static_assert`, and the ruling itself. N = `LIMIT_max_nodes`
@@ -8991,8 +8992,10 @@ same PR to say so and to name the reachable 112. No test, pin or `core/` file ch
 
 **Claim labels (CLAUDE.md rule 11).** "All 112 module ids are admissible to `select_channel()`" —
 **by construction from `core/`'s current contents** (the two-check admission test read at
-56863d9), a control rather than a guarantee; no test exercises N = 112, so "costs one superframe
-more" is **inferred** from the pinned delay-equals-N relation, not measured.
+56863d9), a control rather than a guarantee; no test exercises N = 112, so "costs 112 superframes"
+is **reported by PR #1371's red team** on a scratch harness, not measured here and not pinned by
+any committed case. It is NOT inferred from a delay-equals-N relation: the pinned case has no such
+relation to infer from, since it pins 3 at N = 12.
 
 **Ruling:** none required — this records a factual correction to an agent-written entry, not a new
 decision; the 2026-12-22 maintainer ruling (item 5) is untouched. **Amends:** the entry above,
@@ -9033,9 +9036,9 @@ is added or removed):
 
 **Claim labels (CLAUDE.md rule 11).** "N = 112 is reachable" — **by construction from `core/`'s
 current contents** (`select_channel()`'s two-check admission test), a control, not a guarantee.
-"N = 112 costs 112 superframes" and "the +1 relation fails at N = 1, 4, 5 and 16" (the four N that
-review sampled below 12 — NOT every N <= 16: at N = 12 the "+1" holds and is pinned and passing
-here) — **reported by the
+"N = 112 costs 112 superframes" and "the +1 relation fails at N = 1, 4, 5 and 16" (those four
+sampled N only, none of them 12 — NOT every N <= 16: at N = 12 the "+1" holds and is pinned and
+passing here) — **reported by the
 adversarial review of PR #1371**, each from a scratch harness that `#include`s this test file; NOT
 re-measured in that PR and NOT pinned by any committed case. Everything the committed case asserts
 is unchanged and remains **demonstrated by** that case at N = 0, 12 and 111.

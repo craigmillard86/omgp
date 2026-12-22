@@ -333,8 +333,10 @@ ring can (one item per node, never re-queued, never re-issued — protocol-l3 §
 waits behind every queued switch — 3 superframes behind 12, 111 behind 111 (the largest burst of
 switches queued for OTHER nodes; `N = LIMIT_max_nodes` is not reachable because the module address
 window holds 112 ids, but 112 IS reachable — `select_channel()`'s admission test does not exclude
-a node with an event pending, so the event's own node may also hold a switch, which by the pinned
-delay-equals-N relation would cost one superframe more than the figure pinned here) — which
+a node with an event pending, so the event's own node may also hold a switch, a burst PR #1371's
+red team REPORTS at 112 superframes on a scratch harness — not pinned by any committed case, and
+not an extrapolation from the pins, which are 3 at N = 12 and 111 at N = 111 and so assert no
+delay-equals-N relation) — which
 exceeds SC-002's bound (13970 us and 514680 us of simulated time against 8000 us).
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
