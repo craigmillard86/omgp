@@ -42,6 +42,7 @@
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
 #include "required_records.hpp"
+#include "trunk6_capacity.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -149,6 +150,26 @@ struct CoreEngineTestSeam {
     static bool tx_is_read_desc(CoreEngine& engine) {
         return engine.tx_kind_ == CoreEngine::TxKind::ReadDesc;
     }
+    // #1127 (trunk §6 round-robin): the tracker the engine owns, read for SUSPECT/BUS_FAULT
+    // state, and the rotation cursor, read to show a bus fault does not advance it.
+    static omgp::link::HealthTracker& health(CoreEngine& engine) {
+        return engine.health_;
+    }
+    static uint8_t poll_cursor(const CoreEngine& engine) {
+        return engine.poll_cursor_;
+    }
+    // The trunk address of the one outstanding transaction (trunk §3), 0 when none is open.
+    static uint8_t tx_addr(const CoreEngine& engine) {
+        return engine.tx_kind_ == CoreEngine::TxKind::None ? 0u : engine.tx_addr_;
+    }
+    // trunk §7: the layer above SELECTS a rate through Master::set_bit_rate and, in the same
+    // step, HealthTracker::set_bit_rate (F3 obligation 3). core/ exposes no such API in v1, so
+    // this seam does both, plus the engine's own record of the rate in use (wire_rate_).
+    static void select_rate(CoreEngine& engine, uint32_t bps) {
+        engine.master_.set_bit_rate(bps);
+        engine.health_.set_bit_rate(bps);
+        engine.wire_rate_ = bps;
+    }
 };
 } // namespace omgp::core
 
@@ -178,9 +199,15 @@ uint64_t worst_case_seed_us() {
 
 struct Transcript {
     std::vector<TranscriptEntry> lines;
+    // The simulated instant each line went out (parallel to `lines`), read from the rig's own
+    // FakeClock-driven `now` — the #1127 staleness bound is a bound in TIME, not only in count.
+    std::vector<uint64_t> at_us;
+    const uint64_t* now = nullptr;
 
     static void record(void* ctx, const TranscriptEntry& e) {
-        static_cast<Transcript*>(ctx)->lines.push_back(e);
+        Transcript* t = static_cast<Transcript*>(ctx);
+        t->lines.push_back(e);
+        t->at_us.push_back(t->now != nullptr ? *t->now : 0u);
     }
     size_t count(uint8_t opcode) const {
         size_t n = 0;
@@ -287,6 +314,7 @@ Descriptor make_descriptor() {
 class Rig {
   public:
     Rig() : node_(clock_), descriptor_(make_descriptor()) {
+        transcript_.now = &now_us_;
         callbacks_.ctx = &recorder_;
         callbacks_.on_lifecycle = &Recorder::on_lifecycle;
         callbacks_.on_param_result = &Recorder::on_param_result;
@@ -1382,29 +1410,33 @@ TEST_CASE("FR-025: a node that has had its turn does not block a node queued beh
 
 TEST_CASE("FR-028: the fair share counts every enrolled backplane, including the last address "
           "[scheduler][us2]") {
-    // The share's divisor is `enrolled + 1`, enumerated over the whole backplane address range.
-    // A sweep that stopped one address short would miss a backplane enrolled AT
+    // The share's divisor counts the enrolled backplanes, enumerated over the whole backplane
+    // address range. A sweep that stopped one address short would miss a backplane enrolled AT
     // ADDR_backplane_max — the one address an inclusive bound and an exclusive one disagree
     // about — and compute too large a share, demoting nothing.
-    // Three enrolled and four are the counts at which fair_share_us() still returns two
-    // DIFFERENT numbers (500 us, and 450 — the quotient is 400 at four, so what it returns there
-    // is kMinFairShareUs), which is what keeps this oracle able to see the missed address: a
-    // sweep that stopped short would read three enrolled both times and 500 twice. From five
-    // enrolled on the floor binds at both counts and the comparison would go blind, which is why
-    // the second count here is four and not a larger one.
+    //
+    // CONVERTED for #1127 (trunk §6 two-regime rule, ruled 2026-12-20; spec FR-002 amended
+    // 2026-12-22), premise only. The divisor is now the polls a superframe actually CARRIES —
+    // min(enrolled, P) + 1 — so from P enrolled on it stops moving and the original pair (three
+    // enrolled, then four) reads 500 us both times on a correct engine. The pair that still
+    // separates a sweep that misses the last address is two enrolled, then three: a sweep that
+    // stopped short reads two both times and returns the two-backplane share twice. The
+    // assertion is unchanged in kind — the share with the last address enrolled is strictly
+    // SMALLER — and it is as discriminating as before: it fails on exactly the off-by-one it
+    // existed to catch.
     Rig rig;
-    for (uint8_t i = 0; i < 3u; ++i) {
+    for (uint8_t i = 0; i < 2u; ++i) {
         rig.install(static_cast<uint8_t>(omgp::ADDR_backplane_min + i), 4, 0x0Fu);
     }
-    rig.run_until([&] { return rig.discovered_count() == 12u; }, 200u);
-    const uint64_t three = Bk::fair_share_us(rig.engine());
+    rig.run_until([&] { return rig.discovered_count() == 8u; }, 200u);
+    const uint64_t two = Bk::fair_share_us(rig.engine());
 
     rig.install(omgp::ADDR_backplane_max, 1, 0x01u);
     rig.run_until([&] { return rig.engine().backplane_enrolled(omgp::ADDR_backplane_max); }, 60u);
-    const uint64_t four = Bk::fair_share_us(rig.engine());
+    const uint64_t three = Bk::fair_share_us(rig.engine());
 
-    INFO("share with three enrolled " << three << ", with four " << four);
-    CHECK(four < three);
+    INFO("share with two enrolled " << two << ", with three " << three);
+    CHECK(three < two);
 }
 
 TEST_CASE("FR-010: a dropped parameter operation does not cost the item behind it a superframe "
@@ -2207,4 +2239,486 @@ TEST_CASE("FR-027/data-model.md §9: a descriptor chunk DEBITS the shared budget
     // same quantity the admission test above spends. A debit of some other amount (a constant, or
     // another transaction's cost) fails here while passing both of the checks above.
     CHECK(at_issue - after == measured);
+}
+
+// --- #1127: trunk §6's two status-poll regimes ---------------------------------------------------
+//
+// trunk §6 "Status-poll capacity and staleness" (two-regime rule ruled 2026-12-20, `docs/
+// OPEN-QUESTIONS.md` "#155 … trunk §6's poll regime is ruled"; spec 003 FR-002, FR-028, SC-003
+// and SC-007 amended 2026-12-22): at N <= P every enrolled backplane is polled every superframe;
+// above P the polls go round-robin, P per superframe, every backplane at least once in every
+// ⌈N / P⌉ consecutive superframes, a staleness bound of ⌈N / P⌉ x T_poll. P is
+// tests/support/trunk6_capacity.hpp's oracle, anchored to the document's own figures by the
+// first case below — never read back from core/.
+
+namespace {
+
+using omgp_test::ceil_div;
+using omgp_test::trunk6_capacity;
+using omgp_test::Trunk6Capacity;
+
+// One status poll (GET_STATUS or BP_SLOT_MAP) as the transcript recorded it.
+struct PollLine {
+    uint32_t superframe;
+    uint8_t dst;
+    uint8_t opcode;
+    uint64_t at_us;
+};
+
+std::vector<PollLine> polls_between(const Transcript& t, uint32_t first, uint32_t last) {
+    std::vector<PollLine> out;
+    for (size_t i = 0; i < t.lines.size(); ++i) {
+        const TranscriptEntry& e = t.lines[i];
+        if (e.superframe >= first && e.superframe <= last && is_status_poll(e.opcode)) {
+            out.push_back(PollLine{e.superframe, e.dst, e.opcode, t.at_us[i]});
+        }
+    }
+    return out;
+}
+
+size_t polls_in(const std::vector<PollLine>& polls, uint32_t sf) {
+    size_t n = 0;
+    for (const PollLine& p : polls) {
+        if (p.superframe == sf) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+size_t polls_of_in(const std::vector<PollLine>& polls, uint8_t dst, uint32_t first, uint32_t last) {
+    size_t n = 0;
+    for (const PollLine& p : polls) {
+        if (p.dst == dst && p.superframe >= first && p.superframe <= last) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::vector<PollLine> polls_of(const std::vector<PollLine>& polls, uint8_t dst) {
+    std::vector<PollLine> out;
+    for (const PollLine& p : polls) {
+        if (p.dst == dst) {
+            out.push_back(p);
+        }
+    }
+    return out;
+}
+
+uint8_t bp_at(size_t i) {
+    return static_cast<uint8_t>(omgp::ADDR_backplane_min + i);
+}
+
+constexpr size_t kBackplaneAddrs =
+    static_cast<size_t>(omgp::ADDR_backplane_max) - omgp::ADDR_backplane_min + 1u;
+
+// The superframes a run of `n` covers, every one of them COMPLETE: the run stops the instant the
+// superframe after the range issues its first line, and the range starts after whatever
+// superframe the previous run stopped inside.
+struct Span {
+    uint32_t first;
+    uint32_t last;
+};
+Span run_complete(Rig& rig, uint32_t n) {
+    const uint32_t first = rig.transcript().last_superframe() + 1u;
+    rig.run_superframes(n + 1u);
+    return Span{first, first + n - 1u};
+}
+
+// Every enrolled backplane at least once in EVERY window of `w` consecutive superframes inside
+// `span` — every offset, not only windows aligned to its start.
+void check_every_window(const std::vector<PollLine>& polls, Span span, size_t n, size_t w) {
+    REQUIRE(span.last - span.first + 1u >= w);
+    for (uint32_t o = span.first; o + w - 1u <= span.last; ++o) {
+        const uint32_t end = static_cast<uint32_t>(o + w - 1u);
+        for (size_t i = 0; i < n; ++i) {
+            INFO("backplane " << static_cast<unsigned>(bp_at(i)) << ", window from " << o);
+            INFO("to " << end << ", N " << n << ", window width " << w);
+            CHECK(polls_of_in(polls, bp_at(i), o, end) >= 1u);
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("#1127/trunk §6: this suite's P oracle reproduces the document's own figures "
+          "[scheduler][rotation]") {
+    // trunk §6 verbatim: 480 us per status poll at maximum turnaround, 380 us per unanswered
+    // probe, 1820 us at N = 3 and 2300 us at N = 4 ("which exceeds T_poll"), P = 3 at the
+    // reference rate, 10 ms staleness for the 15-address maximum; and at the fallback rate "a
+    // single status poll already exceeds T_poll". Literals here on purpose: they are the
+    // document's numbers, and this case is what ties the oracle every case below uses to them.
+    const Trunk6Capacity ref = trunk6_capacity(omgp::TRUNK_bit_rate);
+    CHECK(ref.poll_us == 480u);
+    CHECK(ref.probe_us == 380u);
+    CHECK(3u * ref.poll_us + ref.probe_us == 1820u);
+    CHECK(4u * ref.poll_us + ref.probe_us == 2300u);
+    CHECK(4u * ref.poll_us + ref.probe_us > omgp::TRUNK_T_poll_us);
+    CHECK(ref.p == 3u);
+    CHECK(kBackplaneAddrs == 15u);
+    CHECK(ceil_div(kBackplaneAddrs, ref.p) * omgp::TRUNK_T_poll_us == 10000u);
+    const Trunk6Capacity fb = trunk6_capacity(omgp::TRUNK_bit_rate_fallback);
+    CHECK(fb.poll_us > omgp::TRUNK_T_poll_us);
+    CHECK(fb.p == 1u);
+}
+
+TEST_CASE("#1127/trunk §6 regime 1: at N <= P every enrolled backplane is polled exactly once in "
+          "every superframe [scheduler][rotation]") {
+    // Byte-for-byte the behaviour before #1127 at these N: the rotation must not touch a rig that
+    // fits. 20 consecutive complete superframes at each of N = 1, 2, 3.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = static_cast<uint8_t>(GENERATE(1, 2, 3));
+    REQUIRE(n <= cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    const Span span = run_complete(rig, 20u);
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    for (uint32_t sf = span.first; sf <= span.last; ++sf) {
+        INFO("N " << static_cast<unsigned>(n) << ", superframe " << sf);
+        CHECK(polls_in(polls, sf) == n);
+        for (uint8_t i = 0; i < n; ++i) {
+            CHECK(polls_of_in(polls, bp_at(i), sf, sf) == 1u);
+        }
+    }
+}
+
+TEST_CASE("#1127/trunk §6 regime 2: above P at most P status polls per superframe, and every "
+          "backplane within every window of ceil(N/P) superframes [scheduler][rotation]") {
+    // The cap is the one assertion poll-all fails: at N = 4 it issues four. The window is
+    // checked at EVERY offset over ten windows' worth of superframes (the issue asks for at least
+    // three), so a rotation that satisfied only windows aligned to its own start fails.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = static_cast<uint8_t>(GENERATE(4, 5, 8, 15));
+    REQUIRE(n > cap.p);
+    const size_t w = ceil_div(n, cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    const Span span = run_complete(rig, static_cast<uint32_t>(10u * w));
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    for (uint32_t sf = span.first; sf <= span.last; ++sf) {
+        INFO("N " << static_cast<unsigned>(n) << ", superframe " << sf);
+        CHECK(polls_in(polls, sf) <= cap.p);
+        // FR-002 as amended: "each superframe MUST issue P status polls" — on a healthy rig
+        // every backplane is due, so the cap is also met, never undershot.
+        CHECK(polls_in(polls, sf) == cap.p);
+    }
+    check_every_window(polls, span, n, w);
+}
+
+TEST_CASE("#1127/trunk §6: at the 15-backplane maximum the staleness bound holds in FakeClock "
+          "time, and no backplane is starved or favoured [scheduler][rotation]") {
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const size_t n = kBackplaneAddrs;
+    const size_t w = ceil_div(n, cap.p);
+    const uint64_t bound_us = static_cast<uint64_t>(w) * omgp::TRUNK_T_poll_us; // 10 ms
+    Rig rig;
+    bring_up_n(rig, static_cast<uint8_t>(n));
+    const Span span = run_complete(rig, static_cast<uint32_t>(10u * w));
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+
+    size_t fewest = SIZE_MAX;
+    size_t most = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const std::vector<PollLine> mine = polls_of(polls, bp_at(i));
+        INFO("backplane " << static_cast<unsigned>(bp_at(i)));
+        REQUIRE(mine.size() >= 2u);
+        for (size_t k = 1; k < mine.size(); ++k) {
+            INFO("poll " << k << " at " << mine[k].at_us << ", previous at " << mine[k - 1].at_us
+                         << ", bound " << bound_us);
+            CHECK(mine[k].at_us - mine[k - 1].at_us <= bound_us);
+        }
+        fewest = mine.size() < fewest ? mine.size() : fewest;
+        most = mine.size() > most ? mine.size() : most;
+    }
+    INFO("fewest polls " << fewest << ", most " << most << " over " << 10u * w << " superframes");
+    CHECK(most - fewest <= 1u);
+}
+
+TEST_CASE("#1127: GET_STATUS and BP_SLOT_MAP alternate PER BACKPLANE under rotation, so slot-map "
+          "discovery survives it [scheduler][rotation]") {
+    // Before #1127 the opcode followed global superframe parity. Under rotation at N = 6, P = 3 a
+    // backplane's turn recurs every second superframe, so its parity would never change and it
+    // would receive only one of the two opcodes for ever — BP_SLOT_MAP never, for half the rig.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = static_cast<uint8_t>(GENERATE(4, 6, 15));
+    const size_t w = ceil_div(n, cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    const Span span = run_complete(rig, static_cast<uint32_t>(6u * w));
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    for (uint8_t i = 0; i < n; ++i) {
+        const std::vector<PollLine> mine = polls_of(polls, bp_at(i));
+        INFO("N " << static_cast<unsigned>(n) << ", backplane " << static_cast<unsigned>(bp_at(i)));
+        REQUIRE(mine.size() >= 2u);
+        for (size_t k = 1; k < mine.size(); ++k) {
+            INFO("poll " << k << " in superframe " << mine[k].superframe);
+            CHECK(mine[k].opcode != mine[k - 1].opcode);
+        }
+        bool status = false;
+        bool slot_map = false;
+        for (const PollLine& p : mine) {
+            if (p.superframe <= span.first + 2u * w - 1u) {
+                status = status || p.opcode == omgp::OP_GET_STATUS;
+                slot_map = slot_map || p.opcode == omgp::OP_BP_SLOT_MAP;
+            }
+        }
+        CHECK(status);
+        CHECK(slot_map);
+    }
+}
+
+TEST_CASE("#1127/trunk §6: at the fallback rate a superframe carries at most one status poll, "
+          "still one enrolment probe, and the rate alone demotes nothing [scheduler][rotation]") {
+    // "At the fallback rate a single status poll already exceeds T_poll and §7 governs." P is
+    // derived at the rate IN USE, so the same two-backplane rig that is in regime 1 at the
+    // reference rate rotates one poll per superframe once the fallback rate is selected.
+    const Trunk6Capacity fb = trunk6_capacity(omgp::TRUNK_bit_rate_fallback);
+    REQUIRE(fb.p == 1u);
+    Rig rig;
+    bring_up_n(rig, 2u);
+    rig.run_superframes(10u); // let discovery's own demand traffic finish at the reference rate
+    rig.engine().drain_callbacks(512);
+    rig.recorder().lifecycle.clear();
+
+    Bk::select_rate(rig.engine(), omgp::TRUNK_bit_rate_fallback);
+    REQUIRE(rig.node().bit_rate() == omgp::TRUNK_bit_rate_fallback);
+    const Span span = run_complete(rig, 20u);
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    for (uint32_t sf = span.first; sf <= span.last; ++sf) {
+        INFO("superframe " << sf);
+        CHECK(polls_in(polls, sf) <= fb.p);
+        size_t probes = 0;
+        for (const TranscriptEntry& e : rig.transcript().entries_in(sf)) {
+            probes += e.opcode == omgp::OP_PING ? 1u : 0u;
+        }
+        CHECK(probes == 1u); // FR-003: unconditional, outside the rotation
+    }
+    check_every_window(polls, span, 2u, ceil_div(2u, fb.p));
+    rig.engine().drain_callbacks(512);
+    for (uint8_t i = 0; i < 2u; ++i) {
+        INFO("backplane " << static_cast<unsigned>(bp_at(i)) << " measured "
+                          << Bk::backplane(rig.engine(), bp_at(i)).last_measured_duration_us
+                          << " us against a share of " << Bk::fair_share_us(rig.engine()));
+        CHECK(Bk::health(rig.engine()).state(bp_at(i)) == omgp::link::HealthState::ENROLLED);
+        CHECK(Bk::backplane(rig.engine(), bp_at(i)).demoted == false);
+    }
+    CHECK(backplane_demotions(rig.recorder()) == 0u);
+}
+
+TEST_CASE("#1127/trunk §7: a SUSPECT backplane takes a rotation slot only in a superframe it is "
+          "actually polled in [scheduler][rotation]") {
+    // N = 4 with one backplane SUSPECT (polled once per 10 superframes, link::HealthTracker::
+    // poll_due()): in the superframes it is not due the three healthy ones are EACH polled —
+    // a rotation that counted it as an occupant of its turn regardless would drop one of them.
+    // In the superframe it IS polled the cap still binds (trunk §6: P per superframe), so one
+    // healthy backplane waits one superframe, inside the ⌈N / P⌉ window.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = 4u;
+    const size_t w = ceil_div(n, cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    const uint8_t suspect = bp_at(3);
+    L3Step silence = L3Step::of(SilenceStep{});
+    rig.node().set_script(suspect, &silence, 1);
+    omgp::link::HealthTracker& health = Bk::health(rig.engine());
+    rig.run_until([&] { return health.state(suspect) == omgp::link::HealthState::SUSPECT; }, 60u);
+
+    const Span span = run_complete(rig, 40u);
+    REQUIRE(Bk::health(rig.engine()).state(suspect) == omgp::link::HealthState::SUSPECT);
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    for (uint32_t sf = span.first; sf <= span.last; ++sf) {
+        INFO("superframe " << sf);
+        CHECK(polls_in(polls, sf) <= cap.p);
+        if (polls_of_in(polls, suspect, sf, sf) == 0u) {
+            for (uint8_t i = 0; i < 3u; ++i) {
+                CHECK(polls_of_in(polls, bp_at(i), sf, sf) == 1u);
+            }
+        }
+    }
+    check_every_window(polls, span, 3u, w);
+    // F3 obligation 2: mark_polled() once per poll ACTUALLY issued, read back through the cadence
+    // poll_due() then reports — the SUSPECT backplane is polled, and never again before its
+    // trunk §7 period has elapsed since the last one.
+    const std::vector<PollLine> mine = polls_of(polls, suspect);
+    REQUIRE(mine.size() >= 2u);
+    for (size_t k = 1; k < mine.size(); ++k) {
+        CHECK(mine[k].at_us - mine[k - 1].at_us >= omgp::link::kSuspectPollPeriod_us);
+    }
+}
+
+TEST_CASE("#1127/trunk §7: a backplane inside its ERR_BUSY back-off consumes no rotation slot and "
+          "does not push the rotation past a backplane that was due [scheduler][rotation]") {
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = 4u;
+    const size_t w = ceil_div(n, cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    rig.run_superframes(4u);
+    // The back-off is STIPULATED through the record rather than earned with eight ERR_BUSY
+    // answers: what is under test is what the poll phase does with a hold, and earning it would
+    // re-test the budget test_core_busy_budget.cpp owns. Stipulated while the one outstanding
+    // transaction is addressed ELSEWHERE: a valid non-busy answer from the held backplane is
+    // exactly what ends a back-off (trunk §7), so one already in flight would clear it at once.
+    const uint8_t held = bp_at(0);
+    rig.run_until([&] { return Bk::tx_addr(rig.engine()) != held; }, 4u);
+    const uint64_t until = rig.now_us() + 12u * omgp::TRUNK_T_poll_us;
+    Bk::backplane(rig.engine(), held).busy.backoff = true;
+    Bk::backplane(rig.engine(), held).busy.until_us = until;
+
+    const Span span = run_complete(rig, 24u);
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    uint32_t released = 0;
+    for (uint32_t sf = span.first; sf <= span.last; ++sf) {
+        REQUIRE_FALSE(rig.transcript().entries_in(sf).empty());
+        bool held_throughout = true;
+        for (size_t i = 0; i < rig.transcript().lines.size(); ++i) {
+            if (rig.transcript().lines[i].superframe == sf && rig.transcript().at_us[i] >= until) {
+                held_throughout = false;
+            }
+        }
+        if (held_throughout) {
+            INFO("superframe " << sf << " (held)");
+            CHECK(polls_of_in(polls, held, sf, sf) == 0u);
+            for (uint8_t i = 1; i < n; ++i) {
+                CHECK(polls_of_in(polls, bp_at(i), sf, sf) == 1u);
+            }
+        } else if (released == 0u) {
+            released = sf;
+        }
+    }
+    REQUIRE(released != 0u);
+    REQUIRE(released + w <= span.last);
+    INFO("released in superframe " << released);
+    // Back in the rotation within one window of the hold ending, at the latest the superframe
+    // after the one that straddles the release instant.
+    CHECK(polls_of_in(polls, held, released, static_cast<uint32_t>(released + w)) >= 1u);
+}
+
+TEST_CASE("#1127/trunk §7: a declared bus fault issues no status poll and does not advance the "
+          "rotation [scheduler][rotation]") {
+    // contracts/core-cpp.md F3 obligation 1: no status polls while health_.bus_fault(). And the
+    // rotation cursor stands still, so the backplane that was next is still next when it clears.
+    Rig rig;
+    bring_up_n(rig, 6u);
+    L3Step silence = L3Step::of(SilenceStep{});
+    for (uint8_t i = 0; i < 6u; ++i) {
+        rig.node().set_script(bp_at(i), &silence, 1);
+    }
+    rig.run_until([&] { return Bk::health(rig.engine()).bus_fault(); }, 600u);
+    const uint8_t cursor = Bk::poll_cursor(rig.engine());
+    const size_t from = rig.transcript().lines.size();
+    rig.run_superframes(12u);
+    REQUIRE(Bk::health(rig.engine()).bus_fault());
+    size_t polls = 0;
+    for (size_t i = from; i < rig.transcript().lines.size(); ++i) {
+        polls += is_status_poll(rig.transcript().lines[i].opcode) ? 1u : 0u;
+    }
+    CHECK(polls == 0u);
+    CHECK(Bk::poll_cursor(rig.engine()) == cursor);
+}
+
+TEST_CASE("#1127 SC-003/FR-002: above P a 40-operation burst never displaces a status poll the "
+          "rotation owes, and the order stays polls, demand, probe [scheduler][rotation]") {
+    // SC-003 as amended: a burst never causes a superframe to skip a status poll its rotation
+    // owed. With six healthy backplanes every superframe owes exactly P, all of them ahead of its
+    // first demand item, and the one enrolment probe (FR-003) last — trunk §6's order, which this
+    // task does not touch (docs/OPEN-QUESTIONS.md 2026-12-22, FR-004 ordering, ruling pending).
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = 6u;
+    Rig rig;
+    bring_up_n(rig, n);
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    REQUIRE(ids.size() == n);
+    const uint32_t first = rig.transcript().last_superframe() + 1u;
+    for (size_t i = 0; i < 40u; ++i) {
+        REQUIRE(rig.engine().set_param(ids[i % ids.size()], static_cast<uint8_t>(i), 0,
+                                       static_cast<uint16_t>(i)) == CoreStatus::Ok);
+    }
+    rig.run_until([&] { return Bk::param_queued(rig.engine()) == 0u; }, 200u);
+    const uint32_t last = rig.transcript().last_superframe() - 1u; // the last COMPLETE one
+
+    size_t with_params = 0;
+    for (uint32_t sf = first; sf <= last; ++sf) {
+        const std::vector<uint8_t> ops = rig.transcript().opcodes_in(sf);
+        INFO("superframe " << sf);
+        REQUIRE_FALSE(ops.empty());
+        size_t leading_polls = 0;
+        while (leading_polls < ops.size() && is_status_poll(ops[leading_polls])) {
+            ++leading_polls;
+        }
+        CHECK(leading_polls == cap.p);
+        size_t probes = 0;
+        for (size_t k = leading_polls; k < ops.size(); ++k) {
+            CHECK_FALSE(is_status_poll(ops[k])); // no poll after the first demand item
+            probes += ops[k] == omgp::OP_PING ? 1u : 0u;
+        }
+        CHECK(probes == 1u);
+        CHECK(ops.back() == omgp::OP_PING);
+        bool params = false;
+        for (const uint8_t op : ops) {
+            params = params || is_param_op(op);
+        }
+        with_params += params ? 1u : 0u;
+    }
+    CHECK(with_params > 0u);
+}
+
+TEST_CASE("#1127 FR-027/FR-028: the fair share divides the period by the polls a superframe "
+          "CARRIES, so it stops falling at P [scheduler][rotation]") {
+    // Above P only P polls and the demand slot compete for the period, so the share at the
+    // 15-backplane maximum is the share at P — not period / 16, floored.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    Rig at_p;
+    bring_up_n(at_p, static_cast<uint8_t>(cap.p));
+    Rig at_max;
+    bring_up_n(at_max, static_cast<uint8_t>(kBackplaneAddrs));
+    const uint64_t share_p = Bk::fair_share_us(at_p.engine());
+    const uint64_t share_max = Bk::fair_share_us(at_max.engine());
+    INFO("share at P " << share_p << ", at 15 " << share_max);
+    CHECK(share_max == share_p);
+    CHECK(share_p == omgp::TRUNK_T_poll_us / (cap.p + 1u));
+}
+
+TEST_CASE("#1127 SC-007: above P an expensive backplane is still demoted within a bounded number "
+          "of superframes, and every backplane keeps its rotation turn throughout "
+          "[scheduler][rotation]") {
+    // SC-007 as amended: "every other enrolled backplane continues receiving its own status poll
+    // as FR-002 schedules it" — at N > P, its round-robin turn within every ⌈N / P⌉ window. The
+    // bound: three overrunning GET_STATUS answers (kDemoteAfterOverrunSuperframes, private to
+    // core/), GET_STATUS on every second turn of that backplane, a turn every ⌈N / P⌉
+    // superframes — so 2 x 3 x ⌈N / P⌉ superframes, the N = 3 case's 6 scaled by the window.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = 6u;
+    const size_t w = ceil_div(n, cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    rig.engine().drain_callbacks(512);
+    rig.recorder().lifecycle.clear();
+    const uint8_t expensive = bp_at(0);
+    REQUIRE(Bk::backplane(rig.engine(), expensive).demoted == false);
+
+    rig.make_expensive(expensive);
+    const uint32_t from = rig.transcript().last_superframe();
+    rig.run_until([&] { return Bk::backplane(rig.engine(), expensive).demoted; },
+                  static_cast<uint32_t>(4u * 3u * w));
+    const uint32_t demoted_at = rig.transcript().last_superframe();
+    INFO("demoted at superframe " << demoted_at << ", cost became expensive after " << from);
+    CHECK(demoted_at - from <= 2u * 3u * w);
+    rig.engine().drain_callbacks(512);
+    const LifecycleEvent* ev = rig.recorder().first(LifecycleKind::Demoted);
+    REQUIRE(ev != nullptr);
+    CHECK(ev->node_id == expensive);
+    CHECK(ev->demoted_is_backplane == true);
+    for (uint8_t i = 1; i < n; ++i) {
+        CHECK(Bk::backplane(rig.engine(), bp_at(i)).demoted == false);
+    }
+    // Every backplane, the demoted one included, within every window up to the demotion.
+    if (demoted_at > from + w) {
+        const Span span{from + 1u, demoted_at - 1u};
+        check_every_window(polls_between(rig.transcript(), span.first, span.last), span, n, w);
+    }
+    // And after it: demotion touches demand priority, never the rotation (FR-028).
+    const Span after = run_complete(rig, static_cast<uint32_t>(4u * w));
+    check_every_window(polls_between(rig.transcript(), after.first, after.last), after, n, w);
 }
