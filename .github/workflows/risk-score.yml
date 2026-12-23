@@ -73,6 +73,9 @@ jobs:
 
             if (touches(/^(protocol\/|tests\/vectors\/|\.github\/|CLAUDE\.md|docs\/(OPERATING-POLICY|GOVERNANCE|DEFINITION-OF-READY|protocol-l3|trunk-link-layer|omgp-spec)|\.specify\/memory\/|tools\/mutate\.cfg)/))
               T(3, 'touches ground-truth or governance artefacts');
+            // #1364 (ruling 2026-12-23): a Spec Kit spec.md or contract is ground truth too.
+            if (touches(/^specs\/[^/]+\/(spec\.md$|contracts\/)/))
+              T(3, 'touches a Spec Kit spec or contract');
             if (removedTests) T(3, 'reduces test content');
             if (touches(/^(core\/|link\/|l3\/)/)) T(2, 'portable protocol-critical code');
             if (touches(/^(pipeline\.sh|IDF_VERSION|tools\/(codegen\.py|mutate\.sh|mutate_report\.py|fuzz-smoke\.sh))/)) T(2, 'build/toolchain definition');
