@@ -291,6 +291,15 @@ class Rig {
         set_slot(slot, true);
     }
 
+    // #1355: the backplane reports a different slot_count, by the same two halves as
+    // set_slot(). Slots past the new count are dropped from the occupancy, so a shrink releases
+    // their ids through the slot_count path of reconcile_slot_map(), not the emptied-slot one.
+    void resize(uint8_t slot_count) {
+        slot_count_ = slot_count;
+        occupied_ &= (1u << slot_count) - 1u;
+        set_slot(0, (occupied_ & 1u) != 0u);
+    }
+
     void set_slot(uint8_t slot, bool occupied) {
         std::vector<L3Step>& steps = scripts_[bp_addr_];
         REQUIRE(!steps.empty());
@@ -2202,4 +2211,30 @@ TEST_CASE("#1355: the suppression counter saturates at UINT32_MAX and the report
     engine.drain_callbacks(kParamCapacity * 4u);
     CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
     CHECK(engine.suppressed_param_reports() == UINT32_MAX);
+}
+
+TEST_CASE("#1355: an id released by a backplane SHRINKING keeps its generation, so its next "
+          "assignment is exactly one more [params][us2]") {
+    // The third record reset: slots past a smaller slot_count are released through their own
+    // path in reconcile_slot_map(), which must keep the generation as the emptied-slot path does.
+    Rig rig;
+    bring_up_quiet_with_spare(rig); // five slots, 0..3 filled
+    uint8_t id = 0;
+    for (unsigned n = omgp::ADDR_module_min; n <= omgp::ADDR_module_max; ++n) {
+        const auto cand = static_cast<uint8_t>(n);
+        if (rig.engine().discovery_state(cand) == DiscoveryState::Discovered &&
+            Bk::node(rig.engine(), cand).slot == 3u) {
+            id = cand;
+        }
+    }
+    REQUIRE(id != 0u);
+    const uint8_t g = Bk::node(rig.engine(), id).enrol_generation;
+    rig.resize(3); // slot 3 is gone
+    REQUIRE_FALSE(Bk::node(rig.engine(), id).in_use);
+    rig.resize(5);
+    rig.plug_slot(3);
+    rig.run_until("slot 3's module to be rediscovered",
+                  [&] { return rig.engine().discovery_state(id) == DiscoveryState::Discovered; });
+    REQUIRE(Bk::node(rig.engine(), id).slot == 3u);
+    CHECK(Bk::node(rig.engine(), id).enrol_generation == static_cast<uint8_t>(g + 1u));
 }
