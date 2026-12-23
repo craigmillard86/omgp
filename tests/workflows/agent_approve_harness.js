@@ -151,6 +151,13 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
   w = world({comments: [clean('review')], files: ['docs/GOVERNANCE.md', 'tools/x.py']});
   await approve(w, {tier: 'risk:t0'});
   check('a changed CODEOWNERS-listed file (exact pattern) -> not approved, file named', !approved(w) && w.log.some(l => /notice.*GOVERNANCE/.test(l)));
+  // #1364: the REAL CODEOWNERS owns every Spec Kit spec.md and every file under a contracts/.
+  w = world({comments: [clean('review')], files: ['specs/003-host-core-engine/spec.md']});
+  await approve(w, {tier: 'risk:t0'});
+  check('a changed specs/**/spec.md -> not approved, file named', !approved(w) && w.log.some(l => /notice.*specs\/003-host-core-engine\/spec\.md/.test(l)));
+  w = world({comments: [clean('review')], files: ['specs/003-host-core-engine/contracts/core-cpp.md']});
+  await approve(w, {tier: 'risk:t0'});
+  check('a changed specs/**/contracts/ file -> not approved, file named', !approved(w) && w.log.some(l => /notice.*contracts\/core-cpp\.md/.test(l)));
   // Round-6 red team + review on #420: the check mapped only `f.filename`, so renaming an owned
   // file to an unowned path (one entry, old path in previous_filename, possibly with a patch)
   // walked it — the same shape as agent-merge's check and risk-score's `paths`.
