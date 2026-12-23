@@ -1,0 +1,50 @@
+# Scenario: status polls rotate above the per-superframe capacity P (trunk §6 "Status-poll
+# capacity and staleness", two-regime rule ruled 2026-12-20; spec 003 FR-002 amended 2026-12-22;
+# #110 F2(b), #1127).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only and asserts nothing about
+# the host-core today. The rotation is pinned, for now, by tests/unit/test_core_scheduler.cpp's
+# `[rotation]` cases and the rotated SC-002 case in tests/unit/test_core_events.cpp.
+#
+# Verifies (once the runner exists): on a five-backplane rig at the reference rate — above P = 3 —
+# no superframe carries more than P status polls, every backplane is polled at least once in every
+# ceil(5 / 3) = 2 consecutive superframes (staleness bound 2 x T_poll = 4 ms), every backplane
+# receives both GET_STATUS and BP_SLOT_MAP, the one enrolment probe is still issued every
+# superframe, and an honest rig of this size demotes nothing (FR-028). The verbs below that are
+# not yet in any other scenario (expect_poll_*) are this file's proposal for the runner's
+# vocabulary, in the shape of the existing expect_* steps.
+name: f2b-poll-rotation
+requirement: trunk §6 two-regime status polls; spec-003 FR-002, FR-003, FR-028, SC-003
+
+rig:
+  backplanes:
+    - {id: bp1, type: fx, slots: 1}
+    - {id: bp2, type: fx, slots: 1}
+    - {id: bp3, type: fx, slots: 1}
+    - {id: bp4, type: fx, slots: 1}
+    - {id: bp5, type: fx, slots: 1}
+  modules:
+    - {backplane: bp1, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp2, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp3, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp4, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp5, slot: 0, module: virtual-modules/ts808.json}
+
+script:
+  - boot: {}
+  - advance_ms: 400                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp5/slot0, state: READY}
+  - advance_ms: 100                                 # 50 superframes of steady state
+  - expect_poll_max_per_superframe: {count: 3}      # P at the reference rate
+  - expect_poll_staleness: {source: bp1, max_ms: 4} # ceil(N/P) x T_poll, each backplane
+  - expect_poll_staleness: {source: bp2, max_ms: 4}
+  - expect_poll_staleness: {source: bp3, max_ms: 4}
+  - expect_poll_staleness: {source: bp4, max_ms: 4}
+  - expect_poll_staleness: {source: bp5, max_ms: 4}
+  - expect_poll_opcodes: {source: bp5, include: [GET_STATUS, BP_SLOT_MAP]}
+  - expect_probe_per_superframe: {count: 1}         # FR-003, unconditional
+  - expect_event_count: {source: bp1, type: DEMOTED, count: 0}
+  - expect_event_count: {source: bp5, type: DEMOTED, count: 0}

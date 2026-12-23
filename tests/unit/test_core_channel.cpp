@@ -1158,14 +1158,24 @@ TEST_CASE("FR-005: a forget that finds nothing of its own leaves the OTHER queue
     REQUIRE(rig.engine().select_channel(forgetter, kWanted) == CoreStatus::Ok);
     REQUIRE(Bk::channel_queued(rig.engine()) == 5u);
 
-    // Read off the WIRE and not off the ring: one demand item per superframe (admit_demand()), so
-    // the five requests go out in five different superframes and the transcript IS the service
-    // order. No node is demoted, so rotate_past_demoted() is a no-op and FIFO is the whole of it.
+    // Read off the WIRE and not off the ring: the transcript IS the service order. No node is
+    // demoted, so rotate_past_demoted() is a no-op and FIFO is the whole of it.
+    //
+    // CONVERTED for #1127 (trunk §6 round-robin, ruled 2026-12-20; spec FR-002 amended
+    // 2026-12-22), premise only — the same conversion #1257 made to the FR-028 case above. This
+    // compared superframes STRICTLY, which held only because five status polls (one per
+    // backplane, poll-all) left the budget room for one demand item per superframe. Five
+    // backplanes is above P = 3, so a superframe now carries three polls and FR-004 lets two
+    // switches share one when both fit. The property under test is the ORDER, so it is read by
+    // transcript position (strictly increasing, as before) and the superframe kept as
+    // never-earlier. The falsifiers above still fail it: `third` first fails `first_node`.
     rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 5u; }, 60u);
     const uint8_t expected[5] = {first, second, third, fourth, forgetter};
     REQUIRE(rig.transcript().first_node(omgp::OP_SELECT_CHANNEL) == expected[0]);
     for (size_t i = 1; i < 5; ++i) {
-        REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, expected[i - 1]) <
+        REQUIRE(rig.transcript().index_of(omgp::OP_SELECT_CHANNEL, expected[i - 1]) <
+                rig.transcript().index_of(omgp::OP_SELECT_CHANNEL, expected[i]));
+        REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, expected[i - 1]) <=
                 rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, expected[i]));
     }
 }

@@ -96,10 +96,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // One step of the superframe scheduler (spec FR-001/FR-002/FR-003/FR-004, trunk §6):
     // drains link::Master's receive path, applies whatever transaction just concluded, and —
     // if the wire is free — issues the next request this superframe's plan calls for, in
-    // trunk §6's order: one status poll per enrolled backplane (GET_STATUS and BP_SLOT_MAP on
-    // alternate superframes), then demand items up to the superframe budget, then exactly one
-    // enrolment probe. It invokes NO callback, directly or transitively (spec FR-021):
-    // outcomes are enqueued onto the §8a rings below, and only drain_callbacks() calls back.
+    // trunk §6's order: the superframe's status polls (every enrolled backplane at N <= P, P of
+    // them round-robin above P — #1127; GET_STATUS and BP_SLOT_MAP alternating per backplane),
+    // then demand items up to the superframe budget, then exactly one enrolment probe. It
+    // invokes NO callback, directly or transitively (spec FR-021): outcomes are enqueued onto
+    // the §8a rings below, and only drain_callbacks() calls back.
     //
     // ONE link::Master::begin() PER CALL, at most, and that is not an implementation detail:
     // link::Master runs one transaction at a time (trunk §3) and this engine owns no way to
@@ -337,7 +338,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // Where the CURRENT superframe's plan has got to. trunk §6 numbers the three parts; this
     // walks them in that order and never goes backwards within one superframe, which is what
-    // makes "every enrolled backplane's status poll precedes every other transaction of that
+    // makes "every status poll of a superframe precedes every other transaction of that
     // superframe" (FR-002) true by construction rather than by a comparison at the end.
     enum class Phase : uint8_t { Poll, Demand, Probe, Closed };
     // What the transaction currently outstanding at link::Master IS, so its terminal
@@ -747,8 +748,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // True while this node, or the backplane bridging for it, is demoted.
     bool target_demoted(uint8_t node_id) const;
     // spec FR-028's "fair share of the superframe budget": the superframe PERIOD divided by
-    // the number of targets a superframe must serve — one status poll per enrolled backplane
-    // (FR-002) plus the demand slot (FR-004), so `enrolled + 1`. Depends on enrolment alone, so
+    // the number of targets a superframe must serve — the status polls it carries (FR-002 as
+    // amended: min(enrolled, P), #1127) plus the demand slot (FR-004). Depends on enrolment and
+    // the rate in use alone, so
     // it is the same number whatever order this superframe's traffic went out in and whatever
     // cadence the caller used, which SC-005's determinism needs.
     //
@@ -758,10 +760,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // targets queued — below every transaction this trunk can perform, which would demote the
     // whole rig for being busy. Argued in docs/OPEN-QUESTIONS.md 2026-10-08, with the numbers.
     //
-    // FLOORED at kMinFairShareUs (core_engine.cpp): the quotient shrinks with enrolment where a
-    // transaction's cost does not, so below the floor a HEALTHY rig of five or more backplanes
-    // demotes every one of them for answering normally. Same entry, superseded by the later
-    // 2026-10-08 one that records the floor.
+    // FLOORED at kMinFairShareUs (core_engine.cpp), scaled to the byte time of the rate in use:
+    // the quotient shrinks with enrolment and the rate where a transaction's cost does not
+    // follow it, so below the floor a HEALTHY rig demotes every backplane for answering
+    // normally. Same entry, superseded by the later 2026-10-08 one that records the floor; the
+    // rate scaling by docs/OPEN-QUESTIONS.md 2026-12-23 (#1127).
     uint64_t fair_share_us() const;
     // Charges one completed, ANSWERED transaction's measured duration against the share in force
     // for the superframe that issued it, and demotes or recovers the target accordingly. Not
@@ -850,9 +853,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t superframe_ = 0;
     bool superframe_open_ = false;
     Phase phase_ = Phase::Closed;
-    // Next backplane address the Poll phase will consider; walks ADDR_backplane_min upward once
-    // per superframe, so every enrolled backplane is polled exactly once (FR-002).
+    // trunk §6 round-robin (#1127; spec FR-002 amended 2026-12-22): the backplane address the
+    // Poll phase's circular scan STARTS from. Persists across superframes — moved, only when the
+    // superframe's P-poll cap binds, to the address after the last one polled — so a rig above P
+    // is covered in ⌈N / P⌉ superframes. Fixed-width, never allocated (CLAUDE.md rule 5).
     uint8_t poll_cursor_ = ADDR_backplane_min;
+    // This superframe's progress through that scan: addresses examined (0..15) and status polls
+    // issued (0..P). Both reset by open_superframe(); poll_cursor_ is not.
+    uint8_t poll_scanned_ = 0;
+    uint8_t polls_issued_ = 0;
     // Where the IDENTIFY scan (FR-006) starts, as an OFFSET from ADDR_module_min: advanced past
     // each id it issues for, so a node that never answers cannot hold the scan's head and starve
     // every higher id (see issue_demand()). Persists across superframes deliberately — a per-

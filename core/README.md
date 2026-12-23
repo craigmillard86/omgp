@@ -34,8 +34,9 @@ a second copy drifts, which is the problem the single-source rule for
 
 The caller invokes `run_superframe(now_us)` at least once per `TRUNK_T_poll_us` of simulated
 time; the engine owns no clock and never waits. Each superframe's plan goes out in trunk §6's
-order — one status poll per enrolled backplane (`GET_STATUS` and `BP_SLOT_MAP` alternating),
-then demand items, then exactly one enrolment probe — at most one `Master::begin()` per call,
+order — the superframe's status polls (every enrolled backplane while N ≤ P, P of them
+round-robin above P, each backplane alternating `GET_STATUS` and `BP_SLOT_MAP`; #1127), then
+demand items, then exactly one enrolment probe — at most one `Master::begin()` per call,
 so a plan spans calls. Demand items come from fixed rings: pending channel switches first
 (this engine's own choice, argued at `drain_channel_switches()`), then R-07's three rings in
 FR-020 order — event drains, descriptor chunks, parameter operations — with FR-025's

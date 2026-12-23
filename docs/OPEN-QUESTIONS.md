@@ -8980,3 +8980,184 @@ entry left assumed, and quantifies — without editing — the CRC residual the 
 field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1343, #1327, #160,
 #110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §3.1 (the IDENTIFY response layout),
 §4, §4.1 (PARAM).
+
+---
+
+## 2026-12-23 — #1127: how host-core derives trunk §6's P, and four readings the round-robin needed
+
+**Context:** #1127 implements trunk §6's second status-poll regime (ruled 2026-12-20, the "#155 …
+trunk §6's poll regime is ruled" entry; spec 003 FR-002/FR-028/SC-003/SC-007 amended 2026-12-22 by
+PR #1360). The ruling and the amendment fix the behaviour; they do not say how P is computed, and
+#1127's enrichment comment asked for that to be ruled ((a) a status-poll-shaped figure, (b) a
+floor of 3, (c) a fixed P per rate). The maintainer released the issue on 2026-12-22 with "both
+blockers … cleared", and the issue body's Out-of-scope section allows a poll-specific figure "scoped
+to the poll-capacity calculation". The agent took (a) as the safe default. It is recorded here so
+the reading is visible and can be overruled. *Claim labels (CLAUDE.md rule 11):* each item says
+whether it is by construction or demonstrated, and by which test.
+
+1. **P derivation — (a), nominal, at the rate in use.** `status_poll_capacity()` in
+   `core/core_engine.cpp` computes trunk §6's own construction from generated symbols. A status poll
+   is an unstuffed GET_STATUS request frame, plus `T_turn_max`, plus the unstuffed response frame
+   (PAYLOAD_INFO `resp_max`), plus `T_gap`. A probe is an unstuffed PING frame, plus `T_resp`, plus
+   `T_gap`. P is the largest count with P polls and the probe ≤ `T_poll`. At `TRUNK_bit_rate` this
+   gives 480 µs, 380 µs and P = 3, *demonstrated* by `#1127/trunk §6: this suite's P oracle
+   reproduces the document's own figures` against a test-side oracle (`tests/support/
+   trunk6_capacity.hpp`). It is a NOMINAL figure, not FR-027's measurement: a P that moved with each
+   measured answer would make ⌈N / P⌉ a property of the traffic rather than of the scheduler.
+   FR-027's measured budget still governs demand traffic. The conservative seed in
+   `cost_estimate()` is untouched, as #1127 required. **Not covered:** a BP_SLOT_MAP answer longer
+   than GET_STATUS's 7-byte payload (a backplane of more than 24 slots) costs more than the figure,
+   so that superframe runs past the nominal mandatory time.
+2. **P is never below one.** At `TRUNK_bit_rate_fallback` the count is zero (§6: "a single status
+   poll already exceeds T_poll"). A superframe still carries one poll; otherwise no backplane is
+   polled at that rate. *Demonstrated* by the fallback-rate `[rotation]` case.
+3. **The fair-share floor scales with the rate.** `fair_share_us()` now divides by
+   min(enrolled, P) + 1, as #1127 asked. That alone still demotes every backplane at the fallback
+   rate (measured: 2470 / 2570 µs against a 1000 µs quotient), which #1127's rate-sensitivity
+   criterion forbids. So `kMinFairShareUs` (450, calibrated at the reference rate) is scaled by
+   byte_time(rate in use) / byte_time(`TRUNK_bit_rate`), giving 3870 µs at the fallback rate. This
+   answers the 2026-10-08 entry's open "should the share scale with the wire rate". At the reference
+   rate the floor no longer binds at any enrolment (the quotient bottoms out at 500 µs), *by
+   construction* while P = 3 there. The demotion algorithm itself (counter, threshold, #1322) is
+   untouched.
+4. **A SUSPECT backplane due for its trunk §7 poll takes a slot in that superframe.** #1127's
+   criterion says that, with N = 4 and one SUSPECT, "the three healthy backplanes are each polled
+   every superframe". Its regime-2 criterion and FR-002 as amended say "at most P per superframe".
+   Both cannot hold in the one superframe in ten where the SUSPECT poll is due, because that would
+   be four polls. The cap wins, since it is the ruled §6 rule. In that superframe one healthy
+   backplane slips one superframe, still inside its ⌈N / P⌉ window. In the other nine the SUSPECT
+   backplane takes no slot. *Demonstrated* by `#1127/trunk §7: a SUSPECT backplane takes a rotation
+   slot only in a superframe it is actually polled in`.
+5. **GET_STATUS / BP_SLOT_MAP alternate per backplane, seeded from parity.** A backplane's first
+   poll takes the superframe's parity, as before. Every later poll is the other opcode. A rig polled
+   every superframe therefore issues the same opcodes in the same superframes as before. A SUSPECT
+   backplane, previously polled on one parity for ever (10 superframes apart), now alternates.
+   *Demonstrated* at N = 4, 6, 15 by the alternation `[rotation]` case.
+
+**Recommendation:** ratify 1–5 as built, and record the P derivation in `specs/003-host-core-
+engine/data-model.md` §9 and `research.md` R-11 (Spec Kit artefacts, so a human's edit). If (b) or
+(c) is preferred instead, only `status_poll_capacity()` changes; the rotation does not.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none; item 3 answers the
+2026-10-08 fair-share entry's rate question without editing it. **Related:** #1127, #1360, #110
+F2(b)/F2(c), #1322, the 2026-12-20 #155 entry, the 2026-10-08 fair-share entries,
+`docs/trunk-link-layer.md` §6, §7, spec FR-002, FR-027, FR-028.
+
+---
+
+## 2026-12-23 — #1127: the round-robin regime has landed, so two implementation-status notes now read backwards
+
+**Context:** the red-team pass on PR #1482 (at `cdff468`) found that `docs/trunk-link-layer.md` §6's
+*Implementation status* paragraph still says host-core "implements the first regime only … the
+round-robin regime is document text the engine does not yet implement". At this head that is false:
+`core/core_engine.cpp`'s `status_poll_capacity()` and the Poll phase of `issue_next()` implement the
+second regime. The same stale fact appears twice more: `docs/THREAT-MODEL.md` §6 lists "the
+round-robin status-poll regime of trunk §6 (§4.4) — #1127" among controls "not yet implemented", and
+the 2026-12-20 #155 entry above ends "Host-core implements the first regime only; the rotation is
+tracked in #1127 and is a recorded divergence until it lands". The divergence rule 11 recorded has
+not disappeared — it has **inverted**: the documents now understate the engine instead of overstating
+it.
+
+**Why this entry and not an edit.** `docs/OPERATING-POLICY.md` §2 forbids an agent editing the
+specification, `protocol-l3.md` or `trunk-link-layer.md` "ever — these are human-ruling artefacts;
+propose changes via issue", and every commit that has ever touched `trunk-link-layer.md` or
+`THREAT-MODEL.md` is the maintainer's (`git log --format='%an' -- docs/THREAT-MODEL.md` → one
+commit, `Craig`). So the agent changed neither file and recorded the inversion here, where appending
+is permitted. **No issue carries this proposal**: `gh issue create` is denied in both this branch's
+sandboxes (attempted again in the review-fix pass at `b8de859`), so the verbatim replacement text
+below, plus PR #1482's description, is the whole of the proposal — the wording "proposed the edits as
+an issue" that stood here until the review-fix pass overstated that and is corrected, on this branch,
+before it ever reached `main`. This entry supersedes the 2026-12-20 #155 entry's
+"implements the first regime only" sentence as a statement of fact about the repository; it rules
+nothing and amends no document.
+
+**Proposed replacement for the last sentence of `docs/trunk-link-layer.md` §6** (a human's edit):
+
+> *Implementation status (CLAUDE.md rule 11):* host-core implements both regimes — at N ≤ P it
+> polls every enrolled backplane every superframe, above P the status polls rotate, P per
+> superframe, from a cursor that persists across superframes (#1127). The ⌈N / P⌉ window is
+> *demonstrated* at N = 4, 5, 8 and 15, at every window offset, by the `[rotation]` cases in
+> `tests/unit/test_core_scheduler.cpp`; it is not proved for every N, nor for every interleaving of
+> SUSPECT and `ERR_BUSY` back-off states. P itself is a nominal figure derived from this section's
+> own construction at the rate in use, not FR-027's measurement (2026-12-23 entry, item 1), and the
+> staleness bound assumes superframes do not overrun T_poll — which is assumed, not enforced, and
+> which a `BP_SLOT_MAP` answer from a backplane of more than 24 slots exceeds (same entry, item 1,
+> "Not covered").
+
+**Proposed edit to `docs/THREAT-MODEL.md` §6** (a human's edit): drop the bullet "the round-robin
+status-poll regime of trunk §6 (§4.4) — #1127;" — the regime is code at `cdff468`, so §4.4's
+"Bounded, not removed: trunk §6" is now a control the engine enforces, with the bound as stated
+above. The other four bullets are unaffected: #157, #158, #160, #161 and every backplane-side rule
+are still document text only.
+
+**Claim labels (CLAUDE.md rule 11).** That the engine implements the second regime is *demonstrated*
+by the `[rotation]` cases named above, which fail against `7cb2f0d` and pass at this head. That the
+two document sentences are false at this head follows by inspection of those two files at `cdff468` —
+a fact about the repository's current contents, not a property. Nothing in this entry changes any
+behaviour, test, threshold or bound.
+
+**Ruling:** pending — human (the two document edits). **Amends:** none. **Supersedes:** the
+2026-12-20 #155 entry's "Host-core implements the first regime only … a recorded divergence until it
+lands" sentence, as a fact; that entry's §6 ruling itself stands unchanged. **Related:** #1127,
+PR #1482, #155, #156, #110 F2(b), `docs/trunk-link-layer.md` §6, `docs/THREAT-MODEL.md` §6,
+`docs/OPERATING-POLICY.md` §2.
+
+---
+
+## 2026-12-23 — #1127: trunk §6's staleness bound counts only the superframes a backplane is DUE in
+
+**Context:** the red-team pass on PR #1482 (at `b8de859`) measured that above P a backplane which
+trunk §7 leaves *not due* — inside an `ERR_BUSY` back-off, or a SUSPECT backplane between its §7
+polls — takes no rotation slot and the cursor moves past it, so once it is due again it waits for its
+turn in the ring. Its status staleness is therefore *(the hold) + (up to ⌈N / P⌉ superframes)*, where
+§6's "Above P" bullet states the bound as "⌈N / P⌉ × T_poll — 10 ms for the 15-address maximum",
+with no exception for a backplane §7 is holding. At N = 15 the composed figure reaches 10 superframes
+(20 ms) against the document's 10 ms.
+
+**What is pre-existing and what this feature added.** Labelled per CLAUDE.md rule 11.
+
+- *Pre-existing, by construction from code this PR does not touch:* read unconditionally, §6's bound
+  is already false on `main`, at **every** N including N ≤ P where the rotation changes nothing.
+  `link/link_types.hpp:58` sets `kSuspectPollPeriod_us = 10 × T_poll`, and `health_.poll_due()`
+  (`link/health.cpp`, unchanged by #1127) is what makes a backplane due, so a SUSPECT backplane's
+  status is 10 superframes stale at N = 3, where §6's bound is 1 superframe. `ERR_BUSY`'s base
+  back-off (§7, `TRUNK_busy_backoff_base_ms = 20`) is likewise 10 superframes. The suite asserts this
+  cadence directly (`#1127/trunk §7: a SUSPECT backplane takes a rotation slot only in a superframe
+  it is actually polled in` requires consecutive polls ≥ `kSuspectPollPeriod_us` apart).
+- *Added by #1127, by construction from the Poll phase of `issue_next()`:* above P the wait after the
+  hold ends is up to ⌈N / P⌉ superframes instead of the 1 superframe the poll-every-backplane regime
+  took — up to 4 extra superframes (8 ms) at N = 15, and none at N ≤ P. The bound on that tail is
+  *demonstrated* at N = 4 by `#1127/trunk §7: a backplane inside its ERR_BUSY back-off consumes no
+  rotation slot …` and at the 15-address maximum by `#1127/trunk §6+§7: at the 15-backplane maximum
+  the hold a trunk §7 back-off puts on one backplane adds at most one ceil(N/P) window to ITS OWN
+  staleness …`, added in the review-fix pass at `b8de859` precisely because no case combined the
+  maximum N with a held backplane.
+
+**Why the engine was not changed instead.** Removing the tail means letting a backplane that has just
+become due jump a backplane whose turn it is — a staleness-ordered scheduler, not the "round-robin,
+P per superframe" §6 describes and the 2026-12-20 ruling fixed. The one-line alternative (leave the
+cursor on the not-due address rather than advancing past it) *starves the rest of the ring*: a
+backplane held for ever would pin the rotation's start point, and the same P addresses after it would
+take every slot. So the engine keeps the ruled regime, and it is the document sentence that needs the
+exception. No code, test, threshold or bound is changed by this entry.
+
+**Proposed amendment to the second bullet of `docs/trunk-link-layer.md` §6** (a human's edit; agents
+may not edit that file — `docs/OPERATING-POLICY.md` §2):
+
+> - **Above P**, status polls are issued round-robin, P per superframe, and every enrolled backplane
+>   that is due is polled at least once every ⌈N / P⌉ superframes. The **staleness bound** on a
+>   backplane's status and `event_pending` count is ⌈N / P⌉ × T_poll — 10 ms for the 15-address
+>   maximum at the reference rate — measured from the superframe in which the backplane is next due.
+>   A backplane §7 is holding (inside an `ERR_BUSY` back-off, or SUSPECT between its §7 polls) is not
+>   due, takes no slot, and its status may be as stale as that hold plus one ⌈N / P⌉ window; §7's
+>   cadences, not this bound, govern how often it is polled.
+
+**Recommendation:** ratify the amendment as worded, or rule that §6's bound is to be read as applying
+to due backplanes only (same effect, no document edit). Either way the engine stands as built. If
+instead the composed figure is to be bounded at ⌈N / P⌉ outright, that is a new scheduling rule, not
+a bug fix, and needs its own issue — the rotation would have to be re-derived around staleness order.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none; it is the exception the
+2026-12-20 #155 entry's §6 ruling left unstated, and it does not disturb the 2026-12-23 entries
+above. **Related:** #1127, PR #1482 (red-team finding 2 at `b8de859`), #155, #157 (`ERR_BUSY`
+back-off), #110 F2(b), `docs/trunk-link-layer.md` §6, §7, spec FR-002, SC-003.
