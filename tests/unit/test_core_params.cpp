@@ -1465,7 +1465,8 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     // discovery this case forced has its own NodeDiscovered event, and the application has still
     // not drained, so §8a refuses and counts THAT — correctly, and it is a health-stream loss,
     // not a parameter one. The counter cannot tell the two apart (which is its own follow-up),
-    // so the oracle for the parameter stream is the count of reports actually delivered below.
+    // so the oracle for the parameter stream is suppressed_param_reports() below — every report
+    // here names a re-assigned id, so the count DELIVERED is zero by design (#1355).
 
     // And it is still reportable once the application drains: parked, never lost.
     for (uint64_t i = 0; i < 4000u && Bk::param_queued(engine) != 0u; ++i) {

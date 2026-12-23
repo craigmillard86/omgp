@@ -1,0 +1,74 @@
+# Scenario: a queued parameter report whose node id was re-assigned to another slot is suppressed
+# and counted, never delivered against the module that inherited the id (#1062; #1355).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_params.cpp, "#1355: a Set answered ERROR whose id is re-assigned
+# before the drain is suppressed and counted, apart from dropped_deliveries()" (maintainer evidence
+# ruling 2026-12-20). The `hold_callbacks:`/`drain_callbacks:` steps and the `source: host` counter
+# below name runner capabilities F4 does not have yet — the application's drain has to be withheld
+# across the hand-over for the stale report to still be queued when the id changes hands. They are
+# runner configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): FR-010 with the 2026-12-22 ruling (docs/OPEN-QUESTIONS.md
+# "Maintainer rulings on the f3-core backlog", item 12, option (a)). Slot 0's module answers
+# SET_PARAM with ERROR/ERR_NOT_PERMITTED, so a PARAM_SET_FAILED naming its node id is queued. The
+# application does not drain. Slot 0 empties and spare slot 4 fills, so FR-010 hands slot 4's
+# module the lowest free id, which is slot 0's old one. On the drain the stale report is NOT
+# delivered — against either module — and the host's suppressed_param_reports() counts it, while
+# dropped_deliveries() is untouched (a suppression is not a §8a ring refusal). The id's own
+# presence events still arrive: an id that is merely unassigned keeps being reported (FR-023).
+name: f09-param-drop-report-reassigned
+requirement: "#1355 (FR-010 id reuse, FR-023, FR-024; data-model.md §3/§6/§7 enrol_generation; #1062)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 5                                      # slot 4 left spare for the hand-over
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/ts808.json
+    - backplane: bp1
+      slot: 2
+      module: virtual-modules/ts808.json
+    - backplane: bp1
+      slot: 3
+      module: virtual-modules/ts808.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot3, state: READY}
+  - drain_callbacks: {}                             # discovery's own events, delivered and forgotten
+  - expect_counter: {name: suppressed_param_reports, source: host, value: 0}
+
+  # A Set that fails, and an application that then stops draining.
+  - override: {source: bp1/slot0, opcode: SET_PARAM, answer: error, error_code: 0x05}  # ERR_NOT_PERMITTED
+  - hold_callbacks: {}
+  - set_param: {node: bp1/slot0, param: 9, scope: 1, value: 300}
+  - advance_ms: 50                                  # the report is queued, not delivered
+
+  # FR-010: slot 0's id returns to the pool and the next newly occupied slot takes the lowest free
+  # one, so slot 4's module inherits exactly the id the queued report names.
+  - remove: {backplane: bp1, slot: 0}
+  - advance_ms: 100
+  - insert: {backplane: bp1, slot: 4, module: virtual-modules/dual-drive.json}
+  - advance_ms: 500
+  - expect: {node: bp1/slot4, state: READY}
+
+  # The drain: suppressed and counted, against neither module.
+  - drain_callbacks: {}
+  - expect_event_count: {source: bp1/slot0, type: PARAM_SET_FAILED, count: 0}
+  - expect_event_count: {source: bp1/slot4, type: PARAM_SET_FAILED, count: 0}
+  - expect_counter: {name: suppressed_param_reports, source: host, value: 1}
+  - expect_counter: {name: dropped_deliveries, source: host, value: 0}
+  # Nothing else about the id is suppressed: its presence events are delivered as before.
+  - expect_event: {source: bp1/slot0, type: NODE_REMOVED}
+  - expect_event: {source: bp1/slot4, type: NODE_DISCOVERED}
