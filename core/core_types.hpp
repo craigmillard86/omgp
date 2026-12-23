@@ -737,6 +737,12 @@ struct LifecycleEvent {
     const uint8_t* module_event_detail = nullptr;
     uint8_t module_event_detail_len = 0;
     uint8_t failed_param_id = 0, failed_reason = 0; // ParamSetFailed
+    // ParamSetFailed: the scope the failed Set was issued (or queued) for, the wire width of
+    // protocol-l3 §3.1 SET_PARAM's `scope` (0xFF = module, else a channel index; 0 is a valid
+    // channel, so there is no sentinel and both report sites always write it). Meaningless for
+    // every other kind. data-model.md §7 lists it (#996/#1354; maintainer ruling 2026-12-22,
+    // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 10).
+    uint8_t failed_scope = 0;
     // The slot within node_id's backplane, for the two presence outcomes that are about a SLOT
     // rather than only about an id: NodeRemoved (which slot emptied) and NodeIdPoolExhausted
     // (which slot got no id at all, and so has no id to name it by). Meaningless for every

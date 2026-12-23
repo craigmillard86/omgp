@@ -58,7 +58,10 @@
 //   * It is NOT a rig-level oracle. The scenario runner, VirtualTransport and the virtual rig are
 //     F4's and do not exist (sim/, cli/, transport/ are empty); MockL3Node is a message-level
 //     double, not a rig substitute (R-08). Rig-level evidence for User Story 5 is owed when F4
-//     lands; no scenario YAML is written here because there is nothing to run it.
+//     lands; the scenario YAML that is committed for it — tests/scenarios/f3-settle-timeout.yaml,
+//     and f3-bridged-error-not-alive.yaml for the #1350 ERROR allowlist, whose cases are
+//     tests/unit/test_core_evidence.cpp's — is checked for SHAPE only today, and says so in its
+//     own header.
 //   * "No callback fires from inside run_superframe()" is PROVED BY CONSTRUCTION only for the
 //     ring mechanism (data-model.md §8a: drain_callbacks() holds the only two call sites). That no
 //     producer bypasses it is DEMONSTRATED BY `FR-021: ...` below over the superframes that
@@ -1661,4 +1664,41 @@ TEST_CASE("CLAUDE.md rule 4: the module thresholds ARE trunk §7's generated sym
     CHECK(kModuleOfflineAfterSuspectUs ==
           static_cast<uint64_t>(omgp::TRUNK_offline_after_suspect_ms) * 1000u);
     CHECK(omgp::TRUNK_suspect_after_failures > 1u);
+}
+
+TEST_CASE("US5 AS1/AS4 (#1353): a backplane outage reports no liveness for a module behind it the "
+          "application was never told was discovered") {
+    // The cascade path of :1287 above. degrade_nodes_behind() skips every node that is not
+    // Discovered, so a backplane going SUSPECT/OFFLINE degrades only modules the application has
+    // heard NodeDiscovered for. Without this case that gate was unpinned: removing it left all 35
+    // unit binaries green (#1353 counterfactual run), while an occupied-but-unidentified slot
+    // would be reported NodeSuspect/NodeOffline on its backplane's behalf.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    rig.run_superframes(40u);
+    // Premise: the id is assigned, IDENTIFY was being asked, and the module was never discovered.
+    REQUIRE(rig.engine().node_in_use(omgp::ADDR_module_min));
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, omgp::ADDR_module_min) >= 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    rig.recorder().clear();
+
+    rig.go_silent(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneOffline) == 1u; },
+                  2000u);
+    // The cascade really ran: the backplane itself was reported down.
+    REQUIRE(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::BackplaneOffline) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, omgp::ADDR_module_min) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, omgp::ADDR_module_min) == 0u);
+
+    rig.arm_answering(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u; },
+                  400u);
+    REQUIRE(rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u);
+    // Round-trip consistency only: this pins nothing on its own, because restore_nodes_behind()
+    // returns early on !suspect_or_worse for a node the degrade path never touched, so it holds
+    // however the restore gate is mutated. It is here so the case covers the whole blip, not
+    // just the outage.
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, omgp::ADDR_module_min) == 0u);
 }
