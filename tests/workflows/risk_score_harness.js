@@ -63,6 +63,18 @@ const tierOf = w => (w.applied.find(l => /^risk:t[0-3]$/.test(l)) || '').replace
   w = world([F('.github/workflows/ci.yml', 3, 1)]);  await run(w);
   check('T3 also carries needs-human', w.applied.includes('needs-human'));
 
+  // #1364 (maintainer ruling 2026-12-23, OPEN-QUESTIONS item 10): a Spec Kit spec or contract is
+  // ground truth, so amending it is T3, not the T0 "docs only" it scored. tasks.md, plan.md and
+  // the other specs/ artefacts stay unescalated.
+  w = world([F('specs/003-host-core-engine/spec.md', 6, 1)]);                   await run(w);
+  check('a Spec Kit spec.md -> T3', tierOf(w) === '3');
+  w = world([F('specs/003-host-core-engine/contracts/core-cpp.md', 4, 0)]);     await run(w);
+  check('a Spec Kit contract -> T3', tierOf(w) === '3');
+  w = world([F('specs/003-host-core-engine/tasks.md', 4, 0)]);                  await run(w);
+  check('a Spec Kit tasks.md is not escalated', tierOf(w) === '0');
+  w = world([F('specs/003-host-core-engine/data-model.md', 4, 0)]);             await run(w);
+  check('a Spec Kit data-model.md is not escalated', tierOf(w) === '0');
+
   // --- the holes round 1 found --------------------------------------------------------------
   // The Python suite is test content too: it drives every workflow harness in the repo.
   w = world([F('tools/refimpl/test_agent_noop.py', 0, 106, 'removed')]); await run(w);
