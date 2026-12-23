@@ -58,7 +58,10 @@
 //   * It is NOT a rig-level oracle. The scenario runner, VirtualTransport and the virtual rig are
 //     F4's and do not exist (sim/, cli/, transport/ are empty); MockL3Node is a message-level
 //     double, not a rig substitute (R-08). Rig-level evidence for User Story 5 is owed when F4
-//     lands; no scenario YAML is written here because there is nothing to run it.
+//     lands; the scenario YAML that is committed for it — tests/scenarios/f3-settle-timeout.yaml,
+//     and f3-bridged-error-not-alive.yaml for the #1350 ERROR allowlist, whose cases are
+//     tests/unit/test_core_evidence.cpp's — is checked for SHAPE only today, and says so in its
+//     own header.
 //   * "No callback fires from inside run_superframe()" is PROVED BY CONSTRUCTION only for the
 //     ring mechanism (data-model.md §8a: drain_callbacks() holds the only two call sites). That no
 //     producer bypasses it is DEMONSTRATED BY `FR-021: ...` below over the superframes that
