@@ -1,0 +1,91 @@
+# Scenario: which bridged ERROR code is proof that the MODULE is alive (#1350; maintainer ruling
+# 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 2).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f01e-busy-forward-error-code.yaml
+# says of itself: tests/scenarios/ has no runner on main — pipeline.sh's stage_scenarios falls back
+# to tools/scenario_lint.py until F4 delivers build/native/scenario_runner — so this file is checked
+# for SHAPE only and asserts nothing about the host-core today. The same two outcomes are pinned now
+# by the "#1350" cases in tests/unit/test_core_evidence.cpp (the ERR_INTERNAL case red before the
+# fix, the ERR_BAD_PAYLOAD twin green before and after, which is what makes the pair discriminating).
+# The `override:` keys name virtual-backplane behaviours F4 does not have yet.
+#
+# `source: bpN/slot0` names the answer bpN bridges back FOR that slot, not a frame from the module:
+# trunk §5 keeps a module address off the trunk entirely, and trunk §8 is what has the backplane
+# answer "the applicable protocol error ... on the module's behalf".
+#
+# WHAT ADDRESSES THE SLOT AT ALL is `event_pending: 1` on each override, never the clock. core/
+# "issues no module-addressed traffic of its own once a module's discovery and demand work are
+# done" (core/core_engine.hpp, degrade_nodes_behind()'s inverse), and this script submits no
+# parameter operation, so advance_ms alone would address neither slot and nothing below could
+# happen. `event_pending: 1` says the backplane's own status poll reports a standing event count
+# for the slot, which is spec FR-015's trigger ("the most recent poll's count", re-read as a LEVEL
+# on every poll that still reports one) and so keeps the host draining events from the slot for as
+# long as it stands — exactly the demand the #1350 unit cases use (ready_status(1) inside
+# arm_bridged_error(), tests/unit/test_core_evidence.cpp). A `set_param:` would NOT serve here,
+# and that is the engine's deliberate behaviour rather than an omission: an ERR_UNKNOWN_TARGET to a
+# PARAMETER operation is protocol-l3 §3.1's "unknown param/channel", a live module's own refusal,
+# and is counted as no failure at all ("US5 AS4: a module-addressed ERR_UNKNOWN_TARGET to a
+# PARAMETER operation is not evidence the slot is empty", same file). Only an event drain reads
+# 0x03 as trunk §8's empty slot, so only an event drain can take these two to OFFLINE.
+#
+# Verifies (once the runner exists): the ruling's allowlist at rig level. Both modules are first
+# taken to a reported OFFLINE the way trunk §8 says an unanswering slot appears — their backplane
+# answers ERR_UNKNOWN_TARGET (0x03) for the slot, for ever. Then the pair diverges on ONE payload
+# byte. bp1/slot0 is answered ERR_INTERNAL (0x06), which trunk §8 line 93 has a backplane send on
+# its own account for a message it cannot forward, so it says nothing about which of the two
+# answered: neutral, and the module stays OFFLINE however long the rig runs. bp2/slot0 is answered
+# ERR_BAD_PAYLOAD (0x02), which only a module that read the payload can have decided: proof of life,
+# so it is reported NODE_RECOVERED once — once, not once per answer — and its trunk §7 run clears.
+# Before the fix both codes recovered the module, so the bp1 half is the regression and the bp2 half
+# is the control that keeps the fix from being vacuous.
+name: f3-bridged-error-not-alive
+requirement: "#1350 (maintainer ruling 2026-12-22 item 2; trunk §8; research.md R-03; spec-003 FR-017/FR-022)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 2000                                  # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp2/slot0, state: READY}
+  # Both modules die. trunk §7 declares SUSPECT on TRUNK_suspect_after_failures (3) consecutive
+  # module-addressed failures, then OFFLINE after the TRUNK_offline_after_suspect_ms (1 s) dwell.
+  # event_pending keeps the host draining events from the slot — see the header: it, and not
+  # advance_ms, is what makes these module-addressed transactions happen at all.
+  - override: {source: bp1/slot0, answer: error, error_code: 0x03, event_pending: 1} # UNKNOWN_TARGET
+  - override: {source: bp2/slot0, answer: error, error_code: 0x03, event_pending: 1}
+  - advance_ms: 200                                   # > 3 module-addressed transactions
+  - expect_event_count: {source: bp1/slot0, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp2/slot0, type: NODE_SUSPECT, count: 1}
+  - advance_ms: 1200                                  # past offline_after_suspect_ms
+  - expect_event_count: {source: bp1/slot0, type: NODE_OFFLINE, count: 1}
+  - expect_event_count: {source: bp2/slot0, type: NODE_OFFLINE, count: 1}
+  # THE DISCRIMINATING PAIR: byte-identical answers one payload byte apart. The standing event
+  # count is carried over unchanged, so the drains that carry these answers keep arriving.
+  - override: {source: bp1/slot0, answer: error, error_code: 0x06, event_pending: 1} # INTERNAL
+  - override: {source: bp2/slot0, answer: error, error_code: 0x02, event_pending: 1} # BAD_PAYLOAD
+  - advance_ms: 5000
+  # Neutral: no recovery, ever, however many such answers arrive.
+  - expect_event_count: {source: bp1/slot0, type: NODE_RECOVERED, count: 0}
+  - expect: {node: bp1/slot0, state: OFFLINE}
+  # Neither does a neutral answer re-report anything or re-run the transition.
+  - expect_event_count: {source: bp1/slot0, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_OFFLINE, count: 1}
+  # Proof of life: recovered, exactly once across every answer in those 5 s.
+  - expect_event_count: {source: bp2/slot0, type: NODE_RECOVERED, count: 1}
+  - expect: {node: bp2/slot0, state: READY}
+  - expect_event_count: {source: bp2/slot0, type: NODE_OFFLINE, count: 1}
