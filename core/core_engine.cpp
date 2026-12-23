@@ -2742,6 +2742,7 @@ void CoreEngine::report_param_outcome(TxKind kind, const ParamResult& result) {
     ev.kind = LifecycleKind::ParamSetFailed;
     ev.node_id = tx_node_;
     ev.failed_param_id = tx_param_id_;
+    ev.failed_scope = tx_param_scope_; // #1354
     ev.failed_reason = result.reason;
     (void)enqueue_lifecycle(ev);
 }
@@ -2809,6 +2810,7 @@ bool CoreEngine::report_param_dropped(const ParamOpItem& item) {
     ev.kind = LifecycleKind::ParamSetFailed;
     ev.node_id = item.node_id;
     ev.failed_param_id = item.param_id;
+    ev.failed_scope = item.scope; // #1354
     ev.failed_reason = kParamFailureNoErrorCode;
     return enqueue_lifecycle(ev);
 }

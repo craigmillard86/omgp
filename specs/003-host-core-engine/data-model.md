@@ -296,6 +296,10 @@ struct LifecycleEvent {
     uint8_t module_event_type = 0, module_event_remaining = 0;  // ModuleEvent
     const uint8_t* module_event_detail = nullptr; uint8_t module_event_detail_len = 0;
     uint8_t failed_param_id = 0, failed_reason = 0;              // ParamSetFailed
+    uint8_t failed_scope = 0;            // ParamSetFailed: the scope the Set was issued or
+                                         // queued for (0xFF = module, else a channel; always
+                                         // written, no sentinel). (Amended 2026-12-22, #996:
+                                         // OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 10.)
     bool demoted_is_backplane = false;  // Demoted/DemotionCleared: node_id names a module, or
                                          // (this true) a backplane whose MODULES were demoted
     AdmissionStatus rejected_status = AdmissionStatus::Ok;  // NodeDescriptorRejected: which
