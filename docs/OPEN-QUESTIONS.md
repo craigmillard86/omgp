@@ -9062,8 +9062,12 @@ it.
 specification, `protocol-l3.md` or `trunk-link-layer.md` "ever — these are human-ruling artefacts;
 propose changes via issue", and every commit that has ever touched `trunk-link-layer.md` or
 `THREAT-MODEL.md` is the maintainer's (`git log --format='%an' -- docs/THREAT-MODEL.md` → one
-commit, `Craig`). So the agent changed neither file, recorded the inversion here, where appending is
-permitted, and proposed the edits as an issue. This entry supersedes the 2026-12-20 #155 entry's
+commit, `Craig`). So the agent changed neither file and recorded the inversion here, where appending
+is permitted. **No issue carries this proposal**: `gh issue create` is denied in both this branch's
+sandboxes (attempted again in the review-fix pass at `b8de859`), so the verbatim replacement text
+below, plus PR #1482's description, is the whole of the proposal — the wording "proposed the edits as
+an issue" that stood here until the review-fix pass overstated that and is corrected, on this branch,
+before it ever reached `main`. This entry supersedes the 2026-12-20 #155 entry's
 "implements the first regime only" sentence as a statement of fact about the repository; it rules
 nothing and amends no document.
 
@@ -9097,3 +9101,63 @@ behaviour, test, threshold or bound.
 lands" sentence, as a fact; that entry's §6 ruling itself stands unchanged. **Related:** #1127,
 PR #1482, #155, #156, #110 F2(b), `docs/trunk-link-layer.md` §6, `docs/THREAT-MODEL.md` §6,
 `docs/OPERATING-POLICY.md` §2.
+
+---
+
+## 2026-12-23 — #1127: trunk §6's staleness bound counts only the superframes a backplane is DUE in
+
+**Context:** the red-team pass on PR #1482 (at `b8de859`) measured that above P a backplane which
+trunk §7 leaves *not due* — inside an `ERR_BUSY` back-off, or a SUSPECT backplane between its §7
+polls — takes no rotation slot and the cursor moves past it, so once it is due again it waits for its
+turn in the ring. Its status staleness is therefore *(the hold) + (up to ⌈N / P⌉ superframes)*, where
+§6's "Above P" bullet states the bound as "⌈N / P⌉ × T_poll — 10 ms for the 15-address maximum",
+with no exception for a backplane §7 is holding. At N = 15 the composed figure reaches 10 superframes
+(20 ms) against the document's 10 ms.
+
+**What is pre-existing and what this feature added.** Labelled per CLAUDE.md rule 11.
+
+- *Pre-existing, by construction from code this PR does not touch:* read unconditionally, §6's bound
+  is already false on `main`, at **every** N including N ≤ P where the rotation changes nothing.
+  `link/link_types.hpp:58` sets `kSuspectPollPeriod_us = 10 × T_poll`, and `health_.poll_due()`
+  (`link/health.cpp`, unchanged by #1127) is what makes a backplane due, so a SUSPECT backplane's
+  status is 10 superframes stale at N = 3, where §6's bound is 1 superframe. `ERR_BUSY`'s base
+  back-off (§7, `TRUNK_busy_backoff_base_ms = 20`) is likewise 10 superframes. The suite asserts this
+  cadence directly (`#1127/trunk §7: a SUSPECT backplane takes a rotation slot only in a superframe
+  it is actually polled in` requires consecutive polls ≥ `kSuspectPollPeriod_us` apart).
+- *Added by #1127, by construction from the Poll phase of `issue_next()`:* above P the wait after the
+  hold ends is up to ⌈N / P⌉ superframes instead of the 1 superframe the poll-every-backplane regime
+  took — up to 4 extra superframes (8 ms) at N = 15, and none at N ≤ P. The bound on that tail is
+  *demonstrated* at N = 4 by `#1127/trunk §7: a backplane inside its ERR_BUSY back-off consumes no
+  rotation slot …` and at the 15-address maximum by `#1127/trunk §6+§7: at the 15-backplane maximum
+  the hold a trunk §7 back-off puts on one backplane adds at most one ceil(N/P) window to ITS OWN
+  staleness …`, added in the review-fix pass at `b8de859` precisely because no case combined the
+  maximum N with a held backplane.
+
+**Why the engine was not changed instead.** Removing the tail means letting a backplane that has just
+become due jump a backplane whose turn it is — a staleness-ordered scheduler, not the "round-robin,
+P per superframe" §6 describes and the 2026-12-20 ruling fixed. The one-line alternative (leave the
+cursor on the not-due address rather than advancing past it) *starves the rest of the ring*: a
+backplane held for ever would pin the rotation's start point, and the same P addresses after it would
+take every slot. So the engine keeps the ruled regime, and it is the document sentence that needs the
+exception. No code, test, threshold or bound is changed by this entry.
+
+**Proposed amendment to the second bullet of `docs/trunk-link-layer.md` §6** (a human's edit; agents
+may not edit that file — `docs/OPERATING-POLICY.md` §2):
+
+> - **Above P**, status polls are issued round-robin, P per superframe, and every enrolled backplane
+>   that is due is polled at least once every ⌈N / P⌉ superframes. The **staleness bound** on a
+>   backplane's status and `event_pending` count is ⌈N / P⌉ × T_poll — 10 ms for the 15-address
+>   maximum at the reference rate — measured from the superframe in which the backplane is next due.
+>   A backplane §7 is holding (inside an `ERR_BUSY` back-off, or SUSPECT between its §7 polls) is not
+>   due, takes no slot, and its status may be as stale as that hold plus one ⌈N / P⌉ window; §7's
+>   cadences, not this bound, govern how often it is polled.
+
+**Recommendation:** ratify the amendment as worded, or rule that §6's bound is to be read as applying
+to due backplanes only (same effect, no document edit). Either way the engine stands as built. If
+instead the composed figure is to be bounded at ⌈N / P⌉ outright, that is a new scheduling rule, not
+a bug fix, and needs its own issue — the rotation would have to be re-derived around staleness order.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none; it is the exception the
+2026-12-20 #155 entry's §6 ruling left unstated, and it does not disturb the 2026-12-23 entries
+above. **Related:** #1127, PR #1482 (red-team finding 2 at `b8de859`), #155, #157 (`ERR_BUSY`
+back-off), #110 F2(b), `docs/trunk-link-layer.md` §6, §7, spec FR-002, SC-003.

@@ -323,6 +323,14 @@ bool CoreEngine::issue_next(uint64_t now_us) {
     // that was next still next. DEMONSTRATED at N = 1..15 by the [rotation] cases in
     // tests/unit/test_core_scheduler.cpp; not proved here for every interleaving of SUSPECT and
     // back-off states (CLAUDE.md rule 11).
+    //
+    // A hold and the wait for a turn COMPOSE: a backplane trunk §7 leaves not due is polled within
+    // ⌈N / P⌉ superframes of becoming DUE again, not within ⌈N / P⌉ of its last poll — above P that
+    // adds up to ⌈N / P⌉ - 1 superframes to its status staleness, which §6's staleness sentence
+    // does not state an exception for. Recorded, with the amendment it needs and with what is
+    // pre-existing in §7's own cadences, in docs/OPEN-QUESTIONS.md (2026-12-23, "trunk §6's
+    // staleness bound counts only the superframes a backplane is DUE in"); not resolved here.
+    // DEMONSTRATED at N = 4 and at the 15-address maximum by the two ERR_BUSY [rotation] cases.
     if (phase_ == Phase::Poll) {
         const uint8_t capacity = status_poll_capacity(wire_rate_);
         while (polls_issued_ < capacity && poll_scanned_ < kBackplaneAddrs) {
