@@ -396,9 +396,22 @@ unit_sources_plain() {
 # total, `./pipeline.sh unit` printed "executed check count (10682828) below floor (10682829)"
 # and exited 1 while all 35 binaries passed (demonstrated on this branch; constant reverted
 # before commit). That run also reproduced the total on a second stage_unit run at this head.
+# 11084796 = 11084801 executed (35 binaries) minus 5 slack — raised 2026-12-22 by #1112 (the gap-3
+# burst measurement). Was 10682823. Measured on the ctest path at this branch's head: stage_unit
+# printed `unit: executed 11084801 check(s) (ctest path)` over `unit: verified 35 test binaries`.
+# The same stage at main 5b28c54 (the branch point; changes stashed) printed 10866158, so main had
+# already grown +183330 past the 10682828 above, from merges between the two raises — not
+# re-attributed here. This branch's own +218643 equals one binary's delta exactly:
+# test_core_events 1860908 -> 2079551 in build/native/Testing/Temporary/LastTest.log, the only test
+# source this branch touches (the other 34 binaries net to zero in aggregate; compared per binary
+# only for test_core_events — the rest are ASSUMED unchanged). The gate is live at this value by
+# the falsifier: at UNIT_TEST_FLOOR=11084802, one above the total, `./pipeline.sh unit` printed
+# "executed check count (11084801) below floor (11084802)" and did not reach "pipeline green"
+# (demonstrated on this branch; constant reverted before commit). Slack and the total-5
+# single-binary argument are as in the T049 entry above (smallest binary 6 checks).
 # The floor is the COUNT gate. The SET gate — every tests/{unit,property}/test_*.cpp compiled,
 # registered and executed, by name — is tools/check_test_set.py in stage_unit (#133).
-UNIT_TEST_FLOOR=10682823
+UNIT_TEST_FLOOR=11084796
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

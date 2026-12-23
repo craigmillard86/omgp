@@ -214,7 +214,8 @@ struct DescriptorCacheEntry {
 ## 6. Demand items (R-07)
 
 Three fixed-capacity ring buffers (`LIMIT_max_nodes` entries each), drained in this fixed
-order every superframe after status polls and the enrolment probe (spec FR-020, R-07):
+order every superframe after status polls and the enrolment probe (spec FR-020, R-07) — plus a
+fourth, drained ahead of all three (amended 2026-12-22, #1112; see the note after the block):
 
 ```cpp
 struct EventDrainItem { uint8_t node_id; };  // GET_EVENT to node_id; repeated while event_pending > 0
@@ -230,6 +231,30 @@ struct ParamOpItem {
                                  // for its own failure report (FR-023)
 };
 ```
+
+*(Amended 2026-12-22, #1112: maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on the f3-core backlog", item 5 — gap 3 of the 2026-12-20 entry "T034-T036 (#704-#707):
+the shapes User Story 3 needed that `data-model.md` §6 and `contracts/core-cpp.md` do not give",
+option (a), ratify the order as built.)* The engine has **four** demand rings, not three. The
+fourth carries the accepted channel switch (spec FR-011, `contracts/core-cpp.md` §Engine
+`select_channel()`), also `LIMIT_max_nodes` deep and holding at most one item per node:
+
+```cpp
+struct ChannelSwitchItem { uint8_t node_id; uint8_t channel; };  // SELECT_CHANNEL; absolute
+                                                                  // channel index (rule 2)
+```
+
+Drain order every superframe's demand phase: **channel switches first**, then the FR-020 floor
+arbitration, then event drains, descriptor chunks and parameter operations as above. The channel
+ring is not subject to the FR-020 floor and a pending switch does not count as non-event demand
+work, so a burst of queued switches is served ahead of every pending event. The cost was measured
+and accepted with the ruling: `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): ..."
+pins the event's delay at 3 superframes behind 12 switches and 111 behind 111 (the largest burst
+of switches queued for OTHER nodes — `select_channel()` also admits the event's own node, so a
+burst of 112 is reachable, and PR #1371's red team REPORTS it at 112 superframes on a scratch
+harness — not pinned by any committed case, and not an extrapolation from the pins, which are 3 at
+N = 12 and 111 at N = 111 and so assert no delay-equals-N relation), which exceeds SC-002's bound;
+the same amendment is recorded at `research.md` R-07.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 

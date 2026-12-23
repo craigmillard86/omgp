@@ -8980,3 +8980,150 @@ entry left assumed, and quantifies — without editing — the CRC residual the 
 field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1343, #1327, #160,
 #110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §3.1 (the IDENTIFY response layout),
 §4, §4.1 (PARAM).
+
+## 2026-12-22 — #1112, gap 3 applied: the switch-ring order ratified as built, and the falsifier it lacked
+
+**Context.** The 2026-12-20 entry "T034-T036 (#704-#707): the shapes User Story 3 needed that
+`data-model.md` §6 and `contracts/core-cpp.md` do not give", gap 3, put the channel-switch ring
+ahead of R-07's three rings and outside the FR-020 floor, and called itself "the only one with no
+falsifier". The 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 5, ruled
+option (a): ratify the order as built, measure and pin the worst-case event delay. This entry
+records that application; it changes no file under `core/`.
+
+**The measurement.** `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): an event waits
+behind EVERY queued channel switch ...": one module with one event armed beside N other Discovered
+modules whose switches are queued at the same instant; superframes counted from the event
+backplane's first STATUS poll after the arm to that node's GET_EVENT.
+
+| N queued switches | superframes waited | armed -> delivered (simulated) | SC-002 bound |
+|---|---|---|---|
+| 0 (control) | 0 | 3390 us | 8000 us |
+| 12 (reference rig) | 3 | 13970 us | 8000 us |
+| 111 (largest reachable) | 111 | 514680 us | 8000 us |
+
+**Consequences a human should see.**
+
+1. **SC-002 is exceeded under a switch burst, already at N = 12.** That is the cost the ruling
+   accepted; the case pins the superframe counts and reports, without asserting, the simulated
+   time. SC-002 as written (spec.md, amended 2026-11-26) carries no exception for a burst of
+   channel switches. Amending it is a human-ruling edit to `spec.md` and is NOT made here.
+   **Recommended:** a one-line SC-002 note that the bound holds "in the absence of queued channel
+   switches", citing this entry, so the spec and the ratified behaviour agree.
+2. **N = `LIMIT_max_nodes` (128), which #1112's criterion named, is not reachable** through the
+   API: `select_channel()` takes only a Discovered node with no switch outstanding, and the
+   generated module window `ADDR_module_min..ADDR_module_max` holds 112 ids, one of them the
+   event's own node. The case measures N = 111 instead and `static_assert`s the inequality, so
+   the case must be revisited if the window ever grows to the ring's capacity. Safe default: the
+   largest burst the engine can actually be driven to.
+3. **`tests/scenarios/SCHEMA.md` does not exist at this head** (CLAUDE.md names it), so no
+   rig-level burst scenario was added — there is no schema to say whether N queued switches plus
+   a pending event can be expressed. Scenarios are lint-only until F4's runner exists in any case.
+
+**Claim labels (CLAUDE.md rule 11).**
+- "Every queued switch reaches the wire before a concurrently pending event, and the event drains
+  in the superframe after the last switch" — **demonstrated by** the named case at N = 12 and
+  N = 111, on this rig. Its falsifier was run: with `drain_channel_switches()` moved after the
+  event ring in `issue_demand()` (local, not committed), the case printed "delay 0" at both N with
+  3 of 12 and 0 of 111 switches ahead of the drain, and all four per-N checks failed.
+- The superframe counts (3, 111) — **demonstrated** on this rig only. How many switches fit in a
+  superframe is `admit_demand()`'s budget arithmetic, which depends on the number of enrolled
+  backplanes and measured costs; that N = 111 costs one superframe per switch because the polls of
+  8 backplanes leave only the first-item exception is **inferred** from the counts, not traced.
+- "The switch ring cannot starve the event ring indefinitely" — **by construction from core/'s
+  current contents** (one item per node, never re-queued, never re-issued), as the 2026-12-20
+  entry labelled it; the case shows the event draining right after a finite burst, which is
+  consistent with but does not prove it.
+- `LIMIT_max_nodes` unreachable — **by construction** from the generated constants (asserted at
+  compile time in the case) plus `select_channel()`'s admission test, a property of the repo's
+  current contents.
+
+**Artefacts updated with the ruling** (it authorised them): `specs/003-host-core-engine/data-model.md`
+§6 and `research.md` R-07, each with an amendment marker citing the ruling.
+
+**Ruling:** human, 2026-12-22 (the rulings entry above, item 5); this entry applies it. Item 1's
+SC-002 note is a recommendation only. **Amends:** none. **Supersedes:** none — it supplies the
+falsifier the 2026-12-20 T034-T036 entry's gap 3 lacked. **Related:** #1112, #1090, #1127,
+spec FR-020 (floor), FR-015, SC-002.
+
+## 2026-12-22 — #1112 correction: N = 111 is the largest burst for OTHER nodes, not the largest the API admits
+
+**Context.** The entry above ("#1112, gap 3 applied") describes N = 111 as "largest reachable" in
+its table and, in consequence 2, as "the largest burst the engine can actually be driven to". That
+is an overclaim, raised in review of PR #1371 and confirmed here by reading the code: the whole of
+`select_channel()`'s admission test (`core/core_engine.cpp`, `param_target_ready()` then
+`switch_outstanding`) excludes neither a node with an event pending nor the event's own node. All
+112 ids in the module window `ADDR_module_min..ADDR_module_max` are therefore admissible at once,
+so **N = 112 is reachable**, and PR #1371's red team REPORTS that burst costing 112 superframes on
+a scratch harness — one more than the 111 pinned there. The pinned case asserts NO delay-equals-N
+relation to extrapolate from: it pins 3 at N = 12 and 111 at N = 111.
+
+**What stands unchanged.** The measurement, the pinned superframe counts (0, 3, 111), the simulated
+times (3390 / 13970 / 514680 us), the `static_assert`, and the ruling itself. N = `LIMIT_max_nodes`
+(128) remains unreachable — the window holds 112 ids, fewer than the ring's slots. The case's own
+comment was already accurate ("the worst case this engine can be driven to is every OTHER module
+id"); only the prose promoting that design choice into an API limit was wrong.
+
+**Correction.** Read the entry above with N = 111 as *the largest burst of switches queued for
+other nodes*, and its ratified worst-case cost as a bound on that shape, not on every reachable
+burst. `specs/003-host-core-engine/data-model.md` §6 and `research.md` R-07 are corrected in the
+same PR to say so and to name the reachable 112. No test, pin or `core/` file changes.
+
+**Claim labels (CLAUDE.md rule 11).** "All 112 module ids are admissible to `select_channel()`" —
+**by construction from `core/`'s current contents** (the two-check admission test read at
+56863d9), a control rather than a guarantee; no test exercises N = 112, so "costs 112 superframes"
+is **reported by PR #1371's red team** on a scratch harness, not measured here and not pinned by
+any committed case. It is NOT inferred from a delay-equals-N relation: the pinned case has no such
+relation to infer from, since it pins 3 at N = 12.
+
+**Ruling:** none required — this records a factual correction to an agent-written entry, not a new
+decision; the 2026-12-22 maintainer ruling (item 5) is untouched. **Amends:** the entry above,
+"#1112, gap 3 applied" (its table row and consequence 2), by this appended correction rather than
+by editing it. **Supersedes:** none. **Related:** #1112, PR #1371, spec SC-002.
+
+## 2026-12-22 — #1112 second correction: the pinned case's own name and comment carried the overclaim the entry above said they did not
+
+**Context.** The entry above ("#1112 correction") states that "the case's own comment was already
+accurate ... only the prose promoting that design choice into an API limit was wrong". That
+statement is itself wrong, raised by both the review and the red team of PR #1371 at head
+`66e266a` and confirmed here by reading the file. At that head
+`tests/unit/test_core_events.cpp` carried the overclaim in two places the correction did not touch:
+
+- the TEST_CASE identity string — "the burst delay measured at N = 12 and at **the largest
+  reachable N**" — the one string every reader, every `ctest -R`/Catch2 filter and both amended
+  `specs/` artefacts reach the pinned case by; and
+- the in-body comment "— one of which is the event's own node. So **the worst case this engine can
+  be driven to** is every OTHER module id", which states the API-limit reading in terms.
+
+**What changed.** `tests/unit/test_core_events.cpp` only, and in prose only — no assertion, pinned
+number, `static_assert`, rig or `core/` file changes, and `UNIT_TEST_FLOOR` is unaffected (no check
+is added or removed):
+
+- the case name's tail now reads "at N = 111, the largest burst queued for OTHER nodes"; the
+  `"#1112 gap 3, ruled (a): ..."` prefix that `data-model.md` §6 and `research.md` R-07 cite is
+  deliberately unchanged;
+- the comment now says N = 111 is this case's design choice and that N = 112 — the event's own node
+  included — is reachable, with the reachability labelled *by construction from `core/`'s current
+  contents* and the 112-superframe figure labelled as *reported by PR #1371's red team on a scratch
+  harness, not re-run and not pinned here*;
+- `kLargest`/`kLargestDelay` are renamed `kOtherNodes`/`kOtherNodesDelay`, so the identifier does
+  not carry the claim either;
+- the comment calling `drain_sf == last_switch_sf + 1` "a structural consequence" is corrected: it
+  is a measurement at the two pinned N. PR #1371's red team reports the drain landing in the SAME
+  superframe as the last switch at N = 1, 4, 5 and 16, so the "+1" does not generalise. The
+  assertion is retained unchanged — it is pinned at N = 12 and N = 111, where it was measured.
+
+**Claim labels (CLAUDE.md rule 11).** "N = 112 is reachable" — **by construction from `core/`'s
+current contents** (`select_channel()`'s two-check admission test), a control, not a guarantee.
+"N = 112 costs 112 superframes" and "the +1 relation fails at N = 1, 4, 5 and 16" (those four
+sampled N only, none of them 12 — NOT every N <= 16: at N = 12 the "+1" holds and is pinned and
+passing here) — **reported by the
+adversarial review of PR #1371**, each from a scratch harness that `#include`s this test file; NOT
+re-measured in that PR and NOT pinned by any committed case. Everything the committed case asserts
+is unchanged and remains **demonstrated by** that case at N = 0, 12 and 111.
+
+**Ruling:** none required — a factual correction to agent-written prose, as the entry above was;
+the 2026-12-22 maintainer ruling (item 5) and every pinned number stay untouched. **Amends:** the
+entry above, "#1112 correction" (its "What stands unchanged" paragraph: the sentence absolving the
+case's own comment, and its "No test, pin or `core/` file changes" — a test file's prose does change
+here), by this appended correction rather than by editing it. **Supersedes:** none. **Related:**
+#1112, PR #1371, spec SC-002.
