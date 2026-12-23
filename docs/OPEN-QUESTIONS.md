@@ -9042,3 +9042,58 @@ engine/data-model.md` §9 and `research.md` R-11 (Spec Kit artefacts, so a human
 2026-10-08 fair-share entry's rate question without editing it. **Related:** #1127, #1360, #110
 F2(b)/F2(c), #1322, the 2026-12-20 #155 entry, the 2026-10-08 fair-share entries,
 `docs/trunk-link-layer.md` §6, §7, spec FR-002, FR-027, FR-028.
+
+---
+
+## 2026-12-23 — #1127: the round-robin regime has landed, so two implementation-status notes now read backwards
+
+**Context:** the red-team pass on PR #1482 (at `cdff468`) found that `docs/trunk-link-layer.md` §6's
+*Implementation status* paragraph still says host-core "implements the first regime only … the
+round-robin regime is document text the engine does not yet implement". At this head that is false:
+`core/core_engine.cpp`'s `status_poll_capacity()` and the Poll phase of `issue_next()` implement the
+second regime. The same stale fact appears twice more: `docs/THREAT-MODEL.md` §6 lists "the
+round-robin status-poll regime of trunk §6 (§4.4) — #1127" among controls "not yet implemented", and
+the 2026-12-20 #155 entry above ends "Host-core implements the first regime only; the rotation is
+tracked in #1127 and is a recorded divergence until it lands". The divergence rule 11 recorded has
+not disappeared — it has **inverted**: the documents now understate the engine instead of overstating
+it.
+
+**Why this entry and not an edit.** `docs/OPERATING-POLICY.md` §2 forbids an agent editing the
+specification, `protocol-l3.md` or `trunk-link-layer.md` "ever — these are human-ruling artefacts;
+propose changes via issue", and every commit that has ever touched `trunk-link-layer.md` or
+`THREAT-MODEL.md` is the maintainer's (`git log --format='%an' -- docs/THREAT-MODEL.md` → one
+commit, `Craig`). So the agent changed neither file, recorded the inversion here, where appending is
+permitted, and proposed the edits as an issue. This entry supersedes the 2026-12-20 #155 entry's
+"implements the first regime only" sentence as a statement of fact about the repository; it rules
+nothing and amends no document.
+
+**Proposed replacement for the last sentence of `docs/trunk-link-layer.md` §6** (a human's edit):
+
+> *Implementation status (CLAUDE.md rule 11):* host-core implements both regimes — at N ≤ P it
+> polls every enrolled backplane every superframe, above P the status polls rotate, P per
+> superframe, from a cursor that persists across superframes (#1127). The ⌈N / P⌉ window is
+> *demonstrated* at N = 4, 5, 8 and 15, at every window offset, by the `[rotation]` cases in
+> `tests/unit/test_core_scheduler.cpp`; it is not proved for every N, nor for every interleaving of
+> SUSPECT and `ERR_BUSY` back-off states. P itself is a nominal figure derived from this section's
+> own construction at the rate in use, not FR-027's measurement (2026-12-23 entry, item 1), and the
+> staleness bound assumes superframes do not overrun T_poll — which is assumed, not enforced, and
+> which a `BP_SLOT_MAP` answer from a backplane of more than 24 slots exceeds (same entry, item 1,
+> "Not covered").
+
+**Proposed edit to `docs/THREAT-MODEL.md` §6** (a human's edit): drop the bullet "the round-robin
+status-poll regime of trunk §6 (§4.4) — #1127;" — the regime is code at `cdff468`, so §4.4's
+"Bounded, not removed: trunk §6" is now a control the engine enforces, with the bound as stated
+above. The other four bullets are unaffected: #157, #158, #160, #161 and every backplane-side rule
+are still document text only.
+
+**Claim labels (CLAUDE.md rule 11).** That the engine implements the second regime is *demonstrated*
+by the `[rotation]` cases named above, which fail against `7cb2f0d` and pass at this head. That the
+two document sentences are false at this head follows by inspection of those two files at `cdff468` —
+a fact about the repository's current contents, not a property. Nothing in this entry changes any
+behaviour, test, threshold or bound.
+
+**Ruling:** pending — human (the two document edits). **Amends:** none. **Supersedes:** the
+2026-12-20 #155 entry's "Host-core implements the first regime only … a recorded divergence until it
+lands" sentence, as a fact; that entry's §6 ruling itself stands unchanged. **Related:** #1127,
+PR #1482, #155, #156, #110 F2(b), `docs/trunk-link-layer.md` §6, `docs/THREAT-MODEL.md` §6,
+`docs/OPERATING-POLICY.md` §2.
