@@ -2595,6 +2595,83 @@ TEST_CASE("#1127/trunk §7: a backplane inside its ERR_BUSY back-off consumes no
     CHECK(polls_of_in(polls, held, released, static_cast<uint32_t>(released + w)) >= 1u);
 }
 
+TEST_CASE("#1127/trunk §6+§7: at the 15-backplane maximum the hold a trunk §7 back-off puts on one "
+          "backplane adds at most one ceil(N/P) window to ITS OWN staleness and costs the other "
+          "fourteen no window of their own [scheduler][rotation]") {
+    // The composition trunk §6's staleness sentence does not state, and what the red-team pass on
+    // PR #1482 measured: "polled at least once every ⌈N / P⌉ superframes" governs a backplane
+    // while it is DUE. While trunk §7 holds one — an ERR_BUSY back-off here, the SUSPECT cadence in
+    // the case two above — the rotation passes it, so once it is due again it waits for its turn,
+    // and that wait is ADDED to the hold. The engine's guarantee is therefore "within ⌈N / P⌉
+    // superframes of becoming due", not "within ⌈N / P⌉ superframes, full stop"; §6's own §7
+    // cadences already exceed the latter at every N (kSuspectPollPeriod_us is 10 superframes
+    // against a bound of 1 at N <= P), which is why the sentence needs the exception recorded, with
+    // the amendment proposed, in docs/OPEN-QUESTIONS.md (2026-12-23, #1127 staleness entry).
+    // The case above asserts the same composition at N = 4, where the added tail is 2 superframes.
+    // This one asserts it at the 15-address maximum, where it is longest — w = 5, 10 ms — and
+    // where nothing else in this suite combines the maximum N with a held backplane.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = static_cast<uint8_t>(kBackplaneAddrs);
+    const size_t w = ceil_div(n, cap.p);
+    Rig rig;
+    bring_up_n(rig, n);
+    rig.run_superframes(2u * static_cast<uint32_t>(w));
+    // Stipulated through the record for the reason the N = 4 case above gives, and while the one
+    // outstanding transaction is addressed elsewhere — a non-busy answer from the held backplane
+    // would end the back-off at once (trunk §7).
+    const uint8_t held = bp_at(0);
+    rig.run_until([&] { return Bk::tx_addr(rig.engine()) != held; }, 4u);
+    const uint64_t until = rig.now_us() + 16u * omgp::TRUNK_T_poll_us;
+    Bk::backplane(rig.engine(), held).busy.backoff = true;
+    Bk::backplane(rig.engine(), held).busy.until_us = until;
+
+    const Span span = run_complete(rig, 44u);
+    const std::vector<PollLine> polls = polls_between(rig.transcript(), span.first, span.last);
+    uint32_t first_held = 0;
+    uint32_t last_held = 0;
+    uint32_t released = 0;
+    for (uint32_t sf = span.first; sf <= span.last; ++sf) {
+        REQUIRE_FALSE(rig.transcript().entries_in(sf).empty());
+        bool held_throughout = true;
+        for (size_t i = 0; i < rig.transcript().lines.size(); ++i) {
+            if (rig.transcript().lines[i].superframe == sf && rig.transcript().at_us[i] >= until) {
+                held_throughout = false;
+            }
+        }
+        INFO("superframe " << sf << (held_throughout ? " (held)" : " (released)"));
+        CHECK(polls_in(polls, sf) <= cap.p);
+        if (held_throughout) {
+            CHECK(polls_of_in(polls, held, sf, sf) == 0u);
+            first_held = first_held == 0u ? sf : first_held;
+            last_held = sf;
+        } else if (released == 0u) {
+            released = sf;
+        }
+    }
+    REQUIRE(first_held != 0u);
+    REQUIRE(released != 0u);
+    REQUIRE(released + w <= span.last);
+    INFO("held from " << first_held << " to " << last_held << ", released in " << released);
+    // Its own staleness: back in the rotation within ONE window of the hold ending — the tail the
+    // red-team pass measured, bounded here at the maximum N, not merely at N = 4.
+    CHECK(polls_of_in(polls, held, released, static_cast<uint32_t>(released + w)) >= 1u);
+    // And no further: the hold does not cost any of the other fourteen a window of its own. ⌈14/P⌉
+    // is also w, so every window of w superframes inside the hold still covers all fourteen. What
+    // this catches, by construction from the assertion: any superframe in which the scan stops at
+    // the held address instead of walking past it, and any cursor move that carries the rotation
+    // over a backplane that was due while a slot was still free. Not mutant-probed (CLAUDE.md
+    // rule 11) — tools/mutate.sh owns that, weekly.
+    REQUIRE(last_held - first_held + 1u >= w);
+    for (uint32_t o = first_held; o + w - 1u <= last_held; ++o) {
+        const uint32_t end = static_cast<uint32_t>(o + w - 1u);
+        for (size_t i = 1; i < n; ++i) {
+            INFO("backplane " << static_cast<unsigned>(bp_at(i)) << ", held window " << o << " to "
+                              << end);
+            CHECK(polls_of_in(polls, bp_at(i), o, end) >= 1u);
+        }
+    }
+}
+
 TEST_CASE("#1127/trunk §7: a declared bus fault issues no status poll and does not advance the "
           "rotation [scheduler][rotation]") {
     // contracts/core-cpp.md F3 obligation 1: no status polls while health_.bus_fault(). And the
