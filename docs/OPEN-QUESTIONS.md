@@ -8980,3 +8980,65 @@ entry left assumed, and quantifies — without editing — the CRC residual the 
 field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1343, #1327, #160,
 #110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §3.1 (the IDENTIFY response layout),
 §4, §4.1 (PARAM).
+
+---
+
+## 2026-12-23 — #1127: how host-core derives trunk §6's P, and four readings the round-robin needed
+
+**Context:** #1127 implements trunk §6's second status-poll regime (ruled 2026-12-20, the "#155 …
+trunk §6's poll regime is ruled" entry; spec 003 FR-002/FR-028/SC-003/SC-007 amended 2026-12-22 by
+PR #1360). The ruling and the amendment fix the behaviour; they do not say how P is computed, and
+#1127's enrichment comment asked for that to be ruled ((a) a status-poll-shaped figure, (b) a
+floor of 3, (c) a fixed P per rate). The maintainer released the issue on 2026-12-22 with "both
+blockers … cleared", and the issue body's Out-of-scope section allows a poll-specific figure "scoped
+to the poll-capacity calculation". The agent took (a) as the safe default. It is recorded here so
+the reading is visible and can be overruled. *Claim labels (CLAUDE.md rule 11):* each item says
+whether it is by construction or demonstrated, and by which test.
+
+1. **P derivation — (a), nominal, at the rate in use.** `status_poll_capacity()` in
+   `core/core_engine.cpp` computes trunk §6's own construction from generated symbols. A status poll
+   is an unstuffed GET_STATUS request frame, plus `T_turn_max`, plus the unstuffed response frame
+   (PAYLOAD_INFO `resp_max`), plus `T_gap`. A probe is an unstuffed PING frame, plus `T_resp`, plus
+   `T_gap`. P is the largest count with P polls and the probe ≤ `T_poll`. At `TRUNK_bit_rate` this
+   gives 480 µs, 380 µs and P = 3, *demonstrated* by `#1127/trunk §6: this suite's P oracle
+   reproduces the document's own figures` against a test-side oracle (`tests/support/
+   trunk6_capacity.hpp`). It is a NOMINAL figure, not FR-027's measurement: a P that moved with each
+   measured answer would make ⌈N / P⌉ a property of the traffic rather than of the scheduler.
+   FR-027's measured budget still governs demand traffic. The conservative seed in
+   `cost_estimate()` is untouched, as #1127 required. **Not covered:** a BP_SLOT_MAP answer longer
+   than GET_STATUS's 7-byte payload (a backplane of more than 24 slots) costs more than the figure,
+   so that superframe runs past the nominal mandatory time.
+2. **P is never below one.** At `TRUNK_bit_rate_fallback` the count is zero (§6: "a single status
+   poll already exceeds T_poll"). A superframe still carries one poll; otherwise no backplane is
+   polled at that rate. *Demonstrated* by the fallback-rate `[rotation]` case.
+3. **The fair-share floor scales with the rate.** `fair_share_us()` now divides by
+   min(enrolled, P) + 1, as #1127 asked. That alone still demotes every backplane at the fallback
+   rate (measured: 2470 / 2570 µs against a 1000 µs quotient), which #1127's rate-sensitivity
+   criterion forbids. So `kMinFairShareUs` (450, calibrated at the reference rate) is scaled by
+   byte_time(rate in use) / byte_time(`TRUNK_bit_rate`), giving 3870 µs at the fallback rate. This
+   answers the 2026-10-08 entry's open "should the share scale with the wire rate". At the reference
+   rate the floor no longer binds at any enrolment (the quotient bottoms out at 500 µs), *by
+   construction* while P = 3 there. The demotion algorithm itself (counter, threshold, #1322) is
+   untouched.
+4. **A SUSPECT backplane due for its trunk §7 poll takes a slot in that superframe.** #1127's
+   criterion says that, with N = 4 and one SUSPECT, "the three healthy backplanes are each polled
+   every superframe". Its regime-2 criterion and FR-002 as amended say "at most P per superframe".
+   Both cannot hold in the one superframe in ten where the SUSPECT poll is due, because that would
+   be four polls. The cap wins, since it is the ruled §6 rule. In that superframe one healthy
+   backplane slips one superframe, still inside its ⌈N / P⌉ window. In the other nine the SUSPECT
+   backplane takes no slot. *Demonstrated* by `#1127/trunk §7: a SUSPECT backplane takes a rotation
+   slot only in a superframe it is actually polled in`.
+5. **GET_STATUS / BP_SLOT_MAP alternate per backplane, seeded from parity.** A backplane's first
+   poll takes the superframe's parity, as before. Every later poll is the other opcode. A rig polled
+   every superframe therefore issues the same opcodes in the same superframes as before. A SUSPECT
+   backplane, previously polled on one parity for ever (10 superframes apart), now alternates.
+   *Demonstrated* at N = 4, 6, 15 by the alternation `[rotation]` case.
+
+**Recommendation:** ratify 1–5 as built, and record the P derivation in `specs/003-host-core-
+engine/data-model.md` §9 and `research.md` R-11 (Spec Kit artefacts, so a human's edit). If (b) or
+(c) is preferred instead, only `status_poll_capacity()` changes; the rotation does not.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none; item 3 answers the
+2026-10-08 fair-share entry's rate question without editing it. **Related:** #1127, #1360, #110
+F2(b)/F2(c), #1322, the 2026-12-20 #155 entry, the 2026-10-08 fair-share entries,
+`docs/trunk-link-layer.md` §6, §7, spec FR-002, FR-027, FR-028.
