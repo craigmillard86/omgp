@@ -8902,3 +8902,32 @@ are not demonstrated by a run recorded here.
 **Ruling:** human, 2026-12-22 (this entry is the record). **Amends:** none by itself; each item's
 amendments ride with the PR that implements it. **Supersedes:** none. **Related:** #1112, #1113,
 #1114, #1115, #1116, #1322, #1331, #1341, #1343, #1347, #1348.
+
+## 2026-12-23 — #1355 criterion 3 names `get_param()`; only `set_param()` captures the generation
+
+**Context:** #1355's acceptance criterion 3 reads "`set_param()`/`get_param()` record the target's
+current generation on the queued item". The implementation captures it in `set_param()` only
+(`core/core_engine.cpp:3250`); `get_param()` leaves `ParamOpItem::enrol_generation` at 0, and
+`core/core_types.hpp:643` documents the field "Set only". The Get arm was written first and then
+removed in `1474815`: nothing reads it, because a Get's outcome is a `ParamResult` naming a
+`ParamRequestId`, not a node (`report_param_dropped()` branches on `Kind::Get` into
+`pending_param_results_` before any `LifecycleEvent` is built, `core/core_engine.cpp:2795`), and
+the diff-scoped mutation gate flagged the write as untested dead code — no mutant of it could be
+killed, because no observable behaviour depends on it. The issue's own Get-arm criterion agrees:
+a Get result is delivered under its request id and is never suppressed. So criterion 3 is, as
+worded, literally unmet, by one clause, and the deviation is deliberate. Raised by review on
+PR #1455 at `e74053d` as a BLOCKING [LOW]; the reviewer explicitly did not ask for the dead write
+back. The 2026-12-22 ruling this story implements (item 12, `#1115 D (#1062)`) says only "a queued
+parameter report carries the enrolment generation" — it does not name either call site, so the
+ruling does not decide this.
+**Recommendation:** accept the deviation and read criterion 3's Get clause as satisfied by the Get
+arm's own criterion — pinned today by `tests/unit/test_core_params.cpp`, "#1355: a Get result is
+never suppressed — it names a request id, not a node — and its id is released". Do NOT restore a
+write nothing reads: by CLAUDE.md rule 5 it costs a byte of the 128-entry parameter ring for no
+behaviour, and by rule 8 it is code no test can pin. If a future story gives a Get outcome a
+node-named report, the capture belongs in that story, with the test that reads it.
+**Ruling:** pending — human, with PR #1455. (Amend criterion 3's wording, or rule the capture back
+in and name the test that would observe it.)
+**Amends:** none. **Supersedes:** none — it records a divergence from an issue's acceptance
+criteria, not from a ruling. **Related:** #1355, #1062, #1115, the 2026-12-22 f3-core rulings
+item 12, `specs/003-host-core-engine/data-model.md` §6.
