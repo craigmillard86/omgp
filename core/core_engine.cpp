@@ -2564,19 +2564,22 @@ void CoreEngine::finish_descriptor(DescriptorCacheEntry& entry) {
     // there is exactly one site that sets `complete` and exactly one admission rule.
     l3::DescriptorReport report{};
     if (l3::validate_descriptor(entry.blob, entry.len, report) != l3::Status::Ok) {
-        reject_descriptor(entry, AdmissionStatus::FailsValidation);
+        // #1331: the report travels with the verdict, so the rejection says WHY.
+        reject_descriptor(entry, AdmissionStatus::FailsValidation, report);
         return;
     }
     const AdmissionStatus verdict = admit_descriptor(entry.blob, entry.len);
     if (verdict != AdmissionStatus::Ok) {
-        reject_descriptor(entry, verdict);
+        // No validator detail on a referential-integrity verdict (#1331): the blob passed it.
+        reject_descriptor(entry, verdict, l3::DescriptorReport{});
         return;
     }
     entry.complete = true;
     attach_descriptor(entry);
 }
 
-void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict) {
+void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
+                                   const l3::DescriptorReport& detail) {
     // Every node waiting on this entry (on_identify()'s shared-read path) is served the same bytes
     // under the same key, so every one of them is rejected — the same set attach_descriptor()
     // would have marked Discovered. Not a trunk §7 health state (ruling 2026-12-20, #1136): link
@@ -2600,6 +2603,10 @@ void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus 
         ev.kind = LifecycleKind::NodeDescriptorRejected;
         ev.node_id = id;
         ev.rejected_status = verdict;
+        // Every co-keyed waiter is told the same reason (#1331).
+        ev.rejected_l3_status = detail.status;
+        ev.rejected_record_type = detail.type;
+        ev.rejected_offset = detail.offset;
         // The state is set whether or not the report is accepted (§8a drop-newest), as for
         // DescriptorUnreadable: the defence must not depend on the application having room.
         (void)enqueue_lifecycle(ev);
