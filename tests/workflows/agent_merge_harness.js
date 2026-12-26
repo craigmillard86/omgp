@@ -268,6 +268,19 @@ const said = (w, re) => w.log.some(l => re.test(l));
   }
   w = oqPR([oq('@@\n+## 2026-12-26 — a question\n+**Ruling:** PENDING — human\n+\n+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n')]);
   await run(w);
+  const answers = '+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n';
+  let v = oqPR([oq('@@ -10,2 +10,4 @@\n' + answers + '@@ -90,2 +92,3 @@\n text\n+**Ruling:** PENDING — human\n')]);
+  await run(v);
+  check('a PENDING line in another hunk does not cover for an entry', !mergedIt(v) && said(v, /Maintainer answers/));
+  v = oqPR([oq('@@\n+## Open questions\n+1. **#1425 — as recommended.**\n')]);
+  await run(v);
+  check('only the title may be headed "Open questions" without PENDING', !mergedIt(v) && said(v, /PENDING/));
+  v = oqPR([oq('@@\n+## 2026-12-26 — a question\n+\n+### Evidence\n+text\n+\n+**Ruling:** PENDING — human\n')]);
+  await run(v);
+  check('a PENDING entry may use sub-headings', mergedIt(v));
+  v = oqPR([oq('@@\n ## 2026-12-26 — an existing entry\n+### Maintainer answers\n+1. **#1425 — as recommended.**\n')]);
+  await run(v);
+  check('a sub-heading added under an existing entry needs its own PENDING', !mergedIt(v) && said(v, /PENDING/));
   check('one PENDING entry does not cover for the next entry', !mergedIt(w) && said(w, /Maintainer answers/));
 
   w = oqPR([oq('@@ -1,2 +1,4 @@\n ## 2026-12-23 — Maintainer rulings on the review follow-ups\n+\n+## 2026-12-24 — a question\n+\n+**Ruling:** PENDING — human\n')]);
