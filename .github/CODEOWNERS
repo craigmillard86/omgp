@@ -39,8 +39,9 @@
 # Branch protection now matches the written policy instead of silently overriding it.
 #
 # The ruling RECORD is still gated, mechanically rather than by ownership: agent-merge refuses
-# any PR whose OPEN-QUESTIONS diff records a decision (a `**Ruling:**` line that is not PENDING)
-# or removes a line from the append-only history. Cases in tests/workflows/agent_merge_harness.js.
+# any PR whose OPEN-QUESTIONS diff records a decision (a `**Ruling:**` line that is not PENDING),
+# adds an entry headed as a ruling or without a PENDING ruling line of its own (#1463), or removes
+# a line from the append-only history. Cases in tests/workflows/agent_merge_harness.js.
 
 # Tier 2 — toolchain pinning & pipeline definition
 /IDF_VERSION                    @craigmillard86

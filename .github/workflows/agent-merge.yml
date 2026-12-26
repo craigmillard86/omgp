@@ -211,8 +211,8 @@ jobs:
                 // ruling field of its own. An entry without one is the maintainer's to merge.
                 const entries = [];
                 for (const l of lines) {
-                  if (/^[+ ] {0,3}##?\s(?!Open questions$)/i.test(l)) entries.push({head: l, pending: false});
-                  else if (entries.length && l.startsWith('+') && /^Ruling(?:\s*\([^)]*\))?\s*:\s*PENDING\b/i.test(bare(l))) entries[entries.length - 1].pending = true;
+                  if (/^[+ ] {0,3}#{1,6}\s(?!Open questions$)/i.test(l)) entries.push({head: l, pending: false});
+                  else if (entries.length && l.startsWith('+') && /^(?:Ruling|Decision|Resolution)(?:\s*\([^)]*\))?\s*:\s*PENDING\b/i.test(bare(l))) entries[entries.length - 1].pending = true;
                 }
                 const undecided = entries.find(e => e.head.startsWith('+') && !e.pending);
                 if (undecided) { held = `adds an entry to docs/OPEN-QUESTIONS.md with no PENDING ruling (${undecided.head.slice(1).trim().slice(0, 60)}) — only an open question may merge autonomously`; break; }
