@@ -9850,3 +9850,54 @@ answer used to erase them (read from `account_overrun()`, not demonstrated by a 
 `data-model.md` §9 amendments item 14 authorises ride with this entry's PR. **Supersedes:** none.
 **Related:** #1322, #699, PR #1297, item 14 of the 2026-12-22 f3-core rulings, the 2026-10-08
 entries named above, spec FR-028, SC-007, R-11.
+
+---
+
+## 2026-12-26 — #1240: a node that answers nothing but undecodable frames is bounded; the residue of the three 2026-12-21 #157 entries is answered
+
+**Context.** Three 2026-12-21 entries end on the same open point: "#157, red team round 1 on PR
+#1228 ...", "#157, red team round 2 on PR #1228 ..." and "Maintainer ruling: an unreadable answer is
+neither a valid response nor a failed transaction for trunk §7 (option (a))". Under option (a) a node
+that answers *nothing but* unreadable frames is never declared SUSPECT, and bounding it needed a human
+amendment to §7.
+
+**The ruling, already made.** The maintainer ruled on #1240 (2026-12-21) and amended
+`docs/trunk-link-layer.md` §7 (2026-12-22, PR #1365). The bullet, quoted:
+
+> **Undecodable answers** *(Amended 2026-12-22, maintainer ruling, #1240)*: an answer from which no
+> L3 message can be read is neither a valid response nor, by itself, a failed transaction. However,
+> `link_trunk.suspect_after_failures` (3) such answers from the same node in a row, with no readable
+> answer between them, count as **one** failed transaction, so a node that answers nothing but
+> undecodable frames reaches SUSPECT and then OFFLINE like a silent one.
+
+Option (a) stands for any run shorter than three. The class of undecodable answers is the round-2
+entry's, unchanged.
+
+**How it was read where the bullet is silent.** An `ERR_BUSY` is a readable answer and restarts the
+run. A timeout, a CRC failure and an answer the §5 receiver rule discards do not: none of them is a
+readable answer the host accepted, and each is already its own failed transaction.
+
+**One consequence for bridged answers.** Until now a *bridged* undecodable answer was reported to
+`link::HealthTracker` as a success of the backplane's. That defeats the bullet: each one reset the
+failures the backplane's own runs had earned, so a backplane garbling everything while one of its
+slots was still being asked to IDENTIFY stayed ENROLLED. It is now reported neither way, which is what
+§7 ("neither a valid response nor ...") and the 2026-12-21 ruling ("nor scores the node either way")
+say of the class. It is still never *charged* to the backplane.
+
+**Not covered.** A *module* that answers nothing but undecodable frames behind a healthy bridge is
+still unbounded (`Inconclusive`): #1521. Whether the divisor deserves its own YAML symbol is #1368;
+until then, retuning `suspect_after_failures` also retunes the run length.
+
+**Claim labels (CLAUDE.md rule 11).** SUSPECT on the 9th answer and not the 8th, OFFLINE at the dwell
+and not one microsecond earlier, one failure per run, the resets, and the bridged consequence are each
+**demonstrated by** a `#1240` case in `tests/unit/test_core_busy_budget.cpp`; one drives the real
+scheduler and `link::Master`. That no file under `link/` changed is **by construction** of the diff.
+The rig-level outcome in `tests/scenarios/f01f-undecodable-forever.yaml` is **not demonstrated**: that
+file is lint-only until F4's runner exists. The gap in #1521 is **assumed**, from reading
+`classify_module_answer()`.
+
+**Ruling:** human, 2026-12-21 on #1240 and 2026-12-22 in trunk §7, for the rule itself; the two
+readings above are the implementation's, open to correction in review. **Amends:** none.
+**Supersedes:** the "still open" paragraphs of the three 2026-12-21 entries named above, whose text
+otherwise stands. **Related:** #1240, #157, #1132, #1368, #1521, PR #1228, PR #1365,
+`docs/trunk-link-layer.md` §5/§6/§7/§8, `specs/003-host-core-engine/data-model.md` §3.

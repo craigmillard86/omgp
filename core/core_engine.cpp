@@ -1850,17 +1850,33 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         decoded = payload.data != nullptr && payload.len >= 1u;
         is_busy = decoded && payload.data[0] == ERR_BUSY;
     }
+    BusyState* s = busy_state(tx_node_);
     if (!decoded) {
         // Red team round 1 on #1228: taking the reset branch here wiped every count, the interval
         // and the back-off, so one unreadable frame per budget window made §7's persistent-busy
-        // bound unreachable — never backed off, never SUSPECT, never OFFLINE.
-        // Nothing is touched instead, and complete_request() scores it as neither. §7 defines
-        // "valid response" nowhere and its failed-transaction list is closed, so this reading is
-        // recorded in docs/OPEN-QUESTIONS.md 2026-12-21 (option (a), ruling pending, taken as the
-        // safe default: it only narrows what counts as recovery evidence).
-        return BusyVerdict::Undecodable;
+        // bound unreachable — never backed off, never SUSPECT, never OFFLINE. No busy field is
+        // touched instead (ruling 2026-12-21, option (a)).
+        //
+        // trunk §7 "Undecodable answers" (amended 2026-12-22, #1240): by itself it is neither a
+        // valid response nor a failed transaction, but TRUNK_suspect_after_failures of them in a
+        // row are ONE failed transaction. The run then starts again, so a node that answers
+        // nothing else fails once per run, not once per answer. Counted here because this is where
+        // answers are read; link::HealthTracker gets a boolean and never a payload (ruling
+        // 2026-12-20). An answer that never gets here — a timeout, a CRC failure, one
+        // screen_response() discarded — leaves the run as it was, by construction.
+        if (s == nullptr) {
+            // No record to count a run in, so no change to how it was scored before #1240. Not a
+            // state begin_request() leaves today: it names the trunk address or an in-use module,
+            // and nothing releases a module while its request is outstanding (a control on the
+            // current call sites, not a guarantee).
+            return BusyVerdict::Untracked;
+        }
+        if (++s->undecodable_run < TRUNK_suspect_after_failures) {
+            return BusyVerdict::Undecodable;
+        }
+        s->undecodable_run = 0;
+        return BusyVerdict::UndecodableRun;
     }
-    BusyState* s = busy_state(tx_node_);
     if (s == nullptr) {
         return is_busy ? BusyVerdict::Untracked : BusyVerdict::NotBusy;
     }
@@ -1874,6 +1890,9 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         }
         return BusyVerdict::NotBusy;
     }
+    // trunk §7 (#1240): a busy is a readable answer, so it ends an undecodable run — and only
+    // that. (The branch above ends it with the rest of the state.)
+    s->undecodable_run = 0;
     // Ruling 2026-12-21 (#157, #1149): "the same request" is the same opcode and payload to
     // this node, whatever its seq. A different request keeps its own count; when every slot is
     // in use the lowest count gives way, so the request that keeps being refused keeps its count.
@@ -1995,21 +2014,29 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // answering correctly for a module it could not reach (trunk §8), so the backplane stays
     // answered and the module is charged below. trunk §7: an exhausted budget is ONE failed
     // transaction; a busy after an exhaustion is not a valid response (ruling 2026-12-20, #1132),
-    // so it is reported as neither — the SUSPECT dwell runs on. An answer that does not DECODE is
-    // reported as neither for the same reason and by the same two clauses of §7: it is not one of
-    // the failed transactions §7 lists (a timeout, a CRC failure, an exhausted budget), and it is
-    // not the "valid response" §6 enrols on and §7's 1 s dwell waits for. Scoring it a success was
-    // the other half of the evasion the red team found on #1228 — it reset the tracker's failure
-    // run, so the exhaustions either side of it were never consecutive. Only for an OWN-BEHALF
-    // answer: a bridged one is the backplane answering for its slot, and what the slot's payload
-    // says about the backplane's own health is nothing (classify_module_answer() charges the
-    // module Inconclusive for it).
+    // so it is reported as neither — the SUSPECT dwell runs on.
+    //
+    // An answer that does not DECODE is reported as neither too: §7 ("Undecodable answers",
+    // amended 2026-12-22, #1240) says it is neither a valid response, which §6 enrols on and §7's
+    // 1 s dwell waits for, nor by itself a failed transaction. Scoring it a success was the other
+    // half of the evasion the red team found on #1228 — it reset the tracker's failure run, so the
+    // failures either side of it were never consecutive. The one that completes a run IS a failed
+    // transaction, charged once and, like an exhaustion, only for the address's OWN answers: a
+    // run a module's slot produced is no failure of the bridge's.
+    //
+    // A BRIDGED undecodable answer is not a success of the bridge's either, unlike a bridged busy
+    // (a readable answer, which trunk §8 tells the bridge to give). Credited as one, it reset the
+    // failures the bridge's own runs had earned, so a backplane garbling everything while one of
+    // its slots was still being asked to IDENTIFY never left ENROLLED — demonstrated by the
+    // "identifying" half of `#1240 ...: through the real scheduler and link::Master ...`, which
+    // fails if `undecodable` below is conditioned on own_behalf. A healthy bridge in front of a
+    // garbling module loses nothing: its own polls are readable and score it.
     const bool own_behalf = tx_node_ == tx_addr_;
-    const bool neither_way =
-        busy == BusyVerdict::AfterExhaustion || busy == BusyVerdict::Undecodable;
-    if (own_behalf && busy == BusyVerdict::Exhausted) {
+    const bool undecodable =
+        busy == BusyVerdict::Undecodable || busy == BusyVerdict::UndecodableRun;
+    if (own_behalf && (busy == BusyVerdict::Exhausted || busy == BusyVerdict::UndecodableRun)) {
         health_.on_result(tx_addr_, false, now_us);
-    } else if (!(own_behalf && neither_way)) {
+    } else if (!undecodable && !(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
         health_.on_result(tx_addr_, answered, now_us);
     }
 

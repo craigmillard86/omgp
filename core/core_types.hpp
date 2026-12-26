@@ -241,7 +241,16 @@ struct BusyState {
     bool exhausted = false; // a budget was exhausted since the last valid non-busy answer
     uint32_t interval_us = 0;
     uint64_t until_us = 0; // while backoff: no host-initiated request to this node before this
+    // trunk §7 "Undecodable answers" (amended 2026-12-22, #1240): consecutive answers from this
+    // node of which no L3 message can be read, with no readable answer between them. Reset by any
+    // readable answer, ERR_BUSY included, and on reaching TRUNK_suspect_after_failures, which is
+    // one failed transaction. Not by a timeout or a CRC failure: those are not answers.
+    uint8_t undecodable_run = 0;
 };
+static_assert(TRUNK_suspect_after_failures > 0 && TRUNK_suspect_after_failures <= UINT8_MAX,
+              "BusyState::undecodable_run is uint8_t and is compared with "
+              "TRUNK_suspect_after_failures: past UINT8_MAX it would wrap and never reach it "
+              "(trunk §7, #1240)");
 
 // --- §3 Node record (module) ---------------------------------------------------------------
 

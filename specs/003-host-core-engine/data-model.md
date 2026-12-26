@@ -133,16 +133,28 @@ struct BusyState {
     bool exhausted = false;   // a budget was spent and no valid answer has come since
     uint32_t interval_us = 0; // TRUNK_busy_backoff_base_ms, doubling, capped at the ceiling
     uint64_t until_us = 0;    // back-off holds while now < until_us
+    uint8_t undecodable_run = 0; // consecutive undecodable answers (amended 2026-12-26, #1240);
+                                 // one failed transaction at TRUNK_suspect_after_failures
 };
 ```
 
 Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21). *Valid*
 means an L3 message can be made of the answer at all: a buffer shorter than a header, a
 `payload_len` that does not match the frame, or an `OP_ERROR` with no body to hold an error code
-resets nothing and ends no back-off, and is scored as neither a valid response nor a failed
-transaction for health — trunk §6/§7 key recovery on a "valid response" and §7's failed-transaction
-list is closed (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21, option (a), ruling
-pending).
+resets no busy count and ends no back-off, and by itself is scored as neither a valid response nor a
+failed transaction for health (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21,
+option (a), ruled the same day).
+
+A **run** of them is bounded (trunk §7 "Undecodable answers", amended 2026-12-22, #1240). Each one
+advances `undecodable_run`; at `TRUNK_suspect_after_failures` the run is **one** failed transaction
+and starts again from 0, so a backplane that answers nothing else is SUSPECT on its 9th answer (3
+runs of 3) and OFFLINE `TRUNK_offline_after_suspect_ms` later. The run is reset by any answer an L3
+message can be read from: a valid non-busy one, with the rest of the state, and an `ERR_BUSY`, which
+resets the run and nothing else. A timeout or a CRC failure is not an answer and does not reset it;
+it is charged as its own failed transaction, as before. The charge reaches `link::HealthTracker`
+only for a backplane's own requests, as an exhausted busy budget's does. A **bridged** undecodable
+answer charges the backplane nothing and is not a valid response of the backplane's either; what it
+says about the module is unchanged (`Inconclusive`).
 
 Narrower than "the codecs accept it", deliberately (red team round 2; the second 2026-12-21 entry).
 `l3::decode_error_resp()` is closed over the generated `ERROR_CODES` table and caps the detail at
