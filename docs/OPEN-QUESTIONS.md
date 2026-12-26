@@ -9086,27 +9086,67 @@ particular the 2026-12-22 "#1343 CONFIRMED" entry's partial ruling stands. **Rel
 
 ---
 
+## 2026-12-23 — #1355 criterion 3 names `get_param()`; only `set_param()` captures the generation
+
+**Context:** #1355's acceptance criterion 3 reads "`set_param()`/`get_param()` record the target's
+current generation on the queued item". The implementation captures it in `set_param()` only
+(`core/core_engine.cpp:3250`); `get_param()` leaves `ParamOpItem::enrol_generation` at 0, and
+`core/core_types.hpp:643` documents the field "Set only". The Get arm was written first and then
+removed in `1474815`: nothing reads it, because a Get's outcome is a `ParamResult` naming a
+`ParamRequestId`, not a node (`report_param_dropped()` branches on `Kind::Get` into
+`pending_param_results_` before any `LifecycleEvent` is built, `core/core_engine.cpp:2795`), and
+the diff-scoped mutation gate flagged the write as untested dead code — no mutant of it could be
+killed, because no observable behaviour depends on it. The issue's own Get-arm criterion agrees:
+a Get result is delivered under its request id and is never suppressed. So criterion 3 is, as
+worded, literally unmet, by one clause, and the deviation is deliberate. Raised by review on
+PR #1455 at `e74053d` as a BLOCKING [LOW]; the reviewer explicitly did not ask for the dead write
+back. The 2026-12-22 ruling this story implements (item 12, `#1115 D (#1062)`) says only "a queued
+parameter report carries the enrolment generation" — it does not name either call site, so the
+ruling does not decide this.
+**Recommendation:** accept the deviation and read criterion 3's Get clause as satisfied by the Get
+arm's own criterion — pinned today by `tests/unit/test_core_params.cpp`, "#1355: a Get result is
+never suppressed — it names a request id, not a node — and its id is released". Do NOT restore a
+write nothing reads: by CLAUDE.md rule 5 it costs a byte of the 128-entry parameter ring for no
+behaviour, and by rule 8 it is code no test can pin. If a future story gives a Get outcome a
+node-named report, the capture belongs in that story, with the test that reads it.
+**Ruling:** pending — human, with PR #1455. (Amend criterion 3's wording, or rule the capture back
+in and name the test that would observe it.)
+**Amends:** none. **Supersedes:** none — it records a divergence from an issue's acceptance
+criteria, not from a ruling. **Related:** #1355, #1062, #1115, the 2026-12-22 f3-core rulings
+item 12, `specs/003-host-core-engine/data-model.md` §6.
+
+---
+
 ## 2026-12-26 — #1426: a slow test binary is mutated in shards; an attestation has a time budget
 
 **Context:** Mull runs each unmutated test binary once under `tools/mutate.cfg`'s `timeout_ms`
 (20 s, T3). `test_core_events`, `test_core_lifecycle` and `test_core_scheduler` outgrew that on CI,
-so `deep-verify-mutate` went red on PRs #1374 and #1482 with no finding. On #1371, a test-only diff,
-the attestation ran until the job's 45-minute limit cancelled it.
+so `deep-verify-mutate` went red on PRs #1374 and #1482 for want of a report. On #1371, a test-only
+diff, the attestation ran until the job's 45-minute limit cancelled it.
 
 **What was built:** `tools/mutate.sh` runs a binary measured above an eighth of `timeout_ms` as
 several Catch2 shards, in declaration order, each with its own warmup and report. `timeout_ms` is
 unchanged. Item 8 of the 2026-12-23 "Maintainer rulings on the review follow-ups" entry is
 implemented: an attestation runs only the changed test binaries.
 
-**One addition the ruling did not name:** an attestation starts no new shard after 20 minutes
-(`OMGP_MUTATE_ATTEST_BUDGET_S`) and prints what it did not run. The cap alone may not fit the job:
-on #1371 the changed binary ran first and had printed no result line when the job was cancelled. An
-attestation never gates, so this can leave its trend figures incomplete; it cannot turn a gating run
-green, because a gating run does not read the budget (**by construction**).
+**Two things the ruling did not decide.** (1) The shards also apply to a GATING run. Item 8 rejected
+splitting the slow binaries as the only fix and decided attest mode alone, but #1374 and #1482 are
+gating runs. A gating run executes every shard of a binary before it may stop. (2) An attestation
+has 20 minutes (`OMGP_MUTATE_ATTEST_BUDGET_S`): no shard starts after that, one still running is
+ended, and the run prints what it did not run and which directories it did not attest. An
+attestation never gates on a finding, so running out of time leaves its trend figures incomplete and
+the check green. It cannot turn a gating run green, because a gating run does not read the budget
+(**by construction**). On #1371 the third of ten shards alone ran for 34 minutes until the job was
+cancelled, so attesting `core/` whole will usually be partial.
 
 **Claim labels:** shards cover every case, stop at one per case and fail when one cannot run:
 **demonstrated by** the `test_mutate_*shard*` cases in `tools/refimpl/test_tooling.py`, with the
 runner shimmed. That the three binaries fit on CI is **not demonstrated** until #1374 and #1482 run.
+
+**Ruling:** PENDING for both: shards on the gating path, and the time budget. **Amends:** none.
+**Supersedes:** none. **Related:** #1426, #146, #1371, #1374, #1482.
+
+---
 
 **Ruling:** PENDING for the time budget. **Amends:** none. **Supersedes:** none.
 **Related:** #1426, #146, #1371, #1374, #1482.
