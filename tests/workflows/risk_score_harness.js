@@ -83,7 +83,7 @@ const tierOf = w => (w.applied.find(l => /^risk:t[0-3]$/.test(l)) || '').replace
   check('a Spec Kit data-model.md is not escalated', tierOf(w) === '0');
 
   // #1499: a skill or .claude/settings.json tells an agent what to do, as CLAUDE.md does.
-  for (const p of ['.claude/skills/speckit-plan/SKILL.md', '.claude/settings.json', 'tools/.claude/skills/x/SKILL.md', 'sim/CLAUDE.md']) {
+  for (const p of ['.claude/skills/speckit-plan/SKILL.md', '.claude/settings.json', 'CLAUDE.md', 'tools/.claude/skills/x/SKILL.md', 'sim/CLAUDE.md']) {
     w = world([F(p, 4, 0)]);                                                    await run(w);
     check(`${p} -> T3`, tierOf(w) === '3');
   }

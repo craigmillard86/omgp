@@ -256,10 +256,15 @@ const said = (w, re) => w.log.some(l => re.test(l));
   // Round 1 on #1516: a guard on heading words is evaded by a synonym, so the entry must say PENDING.
   for (const h of ['## 2026-12-26: Maintainer rulings on the follow-ups', '## 2026-12-26 — Maintainer decisions on the follow-ups',
                    '## 2026-09-11 — Decision: the clause is dropped', '## 2026-12-26 — #1111 follow-ups: rulings (index entry)',
-                   '## 2026-12-26 — T039 (#710): RATIFIED — the floor', '   ## 2026-12-26 — Owner rulings', '## 2026-12-26 — Maintainer answers']) {
+                   '## 2026-12-26 — T039 (#710): RATIFIED — the floor', '   ## 2026-12-26 — Owner rulings', '### 2026-12-26 — Maintainer decisions on the follow-ups', '###### 2026-12-26 — Maintainer decisions', '## 2026-12-26 — Maintainer answers']) {
     w = oqPR([oq('@@\n+' + h + '\n+\n+1. **#1425 — as recommended.** Record-only.\n')]);
     await run(w);
     check(`an added entry with no PENDING ruling (${h.trim().slice(0, 48)}) is held`, !mergedIt(w) && said(w, /PENDING/));
+  }
+  for (const [h, f] of [['#', 'Ruling'], ['###', 'Ruling'], ['##', 'Decision'], ['##', 'Resolution']]) {
+    w = oqPR([oq(`@@\n+${h} 2026-12-26 — a question\n+\n+**${f}:** PENDING — human\n`)]);
+    await run(w);
+    check(`an added ${h} entry with "${f}: PENDING" still merges`, mergedIt(w));
   }
   w = oqPR([oq('@@\n+## 2026-12-26 — a question\n+**Ruling:** PENDING — human\n+\n+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n')]);
   await run(w);
