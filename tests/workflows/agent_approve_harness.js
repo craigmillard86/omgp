@@ -192,9 +192,10 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
   w = world({comments: [clean('review')], files: ['pipeline.sh']});
   await approve(w, {tier: 'risk:t1'});
   check('a root-file CODEOWNERS pattern (/pipeline.sh) -> not approved', !approved(w));
-  w = world({comments: [clean('review')], files: ['link/frame.cpp', 'tools/refimpl/omgp_link.py', 'specs/002-trunk-link-layer/spec.md']});
+  w = world({comments: [clean('review')], files: ['link/frame.cpp', 'tools/refimpl/omgp_link.py']});
   await approve(w, {tier: 'risk:t2', max: '2'});
-  check('unowned paths only (link/, tools/refimpl/, specs spec.md) -> refused only by other gates, not this one; T2 without red-team verdict stays refused', !approved(w));
+  check('unowned paths only (link/, tools/refimpl/) at T2 without a red-team verdict -> refused, and not by the CODEOWNERS gate',
+        !approved(w) && !w.log.some(l => /CODEOWNERS/.test(l)));
   w = world({comments: [clean('review'), clean('red-team')], files: ['link/frame.cpp', 'tools/refimpl/omgp_link.py']});
   await approve(w, {tier: 'risk:t2'});
   check('unowned paths with both verdicts clean -> approved', approved(w));

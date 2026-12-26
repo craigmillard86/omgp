@@ -70,6 +70,13 @@ const tierOf = w => (w.applied.find(l => /^risk:t[0-3]$/.test(l)) || '').replace
   check('a Spec Kit spec.md -> T3', tierOf(w) === '3');
   w = world([F('specs/003-host-core-engine/contracts/core-cpp.md', 4, 0)]);     await run(w);
   check('a Spec Kit contract -> T3', tierOf(w) === '3');
+  // Any depth, as the CODEOWNERS patterns are.
+  for (const p of ['specs/003-host-core-engine/sub/spec.md', 'specs/003-host-core-engine/sub/contracts/core-cpp.md', 'specs/spec.md']) {
+    w = world([F(p, 4, 0)]);                                                    await run(w);
+    check(`${p} -> T3`, tierOf(w) === '3');
+  }
+  w = world([F('specs/003-host-core-engine/my-spec.md', 4, 0)]);                await run(w);
+  check('a file merely ending in spec.md is not escalated', tierOf(w) === '0');
   w = world([F('specs/003-host-core-engine/tasks.md', 4, 0)]);                  await run(w);
   check('a Spec Kit tasks.md is not escalated', tierOf(w) === '0');
   w = world([F('specs/003-host-core-engine/data-model.md', 4, 0)]);             await run(w);
