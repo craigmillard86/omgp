@@ -680,6 +680,11 @@ const during = '2026-09-12T10:00:30Z';
   check('model: no execution file -> fails, since the model is unknown', /unknown/.test(model(null)));
   check('model: another model did most of the output -> fails', /most/.test(model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 0}, 'claude-opus-5-5': {outputTokens: 180000}}})));
   check('model: the pin did most of the output -> passes', model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 900}, 'claude-haiku-5-5': {outputTokens: 40}}}) === undefined);
+  // Counts that are present but unusable are not evidence that the pin did the work.
+  for (const bad of [{outputTokens: '180000 tokens'}, {outputTokens: -1}, null])
+    check(`model: an unusable count for another model (${JSON.stringify(bad)}) -> fails, without crashing`,
+          /unusable/.test(model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 5}, 'claude-opus-5-5': bad}})));
+  check('model: an empty modelUsage -> fails', /no model/.test(model({num_turns: 3, modelUsage: {}})));
   // The execution file is a message array in practice; the LAST record carries the totals.
   check('model: an array is judged by its last record', model([{modelUsage: {[PIN]: {}}}, {num_turns: 3, modelUsage: {'claude-opus-5-5': {}}}]) !== undefined
         && model([{modelUsage: {'claude-opus-5-5': {}}}, {num_turns: 3, modelUsage: {[PIN]: {}}}]) === undefined);

@@ -291,8 +291,10 @@ def test_every_agent_loop_runs_on_opus():
 
 
 def test_the_implement_loop_checks_the_model_it_ran_on():
-    """#1505: an exact pin says what was asked for, not what ran. One step judges each
-    pass's own execution file against the pinned id, and both run after finalize so that a mismatch
+    """#1505: an exact pin says what was asked for, not what ran. The action writes every
+    pass to ONE fixed path, so each pass is judged before the next can overwrite it, and the
+    first pass's file is removed before the retry. finalize is always() and reads only detect's
+    outputs so that a mismatch
     can never keep a claim from being released."""
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "agent-dispatch.yml").read_text())
     steps = wf["jobs"]["implement"]["steps"]
@@ -307,7 +309,13 @@ def test_the_implement_loop_checks_the_model_it_ran_on():
     assert retry["env"]["PINNED"] == step["env"]["PINNED"]
     for s in (step, retry):
         assert "checkModel" in s["with"]["script"]
-        assert steps.index(s) > ids.index("finalize")
+    order = [ids.index(i) for i in ("agent", "detect", "model", "agent_retry", "detect_retry", "model_retry", "finalize")]
+    assert order == sorted(order), order
+    between = steps[ids.index("model") + 1:ids.index("agent_retry")]
+    settle = [s for s in between if s.get("if") == steps[ids.index("agent_retry")]["if"]]
+    assert len(settle) == 1 and 'rm -f "$EXEC_FILE"' in settle[0]["run"]
+    assert settle[0]["env"]["EXEC_FILE"] == step["env"]["EXEC_FILE"]
+    assert str(steps[ids.index("finalize")]["if"]) == "always()"
 
 
 # --- agent PR approval below T3 (ruling 2026-08-31) --------------------------------------------
