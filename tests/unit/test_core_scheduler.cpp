@@ -482,6 +482,40 @@ size_t backplane_demotions(const Recorder& recorder) {
     return n;
 }
 
+// Runs until this backplane's next GET_STATUS has CONCLUDED and reports whether it measured over
+// the fair share — one FR-028 charge event of the backplane arm (its GET_STATUS and nothing else,
+// core_engine.cpp's account_overrun()). Read from the transcript and the measured duration, never
+// from the engine's own overrun counter or demotion state, so the cases below judge the engine
+// against outcomes it did not supply. trunk §3 allows one outstanding transaction, so the next
+// transcript line existing means this one is over; and the duration still belongs to it, because
+// that next transaction has only just been issued.
+bool next_status_charge(Rig& rig, uint8_t bp) {
+    size_t i = rig.transcript().lines.size();
+    rig.run_until(
+        [&] {
+            const std::vector<TranscriptEntry>& lines = rig.transcript().lines;
+            while (i < lines.size() && !(lines[i].opcode == omgp::OP_GET_STATUS &&
+                                         lines[i].dst == bp && lines[i].node_id == bp)) {
+                ++i;
+            }
+            return i + 1u < lines.size();
+        },
+        6u);
+    return Bk::backplane(rig.engine(), bp).last_measured_duration_us >
+           Bk::fair_share_us(rig.engine());
+}
+
+// The windowed rule restated as a test-side model (OPEN-QUESTIONS 2026-12-22, item 14): how many
+// of the last `window` charge outcomes were over share. Charges before the first recorded one were
+// honest, which each case establishes before it starts recording.
+size_t over_in_last(const std::vector<bool>& charges, size_t window) {
+    size_t n = 0;
+    for (size_t k = 0; k < window && k < charges.size(); ++k) {
+        n += charges[charges.size() - 1u - k] ? 1u : 0u;
+    }
+    return n;
+}
+
 } // namespace
 
 TEST_CASE("AS1/SC-003/FR-002: a 40-operation parameter burst never delays a superframe's status "
@@ -1270,27 +1304,185 @@ TEST_CASE("FR-010: a parameter operation whose node leaves Discovered is dropped
     CHECK(rig.transcript().count(omgp::OP_SET_PARAM) == sets_before); // dropped, not issued
 }
 
-TEST_CASE("FR-028: the overrun counter is CONSECUTIVE — an intermittent overrun never demotes "
+TEST_CASE("FR-028: the overrun count is WINDOWED — an alternating overrun demotes "
           "[scheduler][us2]") {
-    // What "consistently exceed their fair share" means, and the one thing a counter that never
-    // reset would get wrong: a backplane that alternates expensive and honest answers is never
-    // demoted, however long it runs.
+    // What "consistently exceed their fair share" means, as ruled 2026-12-22
+    // (docs/OPEN-QUESTIONS.md, "Maintainer rulings on the f3-core backlog", item 14): "demotion on
+    // a windowed count (N overruns within the last M superframes)". This case asserted the
+    // opposite until then — that a backplane alternating expensive and honest answers is never
+    // demoted, however long it runs — and that same item authorises rewriting it.
+    //
+    // Two superframes on, two off is ONE status poll of each kind in turn (trunk §6 issues a
+    // GET_STATUS on alternate superframes), so no two overrunning polls are ever adjacent: the
+    // sparsest pattern the window still catches, three in any five.
     Rig rig;
     bring_up_rig(rig);
     const uint8_t bp = omgp::ADDR_backplane_min;
     rig.engine().drain_callbacks(256);
     rig.recorder().lifecycle.clear();
+    REQUIRE(Bk::backplane(rig.engine(), bp).demoted == false);
 
+    const uint32_t from = rig.transcript().last_superframe();
+    uint32_t demoted_at = 0;
+    unsigned max_consecutive = 0;
+    const auto run_two_superframes = [&] {
+        const uint32_t target = rig.transcript().last_superframe() + 2u;
+        rig.run_until(
+            [&] {
+                const auto& b = Bk::backplane(rig.engine(), bp);
+                if (b.demoted && demoted_at == 0u) {
+                    demoted_at = rig.transcript().last_superframe();
+                }
+                if (b.consecutive_overrun_superframes > max_consecutive) {
+                    max_consecutive = b.consecutive_overrun_superframes;
+                }
+                return rig.transcript().last_superframe() >= target;
+            },
+            4u);
+    };
     for (int cycle = 0; cycle < 6; ++cycle) {
         rig.make_expensive(bp);
-        rig.run_superframes(2);
+        run_two_superframes();
         rig.make_honest(bp);
-        rig.run_superframes(2);
+        run_two_superframes();
     }
 
-    CHECK(Bk::backplane(rig.engine(), bp).demoted == false);
     rig.engine().drain_callbacks(256);
-    CHECK(rig.recorder().count(LifecycleKind::Demoted) == 0u);
+    INFO("cost began alternating after superframe "
+         << from << ", first demoted in " << demoted_at << ", max consecutive overruns "
+         << max_consecutive << ", Demoted delivered "
+         << rig.recorder().count(LifecycleKind::Demoted));
+    // The premise: overruns really happened and were never adjacent, so nothing but a window can
+    // have demoted this backplane.
+    CHECK(max_consecutive == 1u);
+    REQUIRE(demoted_at != 0u);
+    CHECK(demoted_at - from <= 10u); // the fifth poll of the alternation, two superframes apart
+    CHECK(rig.recorder().count(LifecycleKind::Demoted) >= 1u);
+}
+
+TEST_CASE("FR-028/SC-007: a backplane that answers honestly just before each run would demote it "
+          "is demoted and reported all the same [scheduler][us2]") {
+    // Issue #1322: the pattern that defeats ANY fixed consecutive threshold. The backplane watches
+    // its own run of overruns and spends exactly one honest answer each time it stands one short
+    // of the threshold, so it is over its share on two polls in three for ever and no run ever
+    // reaches the threshold. FR-028's "consistently" is a windowed count (OPEN-QUESTIONS
+    // 2026-12-22, item 14), which this density satisfies on the fourth poll.
+    //
+    // CLAUDE.md rule 11: this demonstrates the rule for THIS pattern. A bound on density is what
+    // the window is, so a sparser one still evades — the next case shows where the edge is.
+    constexpr unsigned kThreshold = 3; // core/'s kDemoteAfterOverrunSuperframes, which it keeps
+    constexpr size_t kWindow = 5;      // private, and kDemoteWindowCharges beside it
+    Rig rig;
+    bring_up_rig(rig);
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    // Start on a charge boundary, with every charge in the window known to be honest.
+    for (size_t k = 0; k < kWindow; ++k) {
+        REQUIRE_FALSE(next_status_charge(rig, bp));
+    }
+    rig.engine().drain_callbacks(256);
+    rig.recorder().lifecycle.clear();
+    REQUIRE(Bk::backplane(rig.engine(), bp).demoted == false);
+
+    const uint32_t from = rig.transcript().last_superframe();
+    const uint64_t share = Bk::fair_share_us(rig.engine());
+    std::vector<bool> charges;
+    uint64_t worst = 0;
+    unsigned run = 0, max_run = 0;
+    size_t over_polls = 0, over_after_demotion = 0;
+    uint32_t first_demoted_at = 0;
+    rig.make_expensive(bp);
+    while (rig.transcript().last_superframe() - from < 120u) {
+        const bool over = next_status_charge(rig, bp);
+        const auto& b = Bk::backplane(rig.engine(), bp);
+        charges.push_back(over);
+        worst = b.last_measured_duration_us > worst ? b.last_measured_duration_us : worst;
+        run = over ? run + 1u : 0u;
+        max_run = run > max_run ? run : max_run;
+        over_polls += over ? 1u : 0u;
+        over_after_demotion += over && first_demoted_at != 0u ? 1u : 0u;
+
+        // Poll by poll, against the test's own model: demoted exactly when this charge is over
+        // share and is at least the threshold-th such in the window. It pins three things at once:
+        // the window (the old consecutive rule demotes nowhere here); that the history SURVIVES a
+        // clear (zeroing it there delays each re-demotion from the next overrun to the third); and
+        // the clear as built, one honest answer, so a later ruling that makes the clear windowed
+        // too fails here rather than passing silently.
+        INFO("charge " << charges.size() << (over ? " over" : " inside") << " share, run " << run);
+        CHECK(b.demoted == (over && over_in_last(charges, kWindow) >= kThreshold));
+        CHECK(b.consecutive_overrun_superframes == run);
+        if (b.demoted && first_demoted_at == 0u) {
+            first_demoted_at = rig.transcript().last_superframe();
+        }
+
+        // The adversary's whole strategy, chosen before its next poll is issued.
+        if (run == kThreshold - 1u) {
+            rig.make_honest(bp);
+        } else {
+            rig.make_expensive(bp);
+        }
+        rig.engine().drain_callbacks(256); // so the §8a ring never refuses a report counted below
+    }
+
+    const size_t demotions = rig.recorder().count(LifecycleKind::Demoted);
+    const size_t clears = rig.recorder().count(LifecycleKind::DemotionCleared);
+    INFO("share " << share << " us, worst measured " << worst
+                  << " us, superframes whose status poll measured over share: " << over_polls
+                  << " of " << rig.transcript().last_superframe() - from << ", max consecutive "
+                  << max_run << ", Demoted " << demotions << ", DemotionCleared " << clears
+                  << ", oscillating after superframe " << from << ", first demoted in "
+                  << first_demoted_at << " (0 = never)");
+    // Genuinely oscillating, and genuinely expensive: the old rule would never have fired.
+    CHECK(max_run < kThreshold);
+    CHECK(worst > share);
+    CHECK(over_polls > 10u);
+    // SC-007's bounded number: the fourth poll, on alternate superframes (trunk §6).
+    REQUIRE(first_demoted_at != 0u);
+    CHECK(first_demoted_at - from <= 8u);
+    REQUIRE(demotions >= 1u);
+    const LifecycleEvent* reported = rig.recorder().first(LifecycleKind::Demoted);
+    CHECK(reported->node_id == bp);
+    CHECK(reported->demoted_is_backplane == true);
+    // What remains under the one-sample clear: it is demoted repeatedly rather than kept demoted,
+    // and it goes on overrunning. Present behaviour, asserted so a ruling that changes it is seen.
+    CHECK(clears >= 1u);
+    CHECK(over_after_demotion > 0u);
+}
+
+TEST_CASE("FR-028: the demotion window is bounded — two overruns in every five polls never demote "
+          "[scheduler][us2]") {
+    // The other side of the edge, and the honest limit of the rule: a pattern sparser than the
+    // threshold in any one window is NOT demoted, by construction of a windowed count. The period
+    // is the window's own length, so every window of five holds exactly two overruns while a
+    // window of six or more would reach three — which is what makes this a bound on the window
+    // from above, where the alternating case bounds it from below.
+    Rig rig;
+    bring_up_rig(rig);
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    for (int k = 0; k < 5; ++k) {
+        REQUIRE_FALSE(next_status_charge(rig, bp));
+    }
+    rig.engine().drain_callbacks(256);
+    rig.recorder().lifecycle.clear();
+
+    const bool pattern[5] = {true, false, true, false, false};
+    size_t over_polls = 0;
+    for (int cycle = 0; cycle < 8; ++cycle) {
+        for (const bool expensive : pattern) {
+            if (expensive) {
+                rig.make_expensive(bp);
+            } else {
+                rig.make_honest(bp);
+            }
+            const bool over = next_status_charge(rig, bp);
+            REQUIRE(over == expensive); // the pattern is the one the rig really produced
+            over_polls += over ? 1u : 0u;
+            INFO("cycle " << cycle << ", overruns so far " << over_polls);
+            CHECK(Bk::backplane(rig.engine(), bp).demoted == false);
+        }
+    }
+    CHECK(over_polls == 16u);
+    rig.engine().drain_callbacks(256);
+    CHECK(backplane_demotions(rig.recorder()) == 0u);
 }
 
 TEST_CASE("FR-028: the descriptor-chunk ring is deprioritised the same way as the other two "
