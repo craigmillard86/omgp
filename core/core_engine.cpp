@@ -126,13 +126,24 @@ uint8_t status_poll_capacity(uint32_t bit_rate) {
     // Both requests carry an empty payload (PAYLOAD_INFO: GET_STATUS and PING requests are 0..0).
     const uint64_t frames = unstuffed_frame_bytes(0) + unstuffed_frame_bytes(resp_max);
     const uint64_t poll_us = frames * byte_us + TRUNK_T_turn_max_us + TRUNK_T_gap_us;
-    // trunk §9 has two rates, and link/health.hpp refuses any other. At both, the probe and the
-    // P-th poll leave enough slack that the changes labelled below give the same P (3 and 1):
-    // probe 380 us becomes 251 or 280 us at the reference rate, 1368 us becomes 250 or 1268 us
-    // at the fallback rate, and no sum lands exactly on T_poll. Computed from the generated
-    // constants on 2026-12-26; a change to a timing constant or a frame length can end it.
+    // §6's probe cost, the two FIXED terms summed first. trunk §9 has two rates, and
+    // link/health.hpp refuses any other; at both, EVERY arithmetic change the label below covers
+    // leaves P at 3 and 1, and no sum lands exactly on T_poll:
+    //   cxx_mul_to_div      13 / 10 or 13 / 86 bytes -> probe 251 us (ref) / 250 us (fallback).
+    //   `-` on T_resp+T_gap 150 us turnaround        -> probe 280 us / 1268 us.
+    //   `-` on the frame    250 - 130 = 120 us (ref); 250 - 1118 underflows (fallback), and the
+    //                       guard's own sum then wraps back ABOVE T_poll (2120 > 2000), so the
+    //                       loop still stops at zero and P is still 1.
+    // The order matters, and is why this is not written frame-time-first as §6's prose reads it:
+    // with `unstuffed_frame_bytes(0) * byte_us` leftmost, a `-` on T_resp underflows at the
+    // reference rate too and the guard wraps back UNDER T_poll, yielding P = 4 — killed today by
+    // `#1127/trunk §6 regime 2: above P at most P status polls ...` at N = 4, but a mutant this
+    // line's label would have pre-authorised as equivalent (red-team round 4 on #1482;
+    // mutate_report.py matches a label by line and mutator NAME, never by column, so one label
+    // speaks for every `+` on its line). Arithmetic from the generated constants on 2026-12-26,
+    // not a Mull run; a change to a timing constant or a frame length can end it.
     // mutant-ok(equivalent, cxx_mul_to_div, cxx_add_to_sub): the same P at both rates; see above.
-    const uint64_t probe_us = unstuffed_frame_bytes(0) * byte_us + TRUNK_T_resp_us + TRUNK_T_gap_us;
+    const uint64_t probe_us = TRUNK_T_resp_us + TRUNK_T_gap_us + unstuffed_frame_bytes(0) * byte_us;
     uint8_t p = 0;
     // mutant-ok(equivalent, cxx_lt_to_le): P is 3 or 1, so the 15-address bound is never reached.
     while (p < kBackplaneAddrs &&
