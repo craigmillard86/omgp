@@ -1,0 +1,44 @@
+# Scenario: an enrolled node starts answering every request with an UNDECODABLE frame, for ever
+# (#1240; trunk §7 "Undecodable answers", amended 2026-12-22).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f01b-busy-forever.yaml,
+# f01c-busy-with-garbage.yaml and f01d-busy-oversized-detail.yaml say of themselves: tests/scenarios/
+# has no runner on main — pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4
+# delivers build/native/scenario_runner — so this file is checked for SHAPE only. The same outcomes
+# are pinned today by the "#1240" cases in tests/unit/test_core_busy_budget.cpp, the last of which
+# drives this very rig through the real scheduler and link::Master. The `override:` key names a
+# virtual-backplane behaviour F4 does not have yet.
+#
+# Verifies (once the runner exists): bp1 enrols normally, then answers everything with a frame L2
+# accepts from which no L3 message can be read (an OP_ERROR with no error body). One such answer is
+# neither a valid response nor a failed transaction, but link_trunk.suspect_after_failures (3) in a
+# row are ONE failed transaction, so bp1 is SUSPECT on its 9th and OFFLINE offline_after_suspect_ms
+# (1 s) later, like a silent node. Before #1240 it was scored neither way for ever and stayed
+# ENROLLED. It is not a busy node, so no back-off is entered or reported. bp2 is unaffected.
+#
+# bp1 has to enrol FIRST: an undecodable answer is not trunk §6's "valid response", so a node that
+# had never answered readably would stay UNENROLLED and there would be nothing to declare.
+name: f01f-undecodable-forever
+requirement: "#1240 (trunk §7 Undecodable answers, amended 2026-12-22)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment settles
+  - expect: {node: bp1, state: ENROLLED}
+  - expect: {node: bp2, state: ENROLLED}
+  - override: {source: bp1, answer: undecodable}      # every answer, for ever
+  - advance_ms: 100                                   # 9 polls, one per T_poll, with margin
+  - expect: {node: bp1, state: SUSPECT}
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF, count: 0}
+  - advance_ms: 1000
+  - expect: {node: bp1, state: OFFLINE}
+  - expect: {node: bp2, state: ENROLLED}
