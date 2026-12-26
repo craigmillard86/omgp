@@ -508,8 +508,13 @@ engine (`kDemoteAfterOverrunSuperframes` and `kDemoteWindowCharges` in `core/cor
 not protocol limits.
 
 - **Charge event.** One completed, *answered* transaction of the target's own, compared with the
-  fair share. For a backplane that is its `GET_STATUS`, on alternate superframes (trunk §6), so a
-  standing overrun demotes within 2 × N superframes. For a node it is a completed demand
+  fair share. For a backplane that is its `GET_STATUS`, on alternate polls of its own (trunk §6;
+  per-backplane alternation since #1127), so a standing overrun demotes within 2 × N of that
+  backplane's own polls. In superframes that is 2 × N while the enrolled count is at most the
+  per-superframe status-poll capacity P, and 2 × N × ⌈enrolled / P⌉ above it, because each
+  backplane's turn then recurs only every ⌈enrolled / P⌉ superframes (`core/core_engine.cpp`'s
+  `issue_next()` rotation note; at the 15 backplanes protocol-l3 §2 allows and P = 3 that is 30
+  superframes, not 6). For a node it is a completed demand
   transaction, at most one per superframe, however far apart they fall — the node arm's window is
   not a window of superframes (`docs/OPEN-QUESTIONS.md` 2026-10-08, pending). An unanswered
   transaction is no charge event and leaves the window as it was.
