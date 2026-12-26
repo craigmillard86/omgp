@@ -206,6 +206,16 @@ jobs:
                 // mentions a ruling, or says PROPOSED, does not match.
                 const headed = lines.find(l => /^\+#{1,6}\s+(?:\d{4}-\d{2}-\d{2}\s*[—–-]+\s*)?(?:Maintainer(?:['’]s)?\s+)?rulings?\b/i.test(l));
                 if (headed) { held = `adds a ruling entry to docs/OPEN-QUESTIONS.md (${headed.slice(1).trim().slice(0, 60)}) — a decision is the maintainer's, never an autonomous merge`; break; }
+                // ...and heading words have synonyms ("decisions", "RATIFIED", "answers"; round 1 on
+                // #1516), so an added entry must also SAY it is undecided: each needs a PENDING
+                // ruling field of its own. An entry without one is the maintainer's to merge.
+                const entries = [];
+                for (const l of lines) {
+                  if (/^[+ ] {0,3}##?\s(?!Open questions$)/i.test(l)) entries.push({head: l, pending: false});
+                  else if (entries.length && l.startsWith('+') && /^Ruling(?:\s*\([^)]*\))?\s*:\s*PENDING\b/i.test(bare(l))) entries[entries.length - 1].pending = true;
+                }
+                const undecided = entries.find(e => e.head.startsWith('+') && !e.pending);
+                if (undecided) { held = `adds an entry to docs/OPEN-QUESTIONS.md with no PENDING ruling (${undecided.head.slice(1).trim().slice(0, 60)}) — only an open question may merge autonomously`; break; }
                 const removed = lines.filter(l => l.startsWith('-'));
                 if (removed.length) { held = `docs/OPEN-QUESTIONS.md is append-only and this diff removes ${removed.length} line(s) — supersede by appending, or let the maintainer merge it`; break; }
               }

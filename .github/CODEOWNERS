@@ -18,6 +18,9 @@
 /CLAUDE.md                      @craigmillard86
 # Skills and settings steer an agent as CLAUDE.md does (#1499).
 /.claude/                       @craigmillard86
+# ...at any depth, since a nested one steers work under its own directory.
+/**/.claude/**                  @craigmillard86
+/**/CLAUDE.md                   @craigmillard86
 /.specify/memory/constitution.md @craigmillard86
 /tools/mutate.cfg               @craigmillard86
 
