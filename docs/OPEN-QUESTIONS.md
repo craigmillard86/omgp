@@ -9638,3 +9638,53 @@ That #1127 is the cause is **inferred** from the counts, not traced.
 **Ruling:** 54 accepted as the pinned delay at N = 111 (maintainer, 2026-12-26, in session; the case
 asks for a human when a pin changes). **Amends:** the figures for N = 111 in the three #1112 entries
 above. **Supersedes:** none. **Related:** #1112, #1127, #1407.
+
+---
+
+## 2026-12-26 — Maintainer rulings on seven open design choices (#1322, #1347, #1362, #1363, #1431, #1461, #1470)
+
+Accepted by the maintainer in session on 2026-12-26 as one list, each as recommended. Claim label
+(CLAUDE.md rule 11): the facts each question rested on are as the named issue or entry states them;
+none is demonstrated by a run recorded here.
+
+1. **#1363 — P stays as #1127 built it; the floor of 3 is withdrawn.** P is trunk §6's own figure,
+   the largest count of status polls that fits T_poll with the probe, and never below one: 3 at the
+   reference rate and 1 at the fallback rate. The 2026-12-23 ruling (item 6) asked for a floor of 3
+   and rejected this derivation. #1127 landed after it with the rejected one. Accepted cost: slower
+   polling at the fallback rate, where §6 says one status poll already exceeds T_poll.
+2. **#1362 — one module fills a descriptor cache entry at a time.** A module whose key matches an
+   entry another module is still reading waits, and does not contribute chunks to it. If the read
+   completes and is admitted, the waiter shares the entry. If it is rejected or abandoned, only the
+   module that read it is affected, and a waiter then reads the descriptor itself. This is neither
+   (a), (b) nor (c) of the 2026-12-22 "#1343 CONFIRMED" entry: it needs no per-node buffer.
+   Accepted cost: a stalling module delays its twin, bounded by protocol-l3 §4's read budget. The
+   same story carries #1361 (reject per entry) and #1171 (a twin's read budget).
+3. **#1322 — the demotion clear is windowed too.** A demotion clears when fewer than N = 3 of the
+   last M = 5 charges are over the fair share. Accepted cost: a target recovering from a standing
+   overrun is held for three honest charges instead of one, and the test section `one charged
+   transaction back inside the share clears it` changes to say so. A node's window keeps counting
+   charged transactions, not superframes.
+4. **#1347 — the event-flood hold is accepted as built.** A clear for an empty slot names the
+   backplane address and the slot; the hold is stored per slot (27,840 bytes). A flooder that its
+   backplane reports in a different slot carries no hold; that is accepted. FR-026 in
+   `specs/003-host-core-engine/spec.md` is amended in this entry's PR with the key and the
+   different-slot case.
+5. **#1431 — after a refused channel switch, pending events go before that module's next switch.**
+   This bounds the refill of the switch ring. A burst of switches for different modules keeps the
+   order ruled on 2026-12-22 (item 5). Accepted cost: a retry after a refusal is slightly slower.
+6. **#1461 — a health report for a module waits until its presence has been reported.** If the
+   delivery ring refuses a presence notice, the engine keeps it owed and offers it again, and that
+   module's health reports follow it. Accepted cost: some health news arrives later.
+7. **#1470 — a queued Get is refused at issue, as a Set is, when its node ID now belongs to another
+   enrolment.** `get_param()` captures the enrolment generation too, and the failure is reported
+   under the caller's `ParamRequestId`. This answers the 2026-12-23 entry "#1355 criterion 3 names
+   `get_param()`; only `set_param()` captures the generation": the capture now has a reader.
+   Accepted cost: the application must ask again.
+
+**Ruling:** human, 2026-12-26 (this entry is the record). **Amends:** spec FR-026 (item 4).
+**Supersedes:** item 6 of the 2026-12-23 "Maintainer rulings on the review follow-ups" entry (item 1
+here); the PENDING rulings of the 2026-12-22 "#1343 CONFIRMED" entry and the 2026-12-23 #1355
+`get_param()` entry; item 1 of the 2026-12-23 "#1127: how host-core derives trunk §6's P" entry,
+whose items 2-5 stay PENDING except that P is never below one. **Related:** #1112, #1127, #1171,
+#1343, #1355, #1361, and the 2026-12-26 entries for #1322 and #1347 that ride with PRs #1514 and
+#1515.
