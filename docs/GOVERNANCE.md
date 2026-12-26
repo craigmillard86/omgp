@@ -130,8 +130,9 @@ the enforcement.
     it is `[HIGH]`, a defect in code the PR changed SINCE the previous
     verdict head (a regression the fix rounds introduced), or a false claim
     in the PR body. Every other real finding is routed to `## FOLLOW-UPS`
-    and filed as a `task` issue by `review-followups.yml` — scheduled, not
-    dropped — and the comment must say the budget applied and which
+    and stays in the verdict comment on the PR; `review-followups.yml`
+    files only a `[HIGH]` one as a `task` issue (amended 2026-12-26, #1489;
+    until then all but `[LOW]` were filed) — and the comment must say the budget applied and which
     findings it moved. (Amended 2026-09-15, red team on PR #614, fixed the
     same day: "scheduled, not dropped" depends on the filer actually SEEING
     the verdict comment, and `review-followups.yml` triggered on `created`
@@ -223,8 +224,8 @@ the enforcement.
     unmet criteria always block, at every severity. Both `claude-review`
     and `red-team` classify block-vs-follow-up and key `clean` off the
     absence of BLOCKING findings, so a `findings` verdict always means real
-    work for the loop (no stall). Proposed follow-ups are filed as `task`
-    issues by `review-followups` (dedup'd, `task`-only). The rule rests on
+    work for the loop (no stall). Only `[HIGH]` follow-ups are filed as
+    `task` issues by `review-followups` (dedup'd, `task`-only; #1489). The rule rests on
     the linked issue carrying precise, testable acceptance criteria — weak
     criteria make "in scope" weak.
   - **Bound — `review_fix_max_attempts` attempts, then a human.** Labels
