@@ -2531,3 +2531,37 @@ TEST_CASE("FR-026/FR-010/#1347: only the hold survives a flap: the run of 'more'
     CHECK_FALSE(Bk::node(b.engine(), id).event_faulted);
     CHECK(Bk::node(b.engine(), id).event_more_run == 1u);
 }
+
+TEST_CASE("FR-026/#1347: the key's RESIDUE — a flooder its backplane reports one slot over is NOT "
+          "held, and the hold it leaves behind ends on the slot it left [events][us4][mutation]") {
+    // Ruling R3 keys the hold to (backplane, slot) so an emptied slot cannot shed it. A
+    // RELOCATION is a different move: the backplane reports the same module in another slot of its
+    // own (`BP_SLOT_MAP` occupancy is whatever the backplane writes — docs/THREAT-MODEL.md §4.2),
+    // the new slot carries no hold, and the drain gate reads exactly this flag
+    // (core/core_engine.cpp:991). So one slot map, no empty poll, and the module is drainable
+    // again. That is a consequence of the ruled key, NOT a defect of the hand-over — this case
+    // states it so that a later ruling changing the key has to come past an assertion. Recorded,
+    // with its cost and the ways out, in docs/OPEN-QUESTIONS.md 2026-12-26 "#1347 (review-fix)".
+    Bare b;
+    slot_map(b, kBp, 3, {0});
+    const uint8_t id = id_at(b, kBp, 0);
+    fault_at(b, kBp, 0, kFaultAt);
+    slot_map(b, kBp, 3, {1}); // ONE slot map: slot 0 reported empty, slot 1 reported occupied
+    REQUIRE(id_at(b, kBp, 1) == id); // FR-010's first fit hands the freed id straight back
+    Bk::discover(b.engine(), id);
+    const omgp::core::NodeRecord& n = Bk::node(b.engine(), id);
+    CHECK_FALSE(n.event_faulted); // none of the hold is owed by the module that earned it
+    CHECK(n.event_fault_start_us == 0u);
+    CHECK(n.event_more_run == 0u); // and its run restarts, as FR-026 says it does at (re)discovery
+    // The hold stayed with slot 0 and ends there, naming the backplane and the slot (choice 1).
+    Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs - 1u);
+    b.engine().drain_callbacks();
+    REQUIRE(b.recorder().count(LifecycleKind::NodeEventFaultCleared) == 0u);
+    Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs);
+    b.engine().drain_callbacks();
+    REQUIRE(b.recorder().count(LifecycleKind::NodeEventFaultCleared) == 1u);
+    const Delivery d = b.recorder().first(LifecycleKind::NodeEventFaultCleared);
+    CHECK(d.ev.node_id == kBp);
+    CHECK(d.ev.slot == 0u);
+    CHECK_FALSE(Bk::node(b.engine(), id).event_faulted); // the relocated module, still unheld
+}
