@@ -738,6 +738,69 @@ enum class LifecycleKind : uint8_t {
     NodeDescriptorRejected,
 };
 
+// --- §8a's reserve (#1348; maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer
+// rulings on the f3-core backlog", item 15) -------------------------------------------------
+// One ring carries every lifecycle kind, and a chatty module's events could fill it before the
+// notice that a module has gone away. The ring's last kLifecycleReserveSlots slots are therefore
+// refused to every kind for which this returns false (CoreEngine::lifecycle_admissible()).
+//
+// Reserved: presence (spec FR-017), health and bus state (FR-022, research.md R-03), and the event
+// fault with its clearing. The fault is a judgement: FR-026 calls it separate from FR-022's health
+// transitions, but a flood must not suppress the report that it is a flood (#1348 names it among
+// the notices crowded out).
+//
+// No default label, so under -Wall -Werror a kind appended without being classified here does not
+// compile. The return after the switch is reached only by a value that names no enumerator.
+constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
+    switch (kind) {
+    case LifecycleKind::NodeDiscovered:
+    case LifecycleKind::NodeRemoved:
+    case LifecycleKind::NodeRediscovered:
+    case LifecycleKind::NodeSuspect:
+    case LifecycleKind::NodeOffline:
+    case LifecycleKind::NodeRecovered:
+    case LifecycleKind::BackplaneSuspect:
+    case LifecycleKind::BackplaneOffline:
+    case LifecycleKind::BackplaneRecovered:
+    case LifecycleKind::BusFault:
+    case LifecycleKind::BusRecovered:
+    case LifecycleKind::NodeEventFault:
+    case LifecycleKind::NodeEventFaultCleared:
+        return true;
+    case LifecycleKind::ChannelSettled:
+    case LifecycleKind::ChannelSwitchTimedOut:
+    case LifecycleKind::ModuleEvent:
+    case LifecycleKind::ParamSetFailed:
+    case LifecycleKind::Demoted:
+    case LifecycleKind::DemotionCleared:
+    case LifecycleKind::NodeIdPoolExhausted:
+    case LifecycleKind::ChannelSwitchRefused:
+    case LifecycleKind::NodeDescriptorUnreadable:
+    case LifecycleKind::NodeDescriptorChanged:
+    case LifecycleKind::NodeBusyBackoff:
+    case LifecycleKind::NodeBusyBackoffCleared:
+    case LifecycleKind::NodeDescriptorRejected:
+        return false;
+    }
+    return false;
+}
+
+// How many slots that is. Host-core delivery policy with no wire meaning, so it is not a YAML limit
+// (CLAUDE.md rule 1), and it is a fraction of LIMIT_max_nodes so it tracks the ring it divides.
+//
+// A sixteenth (8 of 128) rather than the eighth #1348 suggested: R-06's exhaustion notices are not
+// reserved, one sweep can owe LIMIT_bp_slot_map_max_slots less the 112-id pool = 120 of them, and
+// `R-06: a standing node-id shortage is reported once per slot ...` requires all 120 to be
+// delivered with nothing dropped. 8 is the deepest reserve that leaves room for them. The value is
+// tunable and awaits ratification (docs/OPEN-QUESTIONS.md 2026-12-26, #1348), which also says what
+// no depth can buy: a burst of reserved notices still overflows the ring.
+constexpr size_t kLifecycleReserveSlots =
+    static_cast<size_t>(LIMIT_max_nodes) / 16u; // literal-ok: a fraction, not a protocol value
+static_assert(kLifecycleReserveSlots > 0,
+              "an empty reserve lets module events fill the lifecycle ring (data-model.md §8a)");
+static_assert(kLifecycleReserveSlots < static_cast<size_t>(LIMIT_max_nodes),
+              "a reserve as deep as the ring would refuse every module event (spec FR-016)");
+
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file
 // declares the shape data-model.md §7 fixes and owns no bytes). The field is a NON-OWNING view,
 // the same shape as l3::Bytes (l3/l3_types.hpp:47), which is what l3::GetEventResp::detail is:
