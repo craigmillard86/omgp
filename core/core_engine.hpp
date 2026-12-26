@@ -872,7 +872,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t dropped_deliveries_ = 0;
     uint32_t dropped_lifecycle_deliveries_ = 0;    // #1061: the lifecycle ring's share
     uint32_t dropped_param_result_deliveries_ = 0; // #1061: the param-result ring's share
-    uint32_t suppressed_param_reports_ = 0; // #1355
+    uint32_t suppressed_param_reports_ = 0;        // #1355
     // #1355: true when ev.node_id is in use by an enrolment other than ev.failed_generation.
     bool reassigned_since(const LifecycleEvent& ev) const;
 
