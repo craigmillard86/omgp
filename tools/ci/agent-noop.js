@@ -511,7 +511,7 @@ async function finalize({ github, context, core, env }) {
 // #1505: `--model` says what was asked for; the result record's `modelUsage` says what ran. A dated
 // or context-suffixed form of the pinned id is the same model; any other id is not.
 function checkModel({ core, env }) {
-  if (!env.EXEC_FILE) return;                    // no run to judge; detect reports that case
+  if (!env.EXEC_FILE) { core.setFailed('model-check: no execution file — the model used is unknown'); return; }
   if (!env.PINNED) { core.setFailed('model-check: PINNED is empty — nothing to compare against'); return; }
   let raw;
   try { raw = JSON.parse(fs.readFileSync(env.EXEC_FILE, 'utf8')); }
@@ -520,7 +520,14 @@ function checkModel({ core, env }) {
   if (!rec) { core.setFailed('model-check: the execution file has no modelUsage — the model used is unknown'); return; }
   const used = Object.keys(rec.modelUsage);
   const same = id => id.startsWith(env.PINNED) && /^(-\d{8})?(\[[^\]]*\])?$/.test(id.slice(env.PINNED.length));
-  if (used.some(same)) { core.info(`model-check: ran on ${env.PINNED}`); return; }
+  if (used.some(same)) {
+    // The action's helper model is normal beside the pin; one that wrote more than the pin is not.
+    // Counts the record omits read as 0, so this judges only what is reported.
+    const out = pick => used.filter(pick).reduce((n, id) => n + (Number(rec.modelUsage[id].outputTokens) || 0), 0);
+    if (out(same) >= out(id => !same(id))) { core.info(`model-check: ran on ${env.PINNED}`); return; }
+    core.setFailed(`model-check: pinned to ${env.PINNED} but other models wrote most of the output (${used.join(', ')}) (#1505). The agent's work is kept.`);
+    return;
+  }
   core.setFailed(`model-check: pinned to ${env.PINNED} but the run used ${used.join(', ') || 'no model'} (#1505). The agent's work is kept; check the pin.`);
 }
 

@@ -278,11 +278,22 @@ jobs:
       # hold a claim nor cost a retry.
       - name: Did the run use the pinned model?
         id: model
-        if: always()
+        if: always() && steps.agent.conclusion != 'skipped'
         uses: actions/github-script@v7
         env:
           PINNED: claude-opus-5-6
-          EXEC_FILE: ${{ steps.agent_retry.outputs.execution_file != '' && steps.agent_retry.outputs.execution_file || steps.agent.outputs.execution_file }}
+          EXEC_FILE: ${{ steps.agent.outputs.execution_file }}
+        with:
+          script: |
+            require(`${process.env.RUNNER_TEMP}/agent-noop.js`).checkModel({core, env: process.env});
+
+      - name: Did the retry use the pinned model?
+        id: model_retry
+        if: always() && steps.agent_retry.conclusion != 'skipped'
+        uses: actions/github-script@v7
+        env:
+          PINNED: claude-opus-5-6
+          EXEC_FILE: ${{ steps.agent_retry.outputs.execution_file }}
         with:
           script: |
             require(`${process.env.RUNNER_TEMP}/agent-noop.js`).checkModel({core, env: process.env});
