@@ -221,7 +221,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // application cannot learn that an intermediate transition happened at all; what it is never
     // left with is disagreement about the module's current state. Scope of that convergence: a
     // module that stays in use — a departure enqueues NodeRemoved once, drop-newest, like any
-    // other kind. Ruling recorded in docs/OPEN-QUESTIONS.md (2026-12-22, red team round 2).
+    // other kind. The QUESTION, and this recommendation, are recorded in docs/OPEN-QUESTIONS.md
+    // (2026-12-22, red team round 2); its ruling is PENDING a maintainer, not given.
     // Demonstrated by `#1066/#1061: an owed health report is never counted as a lost delivery ...`
     // and the two `... CANCELLED by ...` cases beside it.
     uint32_t dropped_lifecycle_deliveries() const;
