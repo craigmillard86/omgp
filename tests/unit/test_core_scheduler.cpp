@@ -2247,7 +2247,11 @@ TEST_CASE("FR-027/data-model.md §9: a descriptor chunk DEBITS the shared budget
 // OPEN-QUESTIONS.md` "#155 … trunk §6's poll regime is ruled"; spec 003 FR-002, FR-028, SC-003
 // and SC-007 amended 2026-12-22): at N <= P every enrolled backplane is polled every superframe;
 // above P the polls go round-robin, P per superframe, every backplane at least once in every
-// ⌈N / P⌉ consecutive superframes, a staleness bound of ⌈N / P⌉ x T_poll. P is
+// ⌈N / P⌉ consecutive superframes, which §6's second sentence calls a staleness bound of
+// ⌈N / P⌉ x T_poll on "a backplane's status and `event_pending` count". The POLL bound holds; the
+// STATUS one is 2 x ⌈N / P⌉ x T_poll, because §6 step 1 alternates GET_STATUS with BP_SLOT_MAP —
+// the two cases below measure the two quantities separately, and the second carries the record of
+// that divergence (docs/OPEN-QUESTIONS.md, 2026-12-26, #1127). P is
 // tests/support/trunk6_capacity.hpp's oracle, anchored to the document's own figures by the
 // first case below — never read back from core/.
 
@@ -2406,8 +2410,13 @@ TEST_CASE("#1127/trunk §6 regime 2: above P at most P status polls per superfra
     check_every_window(polls, span, n, w);
 }
 
-TEST_CASE("#1127/trunk §6: at the 15-backplane maximum the staleness bound holds in FakeClock "
+TEST_CASE("#1127/trunk §6: at the 15-backplane maximum the ceil(N/P) POLL bound holds in FakeClock "
           "time, and no backplane is starved or favoured [scheduler][rotation]") {
+    // POLL bound: `polls_of()` filters by address only, so every status poll the rotation emits,
+    // GET_STATUS and BP_SLOT_MAP alike, counts here. That is §6's "polled at least once every
+    // ⌈N / P⌉ superframes", in time rather than in count. §6's staleness sentence names a narrower
+    // quantity — a backplane's STATUS and `event_pending`, which only GET_STATUS carries — and
+    // that one is measured by the case below, where the bound is twice this one.
     const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
     const size_t n = kBackplaneAddrs;
     const size_t w = ceil_div(n, cap.p);
@@ -2433,6 +2442,77 @@ TEST_CASE("#1127/trunk §6: at the 15-backplane maximum the staleness bound hold
     }
     INFO("fewest polls " << fewest << ", most " << most << " over " << 10u * w << " superframes");
     CHECK(most - fewest <= 1u);
+}
+
+TEST_CASE("#1127/trunk §6: a backplane's STATUS and event_pending refresh every 2 x ceil(N/P) "
+          "superframes — TWICE the figure §6's staleness sentence states [scheduler][rotation]") {
+    // THE QUANTITY §6'S STALENESS SENTENCE NAMES, measured for the first time here. The case above
+    // measures the gap between status polls of EITHER opcode — §6's ⌈N / P⌉ POLL bound, which
+    // holds. This one filters to GET_STATUS, because `state`, `fault_code`, `uptime_s` and
+    // `event_pending` travel only in the GET_STATUS response (protocol/omgp-protocol.yaml
+    // PAYLOAD_INFO; BP_SLOT_MAP's response is slot_count + bitmaps and carries no status block,
+    // and reconcile_status() reads event_pending from the status block alone). The bound it
+    // satisfies is 2 x ⌈N / P⌉ x T_poll — 20 ms at N = 15, against the "10 ms for the 15-address
+    // maximum" §6 states for exactly this quantity.
+    //
+    // THAT IS A DOCUMENT INCONSISTENCY, NOT A SCHEDULER BUG, and the factor is the alternation §6
+    // itself mandates: step 1 makes a status poll "GET_STATUS or BP_SLOT_MAP alternating", so a
+    // backplane's status arrives on every second poll OF ITS OWN whatever the regime. The two
+    // sentences are jointly unsatisfiable for any schedule that keeps BP_SLOT_MAP in the rotation.
+    // At N <= P the same arithmetic gives 2 x T_poll, which is what `main` has always done and
+    // what test_core_events.cpp's sc002_bound_us() has always assumed; above P this PR carries the
+    // factor into the round-robin. Recorded, with the amendment §6 needs, in docs/OPEN-QUESTIONS.md
+    // (2026-12-26, #1127, "§6's staleness bound names status, which alternation refreshes at half
+    // the poll rate"); not resolved here, and no bound in this suite is relaxed by it —
+    // nothing measured this quantity before. Raised as a BLOCKING finding by the red-team pass at
+    // 6e2cbab, and independently reproduced: with `w` in place of `2 * w` below, this case fails at
+    // N = 15 (0 >= 1 for backplane 1 in the window from superframe 29, and 100+ more).
+    //
+    // Asserted as an UPPER bound only, deliberately: if a human rules that the engine must meet
+    // §6's 10 ms (BP_SLOT_MAP leaves the rotation for a discovery cadence of its own), every
+    // assertion here still holds, and only the comment above goes stale.
+    const Trunk6Capacity cap = trunk6_capacity(omgp::TRUNK_bit_rate);
+    const uint8_t n = static_cast<uint8_t>(GENERATE(2, 4, 6, 15));
+    const size_t w = ceil_div(n, cap.p);
+    const size_t sw = 2u * w; // §6 step 1's alternation: status on every second poll of its own
+    const uint64_t bound_us = static_cast<uint64_t>(sw) * omgp::TRUNK_T_poll_us;
+    Rig rig;
+    bring_up_n(rig, n);
+    const Span span = run_complete(rig, static_cast<uint32_t>(6u * sw));
+    const std::vector<PollLine> all = polls_between(rig.transcript(), span.first, span.last);
+    std::vector<PollLine> status;
+    for (const PollLine& p : all) {
+        if (p.opcode == omgp::OP_GET_STATUS) {
+            status.push_back(p);
+        }
+    }
+    // In count, at every window offset and at every N — so a schedule meeting it only on windows
+    // aligned to its own start fails.
+    check_every_window(status, span, n, sw);
+    // And in FakeClock time, which is what "staleness" means — but only at N = 15, where a
+    // superframe measures T_poll exactly. MEASURED, not assumed: at 4 <= N <= 6 this rig's
+    // superframe runs ~2280 us, over T_poll's 2000, because three polls and one UNANSWERED
+    // enrolment probe (T_resp, by construction, since every free address is silent here) cost more
+    // than the period; at N = 15 no address is free, next_probe() has no candidate, and the
+    // overrun disappears. The time check is therefore asserted where the document states its
+    // figure and where the premise holds, and the count check above carries every other N.
+    // The overrun is pre-existing and strictly smaller here than on `main` (where N polls per
+    // superframe at N = 6 cost about twice T_poll), so it is not this change's to fix; it is the
+    // "depends on superframes not overrunning T_poll, which is assumed, not enforced" caveat in
+    // the PR description, now measured rather than assumed.
+    if (n == kBackplaneAddrs) {
+        for (size_t i = 0; i < n; ++i) {
+            const std::vector<PollLine> mine = polls_of(status, bp_at(i));
+            INFO("N " << static_cast<unsigned>(n) << ", backplane "
+                      << static_cast<unsigned>(bp_at(i)));
+            REQUIRE(mine.size() >= 2u);
+            for (size_t k = 1; k < mine.size(); ++k) {
+                INFO("GET_STATUS " << k << " at " << mine[k].at_us << ", previous at "
+                                   << mine[k - 1].at_us << ", bound " << bound_us << " us");
+                CHECK(mine[k].at_us - mine[k - 1].at_us <= bound_us);
+            }
+        }
+    }
 }
 
 TEST_CASE("#1127: GET_STATUS and BP_SLOT_MAP alternate PER BACKPLANE under rotation, so slot-map "

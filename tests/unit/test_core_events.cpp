@@ -216,14 +216,27 @@ uint64_t byte_us() {
 // (core_engine.hpp's own note), so this is an upper bound on simulated time, which is exactly
 // what SC-002 asserts.
 //
-// RE-DERIVED for #1127 (trunk §6 two-regime rule, ruled 2026-12-20), not relaxed: trunk §6's
-// amended latency is (module-poll period) + (⌈N / P⌉ + 1) x T_poll + the demand-slot wait. Above
-// P a backplane is polled once every ⌈N / P⌉ superframes, not every superframe, and GET_STATUS is
-// every second of ITS polls (alternation is per backplane), so its status-poll period is
-// 2 x ⌈N / P⌉ superframes; the two superframes for the drain are unchanged. At N <= P the window
-// is one superframe and this is the four periods above, identically — every existing caller
-// passes no N and gets exactly the bound it asserted before. P is
-// tests/support/trunk6_capacity.hpp's oracle, never read back from core/.
+// RE-DERIVED for #1127 (trunk §6 two-regime rule, ruled 2026-12-20) from SC-002's OWN formula
+// above — "status-poll period + two superframe periods" — not relaxed and NOT trunk §6's amended
+// latency sentence. Above P a backplane is polled once every ⌈N / P⌉ superframes, not every
+// superframe, and GET_STATUS is every second of ITS polls (§6 step 1's alternation, per backplane
+// since #1127), so its STATUS-poll period is 2 x ⌈N / P⌉ superframes; the two superframes for the
+// drain are unchanged. At N <= P the window is one superframe and this is the four periods above,
+// identically — every existing caller passes no N and gets exactly the bound it asserted before.
+// P is tests/support/trunk6_capacity.hpp's oracle, never read back from core/.
+//
+// WHERE THIS SITS AGAINST THE DOCUMENT, labelled per CLAUDE.md rule 11. `docs/trunk-link-layer.md`
+// §6 (amended 2026-12-22, #1360) states the latency as (module-poll period) + (⌈N / P⌉ + 1) x
+// T_poll, i.e. 2 x T_poll of trunk time at N <= P and (⌈N / P⌉ + 1) above P. This oracle is
+// (2⌈N / P⌉ + 2) x T_poll — exactly TWICE that figure at every N, and twice it on `main` too,
+// where the pre-existing 4 x T_poll was already double §6's 2 x T_poll. The factor is §6 step 1's
+// alternation, which the latency sentence omits: a status poll is "GET_STATUS or BP_SLOT_MAP
+// alternating", so the status-poll period SC-002 names is two poll periods, not one. The
+// divergence is the document's, is pre-existing at N <= P, and is recorded with the amendment it
+// needs in docs/OPEN-QUESTIONS.md (2026-12-26, #1127, "§6's staleness bound names status, which
+// alternation refreshes at half the poll rate"); raised as a BLOCKING finding by the red-team pass
+// at 6e2cbab, whose reading of the ARITHMETIC is correct. The tighter figure is not asserted here
+// because the engine does not meet it and no agent may amend §6 (OPERATING-POLICY §2).
 uint64_t sc002_bound_us(size_t enrolled = 1u) {
     const size_t p = omgp_test::trunk6_capacity(omgp::TRUNK_bit_rate).p;
     const uint64_t window = omgp_test::ceil_div(enrolled, p);
