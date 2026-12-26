@@ -540,15 +540,20 @@ shards_of() {   # how many shards binary $1 runs as: measured ms over the target
   local ms cases
   ms=$(echo "${TIMED:-}" | awk -v n="$1" '$3 == n {print $2}')
   cases=$( (cd "$BUILD" && "./$1" --list-tests --verbosity quiet 2>/dev/null) | grep -c . || true)
+  if [ "$cases" -eq 0 ] && awk -v ms="${ms:-0}" -v t="$SHARD_MS" 'BEGIN { exit !(ms > t) }'; then
+    echo "mutation: $1: slow, but it lists no test case — running it whole" >&2
+  fi
   awk -v ms="${ms:-0}" -v t="$SHARD_MS" -v c="$cases" \
     'BEGIN { n = int(ms / t) + 1; if (n > c) n = c; print (n < 1 ? 1 : n) }'
 }
 
-# An attestation never gates, so a partial one is still a report, while one cancelled at the job's
-# limit is nothing. Past this budget no further shard starts, and what did not run is named.
+# An attestation never gates on a finding, so a partial one is still a report, while one cancelled
+# at the job's limit is nothing. Past this budget no further shard starts, one still running is
+# ended (`timeout`; a shard on #1371 ran for 34 minutes), and what did not run is named.
 ATTEST_BUDGET_S=${OMGP_MUTATE_ATTEST_BUDGET_S:-1200}
 RUN_T0=$(date +%s)
 STOPPED=""
+UNREACHED_DIRS=""
 
 RAN=""
 # Scope dirs whose own oracle binary RAN and reported "No mutants found" without writing a
@@ -596,9 +601,22 @@ for name in $ORACLE; do
        [ $(($(date +%s) - RUN_T0)) -ge "$ATTEST_BUDGET_S" ]; then
       STOPPED="$shown"; break
     fi
-    ( cd "$BUILD" && "$RUNNER" --reporters IDE --reporters Elements "${EXTRA[@]}" --report-dir reports \
+    LIMIT=()
+    if [ "$ATTEST" -eq 1 ]; then
+      # Never negative (checked above), except for the first shard under a zero budget: `timeout 0`
+      # sets no limit, so that one runs to its end.
+      left=$((ATTEST_BUDGET_S - ($(date +%s) - RUN_T0)))
+      LIMIT=(timeout -k 10 "$((left > 0 ? left : 0))")
+    fi
+    shard_rc=0
+    ( cd "$BUILD" && "${LIMIT[@]}" "$RUNNER" --reporters IDE --reporters Elements "${EXTRA[@]}" --report-dir reports \
         --report-name "$rep" --ide-reporter-show-killed --timeout "$TIMEOUT_MS" --no-output \
-        --workers "${OMGP_MUTATE_WORKERS:-$(nproc)}" "./$name" --abort "${SHARD[@]}" > "$rep.mull.log" 2>&1 ) || true
+        --workers "${OMGP_MUTATE_WORKERS:-$(nproc)}" "./$name" --abort "${SHARD[@]}" > "$rep.mull.log" 2>&1 ) || shard_rc=$?
+    # 124: ended by `timeout`; 137: by its follow-up KILL.
+    if [ "$ATTEST" -eq 1 ] && [ ! -f "$REPORTS/$rep.json" ] &&
+       { [ "$shard_rc" -eq 124 ] || [ "$shard_rc" -eq 137 ]; }; then
+      STOPPED="$shown (ended while running)"; break
+    fi
     if [ ! -f "$REPORTS/$rep.json" ]; then
       if grep -q 'No mutants found' "$BUILD/$rep.mull.log"; then
         for d in $SCOPE_DIRS; do
@@ -611,11 +629,19 @@ for name in $ORACLE; do
       fi
     fi
     echo "mutation: $shown: $(grep -oE 'Surviving mutants: [0-9]+|No mutants found' "$BUILD/$rep.mull.log" | head -1 || echo 'ran')"
-    # Between shards too: the gate may be satisfied before the binary's last shard.
-    if [ "$rc" -eq 0 ] && [ $((i + 1)) -lt "$n" ] && gate_satisfied; then break; fi
+    # No early stop between shards: a shard is a fraction of an oracle, and a mutant whose cases
+    # sit in a later one is NoCoverage so far, which the gate does not read (PR #1512).
   done
   if [ -n "$STOPPED" ]; then
     echo "mutation: attestation time budget ($ATTEST_BUDGET_S s) used up — stopped before $STOPPED; survivors below may be killed by what did not run (trend only, nothing here gates)"
+    # Each attested dir with a binary of its own still unfinished: the reporter must not read an
+    # empty result there as the blind spot whose cause is unknown.
+    for d in $ATTEST_DIRS; do
+      for other in $ORACLE; do
+        case " $RAN " in *" $other "*) continue ;; esac
+        case "$other" in "test_${d}_"*) UNREACHED_DIRS="$UNREACHED_DIRS $d"; break ;; esac
+      done
+    done
     break
   fi
   RAN="$RAN $name"
@@ -638,7 +664,7 @@ done
 ATTEST_ARGS=()
 if [ "$ATTEST" -eq 1 ]; then
   ATTEST_ARGS=(--attest-ref "$REF" --attest-tests "$(oneline "$TEST_SCOPE")" \
-               --attest-dirs "$(oneline "$ATTEST_DIRS")")
+               --attest-dirs "$(oneline "$ATTEST_DIRS")" --attest-unreached "$UNREACHED_DIRS")
 fi
 python3 tools/mutate_report.py --reports "$REPORTS" --root "$ROOT" --scope-dirs "$SCOPE_DIRS" \
   --ranges "$BUILD/scope_ranges.json" --removed "$BUILD/scope_removed.json" \

@@ -195,6 +195,8 @@ def main(argv=None) -> int:
     ap.add_argument("--attest-ref", default="", help="the diff ref the attestation was derived from")
     ap.add_argument("--attest-tests", default="", help="space-separated changed test files that named the dirs")
     ap.add_argument("--attest-dirs", default="", help="space-separated dirs attested")
+    ap.add_argument("--attest-unreached", default="",
+                    help="attested dirs whose own oracle the attestation's time budget left unfinished")
     ap.add_argument("--out", required=True, help="report.json path")
     ap.add_argument("--max-unlabelled", type=int, default=0)
     ap.add_argument("--categories", default="equivalent accepted")
@@ -477,9 +479,12 @@ def main(argv=None) -> int:
               "labelled": labelled_counts, "unlabelled": len(unlabelled),
               "max_unlabelled": args.max_unlabelled, "survivors": survivors, "stale_labels": stale,
               "malformed_labels": malformed}
+    unreached = [d for d in args.attest_unreached.split() if attest and not executed_by_dir.get(d, 0)]
     if attest:
         report["attest"] = {"origin": "changed-tests", "diff_ref": attest_ref,
                             "tests": attest_tests.split(), "dirs": attest_dirs.split()}
+        if unreached:
+            report["attest"]["unreached"] = unreached
         print(f"mutation: attested from changed tests ({attest_tests}) at "
               f"{attest_ref}: {mode} mode over {attest_dirs} — no finding of "
               f"this run gates (survivors, labels and the kill rate are all listed, never exit 1); "
@@ -488,6 +493,12 @@ def main(argv=None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
 
+    if unreached:
+        # The cause is known and already printed by mutate.sh, unlike the blind spots below.
+        print("mutation: NOT attested, the time budget ran out before any mutant there was executed: "
+              + ", ".join(f"{d}/" for d in unreached))
+        if set(unreached) == set(attest_dirs.split()):
+            return 0
     if not reports:
         # "No report file" has two causes and they are not the same finding. Either the runner
         # never executed — the blind spot this rule was written for — or it executed and Mull's
@@ -583,7 +594,7 @@ def main(argv=None) -> int:
         # instrumentation, not an empty directory; a caller invoking this reporter directly
         # gets the same exit for either reason. This is a blind spot, not a finding: it
         # says the attestation did not happen, which is what an attestation still gates on.
-        silent = [d for d in attest_dirs.split() if not executed_by_dir.get(d, 0)]
+        silent = [d for d in attest_dirs.split() if not executed_by_dir.get(d, 0) and d not in unreached]
         if silent:
             print("mutation: the attestation names " + ", ".join(f"{d}/" for d in silent)
                   + " but the runner executed no mutant there — failing (blind spot: the run-time "

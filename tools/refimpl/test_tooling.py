@@ -84,8 +84,10 @@ def _fuzz_rig(tmp_path):
     (clone / "tools" / "fuzz-smoke.sh").write_text(FUZZ.read_text())
     shim = tmp_path / "shim"
     shim.mkdir()
-    for tool in ("cmake", "clang++"):
-        (shim / tool).write_text("#!/usr/bin/env bash\nexit 0\n")
+    # clang++ reads its input, as the real one does: exiting first killed the probe's `echo` with
+    # SIGPIPE now and then, and pipefail turned that into "clang with libFuzzer not found".
+    for tool, body in (("cmake", "exit 0"), ("clang++", "cat > /dev/null")):
+        (shim / tool).write_text(f"#!/usr/bin/env bash\n{body}\n")
         (shim / tool).chmod(0o755)
     build = clone / "build" / "fuzz"
     build.mkdir(parents=True)
@@ -1262,6 +1264,8 @@ def test_mutate_attestation_budget_ends_a_shard_that_overruns_it(tmp_path):
     assert "attestation time budget (2 s) used up" in out, out
     assert "runner produced no report" not in out, out
     assert rc == 0 and "NOT attested" in out, (rc, out)
+    doc = json.loads((tmp_path / "clone" / "build" / "mutate" / "report.json").read_text())
+    assert doc["attest"]["unreached"] == ["l3", "link"], doc
 
 
 def test_mutate_discloses_a_slow_binary_it_cannot_list(tmp_path):
