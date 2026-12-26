@@ -384,6 +384,9 @@ struct NodeRecord {
     // (reset by an answer that did not, by EVT_NONE, and on (re)entering Discovered). uint16_t
     // because kEventRunFaultThreshold is UINT8_MAX + 1.
     uint16_t event_more_run = 0;
+    // The hold — the next two fields, not the run above — outlives this record: it belongs to the
+    // slot (#1347, ruling R3; BackplaneRecord::event_hold_until_us), so a module assigned to a slot
+    // whose hold is still running starts out faulted, whatever module it is.
     uint64_t event_fault_start_us = 0; // when event_faulted was set; the hold is measured from here
     bool event_faulted = false; // true from the N-th consecutive "more" answer until the hold ends
     // Whether this node already has an EventDrainItem queued, or a GET_EVENT outstanding for it.
@@ -453,6 +456,21 @@ struct BackplaneRecord {
     // slot_count. NOT a data-model.md §4 field — added with LifecycleKind::NodeIdPoolExhausted,
     // which cannot be reported at a bounded rate without it (docs/OPEN-QUESTIONS.md 2026-09-28).
     uint8_t exhaustion_reported[(LIMIT_bp_slot_map_max_slots + 7) / 8] = {};
+    // FR-026's event-flood hold for a slot that is VACANT: the instant it ends, 0 for none (an end
+    // is never 0: it is a fault's start plus kEventFaultHoldUs). Ruling R3 (maintainer 2026-12-22,
+    // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 9; #1347) keys the
+    // hold to (backplane, slot), and NodeRecord is keyed to the node id FR-010 recycles — so
+    // reconcile_slot_map() moves a held module's hold HERE when its slot is released and back into
+    // the slot's next NodeRecord when an id is assigned to it. A hold therefore lives in exactly
+    // one of the two places, which is what makes its clear report once per episode by construction.
+    // One entry per representable slot rather than a small shared table: a table needs an argument
+    // that it cannot overflow, and this is a defence against the peer that would be filling it. It
+    // costs 8 x 232 bytes a backplane. NOT a data-model.md §4 field.
+    uint64_t event_hold_until_us[LIMIT_bp_slot_map_max_slots] = {};
+    // Some entry above may be nonzero. Pure optimisation, as bridged_silence_outstanding below is:
+    // it spares tick_event_fault_holds() the walk on a healthy rig. May read true with nothing
+    // left (the slot was re-occupied) — that costs one idle walk, never a wrong report.
+    bool event_hold_vacant = false;
     // Where this backplane's next event-attribution sweep step resumes: the module id to start
     // looking from, never a slot index. v1 carries no per-slot event attribution on the wire, so
     // a backplane's nonzero `event_pending` is resolved by asking the modules behind it
@@ -693,7 +711,10 @@ enum class LifecycleKind : uint8_t {
     // Spec FR-023 (Set only; a Get failure is a ParamResult, R-10).
     ParamSetFailed,
     // Spec FR-026: a node's event-delivery rate exceeded budget / recovered
-    // (research.md R-07 correction).
+    // (research.md R-07 correction). The clear is reported once per fault EPISODE, naming the node
+    // id the held slot has when the hold ends — after a slot flap that may not be the id the fault
+    // named (#1347, ruling R3). If the slot is empty at that instant no node id names it, so
+    // `node_id` carries the BACKPLANE address and `slot` the slot, as for NodeIdPoolExhausted.
     NodeEventFault,
     NodeEventFaultCleared,
     // Spec FR-028: a node's, or a backplane's own modules', demand-traffic priority reduced /
@@ -779,7 +800,8 @@ struct LifecycleEvent {
     uint8_t failed_generation = 0;
     // The slot within node_id's backplane, for the two presence outcomes that are about a SLOT
     // rather than only about an id: NodeRemoved (which slot emptied) and NodeIdPoolExhausted
-    // (which slot got no id at all, and so has no id to name it by). Meaningless for every
+    // (which slot got no id at all, and so has no id to name it by). Also NodeEventFaultCleared
+    // when node_id is a backplane address (the hold ended on an empty slot). Meaningless for every
     // other kind. Not a data-model.md §7 field — added with NodeIdPoolExhausted, which cannot
     // be reported at all without it (see the enumerator's own note).
     uint8_t slot = 0;

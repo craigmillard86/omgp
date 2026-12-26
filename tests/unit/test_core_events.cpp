@@ -182,6 +182,10 @@ struct CoreEngineTestSeam {
     static void tick(CoreEngine& engine, uint64_t now_us) {
         engine.tick_event_fault_holds(now_us);
     }
+    // #1347: the one step a (re)discovery ends in, for the bare-engine flap cases.
+    static void discover(CoreEngine& engine, uint8_t node_id) {
+        engine.mark_discovered(node(engine, node_id), node_id, engine.descriptors_[0]);
+    }
     static void set_tx(CoreEngine& engine, uint8_t addr, uint8_t node_id) {
         engine.tx_addr_ = addr;
         engine.tx_node_ = node_id;
@@ -545,6 +549,28 @@ class Rig {
         steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x01u}));
         steps.push_back(L3Step::of(StatusStep{ready_status(0u)}));
         node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // #1347: `addr` goes on answering its status polls, but its slot map now shows no occupied slot
+    // among `slot_count` — 1 is the slot reported EMPTY, 0 is a slot_count SHRUNK past it. The two
+    // are reconcile_slot_map()'s two separate release paths.
+    void install_vacant(uint8_t addr, uint8_t slot_count) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{slot_count, 0u, 0u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(0u)}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // The node id currently assigned behind `addr` (one module per backplane), or 0 for none.
+    uint8_t id_behind(uint8_t addr) const {
+        for (unsigned id = omgp::ADDR_module_min; id <= omgp::ADDR_module_max; ++id) {
+            const omgp::core::NodeRecord& n = Bk::node(*engine_, static_cast<uint8_t>(id));
+            if (n.in_use && n.backplane_addr == addr) {
+                return static_cast<uint8_t>(id);
+            }
+        }
+        return 0;
     }
 
     void step() {
@@ -1613,6 +1639,103 @@ TEST_CASE("FR-026: the fault's hold is 512 superframes: a faulted node is silent
     CHECK(rig.recorder().count(LifecycleKind::NodeEventFaultCleared) == 1u);
 }
 
+TEST_CASE("FR-026/#1347: a slot flap does not shed the hold: a faulted module whose slot is "
+          "reported empty, or shrunk away, for one poll is not drained again until its hold has "
+          "run out [events][us4]") {
+    // Ruling R3 (maintainer, 2026-12-22; docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core
+    // backlog", item 9): the hold is keyed to (backplane, slot). ONE walk of the 512-superframe
+    // hold carries both release paths, each on a backplane of its own and asserted separately
+    // (a walk is priced against the mutation oracle's per-mutant timeout, as in the case above):
+    // `emptied` reports its slot unoccupied, `shrunk` reports slot_count 0. A third backplane's
+    // module is never faulted and must go on being drained while the other two are held.
+    //
+    // The flap is arranged so that the two modules come back with EACH OTHER'S node ids (FR-010's
+    // first fit, `shrunk` re-occupied first), so a hold that followed the id would carry the wrong
+    // start time. SEEDED run, as in the two cases above (stated, not claimed).
+    constexpr size_t kSeedShort = 4;
+    constexpr uint64_t kTick = static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
+    const uint8_t emptied = omgp::ADDR_backplane_min;
+    const uint8_t shrunk = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    const uint8_t honest = static_cast<uint8_t>(omgp::ADDR_backplane_min + 2u);
+    Rig rig;
+    const uint8_t emptied_was = rig.bring_up(emptied);
+    const uint8_t shrunk_was = rig.bring_up(shrunk);
+    const uint8_t honest_id = rig.bring_up(honest);
+
+    // Fault `emptied` first, then `shrunk`, so that the two holds have different start times.
+    const auto fault = [&](uint8_t bp, uint8_t id) {
+        Bk::node(rig.engine(), id).event_more_run =
+            static_cast<uint16_t>(kEventRunFaultThreshold - kSeedShort);
+        rig.arm(bp, 0xFFu, flood_script(false));
+        rig.run_until(
+            [&] { return rig.recorder().count_for(LifecycleKind::NodeEventFault, id) == 1u; }, 60u);
+        return Bk::node(rig.engine(), id).event_fault_start_us;
+    };
+    const uint64_t emptied_start = fault(emptied, emptied_was);
+    const uint64_t shrunk_start = fault(shrunk, shrunk_was);
+    REQUIRE(emptied_start < shrunk_start);
+
+    // The flap: each slot is gone for a slot-map poll, then back, its module still flooding.
+    rig.install_vacant(emptied, 1u);
+    rig.install_vacant(shrunk, 0u);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 2u; }, 20u);
+    REQUIRE(rig.id_behind(emptied) == 0u);
+    REQUIRE(rig.id_behind(shrunk) == 0u);
+    rig.arm(shrunk, 0xFFu, flood_script(false));
+    rig.run_until([&] { return rig.id_behind(shrunk) != 0u; }, 20u);
+    rig.arm(emptied, 0xFFu, flood_script(false));
+    rig.run_until([&] { return rig.discovered_ids().size() == 3u; }, 60u);
+    const uint64_t back_us = rig.now_us();
+    const uint8_t emptied_id = rig.id_behind(emptied);
+    const uint8_t shrunk_id = rig.id_behind(shrunk);
+    REQUIRE(emptied_id == shrunk_was);
+    REQUIRE(shrunk_id == emptied_was);
+    REQUIRE(back_us < emptied_start + kRatifiedHoldUs / 2u); // the flap fits well inside the hold
+
+    // Rediscovered, and each still held from its OWN fault's instant.
+    CHECK(Bk::node(rig.engine(), emptied_id).event_faulted);
+    CHECK(Bk::node(rig.engine(), emptied_id).event_fault_start_us == emptied_start);
+    CHECK(Bk::node(rig.engine(), shrunk_id).event_faulted);
+    CHECK(Bk::node(rig.engine(), shrunk_id).event_fault_start_us == shrunk_start);
+
+    // A module behind another backplane is not held: its event arrives while both holds stand.
+    rig.arm(honest, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0, {0x5Au})});
+    rig.run_until([&] { return rig.recorder().events_of(honest_id).size() == 1u; }, 60u);
+    REQUIRE(rig.now_us() < emptied_start + kRatifiedHoldUs);
+
+    // Walk both holds out, and a few superframes past them so that draining has resumed.
+    while (rig.now_us() < shrunk_start + kRatifiedHoldUs + 20u * kTick) {
+        rig.run_superframes(1u);
+    }
+    // The instant the first GET_EVENT addressed to `id` after the FLAP went out: measured from the
+    // second fault, since a node discovered before `back_us` was already drainable then.
+    const auto drained_again_us = [&](uint8_t id) {
+        for (const Line& l : rig.transcript().lines) {
+            if (l.entry.opcode == omgp::OP_GET_EVENT && l.entry.node_id == id &&
+                l.at_us > shrunk_start) {
+                return l.at_us;
+            }
+        }
+        return uint64_t{0};
+    };
+    const uint64_t emptied_again = drained_again_us(emptied_id);
+    const uint64_t shrunk_again = drained_again_us(shrunk_id);
+    INFO("rediscovered by " << back_us << " us; `emptied` faulted at " << emptied_start
+                            << ", drained again at " << emptied_again << "; `shrunk` faulted at "
+                            << shrunk_start << ", drained again at " << shrunk_again
+                            << "; ratified hold " << kRatifiedHoldUs << " us");
+    CHECK(emptied_again >= emptied_start + kRatifiedHoldUs);
+    CHECK(emptied_again <= emptied_start + kRatifiedHoldUs + 20u * kTick); // resumed, not banned
+    CHECK(shrunk_again >= shrunk_start + kRatifiedHoldUs);
+    CHECK(shrunk_again <= shrunk_start + kRatifiedHoldUs + 20u * kTick);
+
+    // One fault and one clear per EPISODE, whatever the slot did in between.
+    CHECK(rig.recorder().count(LifecycleKind::NodeEventFault) == 2u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeEventFaultCleared) == 2u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeEventFaultCleared, emptied_id) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeEventFaultCleared, shrunk_id) == 1u);
+}
+
 TEST_CASE("CLAUDE.md rule 7: a reserved or user-defined event type is passed through "
           "uninterpreted [events][us4]") {
     // protocol-l3 §3.4 allocates PARAM_CHANGED_LOCALLY (reserved in v1) and the whole
@@ -2412,4 +2535,234 @@ TEST_CASE("FR-015: a node whose drain has completed can be drained again by a la
     REQUIRE(got.size() == 2);
     CHECK(got[1].detail_len == 1);
     CHECK(got[1].detail[0] == 0x02);
+}
+
+// =================================================================================================
+// #1347 / ruling R3 (maintainer, 2026-12-22): FR-026's hold is keyed to (backplane, slot). The
+// end-to-end evidence is the `a slot flap does not shed the hold` case above; these state the key's
+// edges on a bare engine, handing reconcile_slot_map() its slot maps directly.
+// =================================================================================================
+
+namespace {
+
+constexpr uint8_t kLastBp = omgp::ADDR_backplane_max;
+constexpr uint8_t kMaxSlots = static_cast<uint8_t>(omgp::LIMIT_bp_slot_map_max_slots);
+constexpr uint64_t kFaultAt = 1000;
+
+// Hands the engine one BP_SLOT_MAP answer from `bp`: `slot_count` slots, occupied as listed.
+void slot_map(Bare& b, uint8_t bp, uint8_t slot_count, const std::vector<uint8_t>& occupied) {
+    uint8_t bits[(omgp::LIMIT_bp_slot_map_max_slots + 7) / 8] = {};
+    for (const uint8_t slot : occupied) {
+        bits[slot / 8u] = static_cast<uint8_t>(bits[slot / 8u] | (1u << (slot % 8u)));
+    }
+    l3::BpSlotMapResp r{};
+    r.slot_count = slot_count;
+    r.occupied.data = bits;
+    r.occupied.len = sizeof bits;
+    r.changed = r.occupied;
+    b.engine().reconcile_slot_map(bp, r, 0);
+}
+
+// The node id assigned to (bp, slot), 0 for none — the engine's own table.
+uint8_t id_at(Bare& b, uint8_t bp, uint8_t slot) {
+    return Bk::backplane(b.engine(), bp).node_id_by_slot[slot];
+}
+
+// Discovers (bp, slot)'s module and faults it at `at_us` through FR-026's own path.
+void fault_at(Bare& b, uint8_t bp, uint8_t slot, uint64_t at_us) {
+    const uint8_t id = id_at(b, bp, slot);
+    REQUIRE(id != 0u);
+    Bk::discover(b.engine(), id);
+    Bk::node(b.engine(), id).event_more_run = static_cast<uint16_t>(kEventRunFaultThreshold - 1u);
+    Bk::note_drained(b.engine(), id, at_us, true);
+    REQUIRE(Bk::node(b.engine(), id).event_faulted);
+}
+
+bool held(Bare& b, uint8_t bp, uint8_t slot) {
+    const uint8_t id = id_at(b, bp, slot);
+    REQUIRE(id != 0u);
+    return Bk::node(b.engine(), id).event_faulted;
+}
+
+} // namespace
+
+TEST_CASE("FR-026/#1347: the hold is keyed to (backplane, slot) — it is inherited by whatever "
+          "module fills the slot, and by no other slot or backplane [events][us4][mutation]") {
+    Bare b;
+    SECTION("a DIFFERENT module in the held slot inherits the remainder of the hold (the ruling's "
+            "accepted cost)") {
+        slot_map(b, kBp, 1, {0});
+        Bk::node(b.engine(), id_at(b, kBp, 0)).module_type = 1;
+        fault_at(b, kBp, 0, kFaultAt);
+        slot_map(b, kBp, 1, {});
+        slot_map(b, kBp, 1, {0});
+        Bk::node(b.engine(), id_at(b, kBp, 0)).module_type = 2; // another module's identity
+        Bk::discover(b.engine(), id_at(b, kBp, 0));
+        const omgp::core::NodeRecord& n = Bk::node(b.engine(), id_at(b, kBp, 0));
+        CHECK(n.event_faulted);
+        CHECK(n.event_fault_start_us == kFaultAt);
+        Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs - 1u);
+        CHECK(n.event_faulted); // the REMAINDER of the hold, to the microsecond
+        Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs);
+        CHECK_FALSE(n.event_faulted);
+    }
+    SECTION("the hold does not follow the recycled node id to another slot, or to another "
+            "backplane") {
+        slot_map(b, kBp, 3, {0});
+        const uint8_t id = id_at(b, kBp, 0);
+        fault_at(b, kBp, 0, kFaultAt);
+        slot_map(b, kBp, 3, {2}); // slot 0's module is gone; slot 2 is filled and takes its id
+        REQUIRE(id_at(b, kBp, 2) == id);
+        CHECK_FALSE(held(b, kBp, 2));
+        slot_map(b, kBp, 3, {});
+        slot_map(b, kLastBp, 1, {0}); // the same slot NUMBER, and the same id, elsewhere
+        REQUIRE(id_at(b, kLastBp, 0) == id);
+        CHECK_FALSE(held(b, kLastBp, 0));
+        // And it is still waiting for the slot it belongs to, under a different id.
+        slot_map(b, kBp, 3, {0});
+        REQUIRE(id_at(b, kBp, 0) != id);
+        CHECK(held(b, kBp, 0));
+    }
+    SECTION("only the faulted slot is held when several flap together") {
+        slot_map(b, kBp, 3, {0, 1, 2});
+        fault_at(b, kBp, 1, kFaultAt);
+        slot_map(b, kBp, 3, {});
+        slot_map(b, kBp, 3, {0, 1, 2});
+        CHECK_FALSE(held(b, kBp, 0));
+        CHECK(held(b, kBp, 1));
+        CHECK_FALSE(held(b, kBp, 2));
+    }
+    SECTION("the slot table's last slot, behind the last backplane, by the shrink path") {
+        const uint8_t last = static_cast<uint8_t>(kMaxSlots - 1u);
+        slot_map(b, kLastBp, kMaxSlots, {last});
+        fault_at(b, kLastBp, last, kFaultAt);
+        slot_map(b, kLastBp, last, {}); // slot_count one short of it
+        REQUIRE(id_at(b, kLastBp, last) == 0u);
+        slot_map(b, kLastBp, kMaxSlots, {last});
+        CHECK(held(b, kLastBp, last));
+        CHECK(Bk::node(b.engine(), id_at(b, kLastBp, last)).event_fault_start_us == kFaultAt);
+    }
+    SECTION("a slot re-occupied while the node-id pool is exhausted (R-06) is still held when an "
+            "id is freed for it") {
+        slot_map(b, kBp, 1, {0});
+        fault_at(b, kBp, 0, kFaultAt);
+        slot_map(b, kBp, 1, {});
+        std::vector<uint8_t> all;
+        for (uint8_t slot = 0; slot < kMax - kMin + 1; ++slot) {
+            all.push_back(slot);
+        }
+        slot_map(b, kLastBp, kMaxSlots, all); // every module id there is
+        slot_map(b, kBp, 1, {0});
+        REQUIRE(id_at(b, kBp, 0) == 0u);
+        all.pop_back();
+        slot_map(b, kLastBp, kMaxSlots, all);
+        slot_map(b, kBp, 1, {0});
+        CHECK(held(b, kBp, 0));
+    }
+}
+
+TEST_CASE("FR-026/#1347: NodeEventFaultCleared is reported once per fault episode, however often "
+          "the slot flaps and even if the hold ends while it is empty [events][us4][mutation]") {
+    Bare b;
+    slot_map(b, kBp, 3, {2});
+    fault_at(b, kBp, 2, kFaultAt);
+    const auto cleared = [&] {
+        b.engine().drain_callbacks();
+        return b.recorder().count(LifecycleKind::NodeEventFaultCleared);
+    };
+    SECTION("five flaps inside one hold: no clear at any of them, one at the end, none after") {
+        for (int i = 0; i < 5; ++i) {
+            slot_map(b, kBp, 3, {});
+            Bk::tick(b.engine(), kFaultAt + 1u);
+            slot_map(b, kBp, 3, {2});
+            Bk::tick(b.engine(), kFaultAt + 2u);
+        }
+        CHECK(cleared() == 0u);
+        const uint8_t id = id_at(b, kBp, 2);
+        Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs);
+        CHECK(cleared() == 1u);
+        CHECK(b.recorder().count_for(LifecycleKind::NodeEventFaultCleared, id) == 1u);
+        slot_map(b, kBp, 3, {});
+        slot_map(b, kBp, 3, {2});
+        CHECK_FALSE(held(b, kBp, 2)); // a spent hold is not handed on
+        Bk::tick(b.engine(), kFaultAt + 4u * kEventFaultHoldUs);
+        CHECK(cleared() == 1u);
+        CHECK(b.recorder().count(LifecycleKind::NodeEventFault) == 1u);
+    }
+    SECTION("the hold ends at exactly kEventFaultHoldUs while the slot is EMPTY: reported once, "
+            "naming the backplane and the slot, since no node id names it") {
+        slot_map(b, kBp, 3, {});
+        Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs - 1u);
+        CHECK(cleared() == 0u);
+        Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs);
+        REQUIRE(cleared() == 1u);
+        const Delivery d = b.recorder().first(LifecycleKind::NodeEventFaultCleared);
+        CHECK(d.ev.node_id == kBp);
+        CHECK(d.ev.slot == 2u);
+        Bk::tick(b.engine(), kFaultAt + 2u * kEventFaultHoldUs);
+        CHECK(cleared() == 1u);
+        slot_map(b, kBp, 3, {2});
+        CHECK_FALSE(held(b, kBp, 2));
+    }
+    SECTION("the last slot behind the last backplane has its empty-slot hold ended too") {
+        const uint8_t last = static_cast<uint8_t>(kMaxSlots - 1u);
+        slot_map(b, kLastBp, kMaxSlots, {last});
+        fault_at(b, kLastBp, last, kFaultAt);
+        slot_map(b, kLastBp, kMaxSlots, {});
+        Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs);
+        CHECK(cleared() == 2u); // this one, and slot 2's own above
+        CHECK(b.recorder().count_for(LifecycleKind::NodeEventFaultCleared, kLastBp) == 1u);
+    }
+}
+
+TEST_CASE("FR-026/FR-010/#1347: only the hold survives a flap: the run of 'more' answers still "
+          "ends at (re)discovery [events][us4][mutation]") {
+    Bare b;
+    slot_map(b, kBp, 1, {0});
+    const uint8_t id = id_at(b, kBp, 0);
+    Bk::discover(b.engine(), id);
+    for (uint16_t i = 1; i < kEventRunFaultThreshold; ++i) {
+        Bk::note_drained(b.engine(), id, 0, true); // N - 1: one answer short of the fault
+    }
+    slot_map(b, kBp, 1, {});
+    slot_map(b, kBp, 1, {0});
+    REQUIRE(id_at(b, kBp, 0) == id);
+    Bk::discover(b.engine(), id);
+    Bk::note_drained(b.engine(), id, 0, true);
+    CHECK_FALSE(Bk::node(b.engine(), id).event_faulted);
+    CHECK(Bk::node(b.engine(), id).event_more_run == 1u);
+}
+
+TEST_CASE("FR-026/#1347: the key's RESIDUE — a flooder its backplane reports one slot over is NOT "
+          "held, and the hold it leaves behind ends on the slot it left [events][us4][mutation]") {
+    // Ruling R3 keys the hold to (backplane, slot) so an emptied slot cannot shed it. A
+    // RELOCATION is a different move: the backplane reports the same module in another slot of its
+    // own (`BP_SLOT_MAP` occupancy is whatever the backplane writes — docs/THREAT-MODEL.md §4.2),
+    // the new slot carries no hold, and the drain gate reads exactly this flag
+    // (core/core_engine.cpp:991). So one slot map, no empty poll, and the module is drainable
+    // again. That is a consequence of the ruled key, NOT a defect of the hand-over — this case
+    // states it so that a later ruling changing the key has to come past an assertion. Recorded,
+    // with its cost and the ways out, in docs/OPEN-QUESTIONS.md 2026-12-26 "#1347 (review-fix)".
+    Bare b;
+    slot_map(b, kBp, 3, {0});
+    const uint8_t id = id_at(b, kBp, 0);
+    fault_at(b, kBp, 0, kFaultAt);
+    slot_map(b, kBp, 3, {1}); // ONE slot map: slot 0 reported empty, slot 1 reported occupied
+    REQUIRE(id_at(b, kBp, 1) == id); // FR-010's first fit hands the freed id straight back
+    Bk::discover(b.engine(), id);
+    const omgp::core::NodeRecord& n = Bk::node(b.engine(), id);
+    CHECK_FALSE(n.event_faulted); // none of the hold is owed by the module that earned it
+    CHECK(n.event_fault_start_us == 0u);
+    CHECK(n.event_more_run == 0u); // and its run restarts, as FR-026 says it does at (re)discovery
+    // The hold stayed with slot 0 and ends there, naming the backplane and the slot (choice 1).
+    Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs - 1u);
+    b.engine().drain_callbacks();
+    REQUIRE(b.recorder().count(LifecycleKind::NodeEventFaultCleared) == 0u);
+    Bk::tick(b.engine(), kFaultAt + kEventFaultHoldUs);
+    b.engine().drain_callbacks();
+    REQUIRE(b.recorder().count(LifecycleKind::NodeEventFaultCleared) == 1u);
+    const Delivery d = b.recorder().first(LifecycleKind::NodeEventFaultCleared);
+    CHECK(d.ev.node_id == kBp);
+    CHECK(d.ev.slot == 0u);
+    CHECK_FALSE(Bk::node(b.engine(), id).event_faulted); // the relocated module, still unheld
 }

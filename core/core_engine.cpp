@@ -211,6 +211,28 @@ void set_exhaustion_reported(BackplaneRecord& bp, uint8_t slot, bool reported) {
     }
 }
 
+// spec FR-026 as ruled 2026-12-22 (R3, #1347): the event-flood hold belongs to (backplane, slot).
+// These two are its hand-over around reconcile_slot_map()'s record resets, which are keyed to the
+// node id instead: leave_event_hold() before a slot's record is cleared, take_event_hold() once a
+// new record has been assigned to it. Both callers index `slot` inside the table's own bound.
+void leave_event_hold(BackplaneRecord& bp, size_t slot, const NodeRecord& node) {
+    if (node.event_faulted) {
+        bp.event_hold_until_us[slot] = node.event_fault_start_us + kEventFaultHoldUs;
+        bp.event_hold_vacant = true;
+    }
+}
+
+void take_event_hold(BackplaneRecord& bp, size_t slot, NodeRecord& node) {
+    const uint64_t until = bp.event_hold_until_us[slot];
+    if (until == 0) {
+        return;
+    }
+    // The start is restored, not restarted: what is inherited is the REMAINDER of the hold.
+    node.event_faulted = true;
+    node.event_fault_start_us = until - kEventFaultHoldUs;
+    bp.event_hold_until_us[slot] = 0;
+}
+
 } // namespace
 
 CoreEngine::CoreEngine(link::ByteWire& wire, Clock& clock, uint8_t host_addr,
@@ -2448,6 +2470,34 @@ void CoreEngine::tick_event_fault_holds(uint64_t now_us) {
             release_event_fault_after_hold(node, id, now_us);
         }
     }
+    // #1347: a hold whose slot is vacant when it ends. No record carries it, so it ends here, and
+    // is reported here — under the backplane address and slot, because the node id the fault named
+    // may by now belong to a module in another slot.
+    for (uint8_t addr = ADDR_backplane_min; addr <= ADDR_backplane_max; ++addr) {
+        BackplaneRecord& bp = backplanes_[backplane_index(addr)];
+        if (!bp.event_hold_vacant) {
+            continue;
+        }
+        // mutant-ok(equivalent, cxx_init_const): a bool reads 42's low bit, 0 (assumed).
+        bool left = false;
+        for (size_t slot = 0; slot < LIMIT_bp_slot_map_max_slots; ++slot) {
+            const uint64_t until = bp.event_hold_until_us[slot];
+            if (until == 0) {
+                continue;
+            }
+            if (now_us < until) {
+                left = true;
+                continue;
+            }
+            bp.event_hold_until_us[slot] = 0;
+            LifecycleEvent cleared{};
+            cleared.kind = LifecycleKind::NodeEventFaultCleared;
+            cleared.node_id = addr;
+            cleared.slot = static_cast<uint8_t>(slot);
+            (void)enqueue_lifecycle(cleared);
+        }
+        bp.event_hold_vacant = left;
+    }
 }
 
 void CoreEngine::on_slot_map(const link::MasterEvent& ev, uint64_t now_us) {
@@ -3193,6 +3243,7 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             node.backplane_addr = backplane_addr;
             node.slot = slot;
             node.discovery = DiscoveryState::Undiscovered;
+            take_event_hold(bp, slot, node); // FR-026: the slot's hold, if one is still running
             bp.node_id_by_slot[slot] = chosen;
         } else if (!occupied && assigned != 0) {
             // spec FR-010: the id goes back to the pool the moment the slot reports empty.
@@ -3200,6 +3251,7 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             if (idx != kNoNodeIndex) {
                 NodeRecord& node = nodes_[idx];
                 release_descriptor(node);
+                leave_event_hold(bp, slot, node); // FR-026: the hold stays with the slot (#1347)
                 const bool ever = node.ever_discovered;
                 const uint8_t generation = node.enrol_generation;
                 node = NodeRecord{};
@@ -3230,6 +3282,7 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
         if (idx != kNoNodeIndex) {
             NodeRecord& node = nodes_[idx];
             release_descriptor(node);
+            leave_event_hold(bp, slot, node); // FR-026: the hold stays with the slot (#1347)
             const bool ever = node.ever_discovered;
             const uint8_t generation = node.enrol_generation;
             node = NodeRecord{};
