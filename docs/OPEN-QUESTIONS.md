@@ -9124,11 +9124,6 @@ item 12, `specs/003-host-core-engine/data-model.md` §6.
 so `deep-verify-mutate` went red on PRs #1374 and #1482 for want of a report. On #1371, a test-only
 diff, the attestation ran until the job's 45-minute limit cancelled it.
 
----
-
-so `deep-verify-mutate` went red on PRs #1374 and #1482 with no finding. On #1371, a test-only diff,
-the attestation ran until the job's 45-minute limit cancelled it.
-
 **What was built:** `tools/mutate.sh` runs a binary measured above an eighth of `timeout_ms` as
 several Catch2 shards, in declaration order, each with its own warmup and report. `timeout_ms` is
 unchanged. Item 8 of the 2026-12-23 "Maintainer rulings on the review follow-ups" entry is
@@ -9144,25 +9139,12 @@ the check green. It cannot turn a gating run green, because a gating run does no
 (**by construction**). On #1371 the third of ten shards alone ran for 34 minutes until the job was
 cancelled, so attesting `core/` whole will usually be partial.
 
----
-
-**One addition the ruling did not name:** an attestation starts no new shard after 20 minutes
-(`OMGP_MUTATE_ATTEST_BUDGET_S`) and prints what it did not run. The cap alone may not fit the job:
-on #1371 the changed binary ran first and had printed no result line when the job was cancelled. An
-attestation never gates, so this can leave its trend figures incomplete; it cannot turn a gating run
-green, because a gating run does not read the budget (**by construction**).
-
 **Claim labels:** shards cover every case, stop at one per case and fail when one cannot run:
 **demonstrated by** the `test_mutate_*shard*` cases in `tools/refimpl/test_tooling.py`, with the
 runner shimmed. That the three binaries fit on CI is **not demonstrated** until #1374 and #1482 run.
 
 **Ruling:** PENDING for both: shards on the gating path, and the time budget. **Amends:** none.
 **Supersedes:** none. **Related:** #1426, #146, #1371, #1374, #1482.
-
----
-
-**Ruling:** PENDING for the time budget. **Amends:** none. **Supersedes:** none.
-**Related:** #1426, #146, #1371, #1374, #1482.
 
 ---
 
@@ -9344,6 +9326,8 @@ a bug fix, and needs its own issue — the rotation would have to be re-derived 
 2026-12-20 #155 entry's §6 ruling left unstated, and it does not disturb the 2026-12-23 entries
 above. **Related:** #1127, PR #1482 (red-team finding 2 at `b8de859`), #155, #157 (`ERR_BUSY`
 back-off), #110 F2(b), `docs/trunk-link-layer.md` §6, §7, spec FR-002, SC-003.
+
+---
 
 ## 2026-12-26 — #1127: §6's staleness bound names *status*, which §6's own alternation refreshes at half the poll rate
 
