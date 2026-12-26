@@ -240,6 +240,23 @@ const said = (w, re) => w.log.some(l => re.test(l));
     check(`a PENDING entry (${shape}) still merges`, mergedIt(w));
   }
 
+  // #1463: an entry can record a decision by its HEADING alone, with no `Ruling:` field at all.
+  for (const h of ['## 2026-12-23 — Maintainer rulings on the review follow-ups (#1111)', '## 2026-12-21 — Maintainer ruling: option (a)',
+                   '## 2026-09-11 — Ruling: the clause is dropped', '### Maintainer’s ruling', '## 2026-09-13 — Ruling recorded: counted per bus']) {
+    w = oqPR([oq('@@\n+' + h + '\n+\n+1. **#1111 — adopted.** Do it.\n')]);
+    await run(w);
+    check(`a ruling recorded by heading (${h.slice(0, 44)}) is held`, !mergedIt(w) && said(w, /ruling/i));
+  }
+  for (const h of ['## 2026-11-24 — T039 (#710): PROPOSED ruling — a floor for events', '## 2026-12-26 — #1112: the delay, and which ruling it applies',
+                   '## 2026-12-22 — A module advertising `desc_len = 0` (applying the 2026-12-21 ruling)']) {
+    w = oqPR([oq('@@\n+' + h + '\n+\n+**Ruling:** PENDING — human\n')]);
+    await run(w);
+    check(`a heading that only mentions a ruling (${h.slice(0, 44)}) still merges`, mergedIt(w));
+  }
+  w = oqPR([oq('@@ -1,2 +1,4 @@\n ## 2026-12-23 — Maintainer rulings on the review follow-ups\n+\n+## 2026-12-24 — a question\n')]);
+  await run(w);
+  check('an existing ruling heading shown as diff context does not hold', mergedIt(w));
+
   w = oqPR([oq('@@\n+**Ruling:** PENDING — human. Recommended: keep `agent_retry_max` at 0.\n')]);
   await run(w);
   check('a PENDING entry with a recommendation still merges', mergedIt(w));
@@ -267,7 +284,9 @@ const said = (w, re) => w.log.some(l => re.test(l));
   for (const [name, f] of [['protocol YAML', 'protocol/omgp-protocol.yaml'], ['golden vectors', 'tests/vectors/v1.json'],
                            ['spec doc', 'docs/protocol-l3.md'], ['governance', 'docs/GOVERNANCE.md'],
                            ['workflows', '.github/workflows/ci.yml'], ['CLAUDE.md', 'CLAUDE.md'],
-                           ['pipeline definition', 'pipeline.sh'], ['mutation policy', 'tools/mutate.cfg']]) {
+                           ['pipeline definition', 'pipeline.sh'], ['mutation policy', 'tools/mutate.cfg'],
+                           ['agent instructions', '.claude/skills/speckit-plan/SKILL.md'], ['agent settings', '.claude/settings.json'],
+                           ['third-party pins', 'tools/requirements.txt']]) {
     w = world({prs: [PR(['agent-authored', 'risk:t1'])], comments: {94: clean(HEAD)}, files: {94: [f]}});
     await run(w);
     check(`CODEOWNERS: ${name} (${f}) is never auto-merged`, !mergedIt(w) && said(w, /CODEOWNERS-owned path/));
