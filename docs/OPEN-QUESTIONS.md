@@ -9414,3 +9414,44 @@ DUE in" (that entry's analysis stands; only its 10 ms figure is replaced). **Rel
 #1482 (red-team findings 1 and 2 at `6e2cbab`), #155, #1360, #110 F2(b),
 `docs/trunk-link-layer.md` §6 step 1 and §6 "Status-poll capacity and staleness", spec FR-002,
 FR-015, SC-002.
+
+---
+
+## 2026-12-26 — #1347: ruling R3 (2026-12-22) implemented — FR-026's hold is keyed to (backplane, slot)
+
+**The ruling recorded here** is the maintainer's, given in session on 2026-12-22 (#1116 R3; item 9 of
+the 2026-12-22 entry "Maintainer rulings on the f3-core backlog"): FR-026's event-flood hold is keyed
+to **(backplane, slot)**, not to the node id FR-010 recycles, so a slot flap cannot shed it. A
+different module placed in the held slot inherits the remainder of the hold; that cost is accepted.
+
+**Evidence**, all in `tests/unit/test_core_events.cpp`, each failing before the change except the last:
+
+- *The hold survives a flap, by both release paths* (slot reported empty; `slot_count` shrunk past
+  it) — `FR-026/#1347: a slot flap does not shed the hold …`, end to end over the mock link.
+- *The key, both halves* — `FR-026/#1347: the hold is keyed to (backplane, slot) …`.
+- *One clear per episode* — `FR-026/#1347: NodeEventFaultCleared is reported once per fault episode …`.
+- *The run still ends at (re)discovery* — `FR-026/FR-010/#1347: only the hold survives a flap …`. It
+  passed before the change too: it pins what the ruling leaves alone.
+
+`tests/scenarios/f06-flap-sheds-hold.yaml` is shape-checked only until F4's runner exists.
+
+**Two choices the ruling does not make**, both made on what this entry takes to be a safe default:
+
+1. *Which node the clear names.* FR-026 requires the clear to be reported, and after a flap the id the
+   fault named may belong to another module. A clear names the id the held slot has when the hold ends.
+   If the slot is **empty** at that instant no id names it, so the report carries the backplane address
+   in `node_id` and the slot in `slot` — the shape `NodeIdPoolExhausted` already uses. Alternatives:
+   name the original id (it can clear a fault some other module is really in), or report nothing (an
+   episode that never ends for the application).
+2. *Where a vacant slot's hold is kept.* One `uint64_t` per representable slot in `BackplaneRecord`,
+   8 × 232 × 15 = 27,840 bytes of fixed storage. A small shared table would take a few KB, but is safe
+   only under an argument that it cannot overflow, about a defence against the peer filling it. If that
+   RAM is wanted back on the ESP32-S3, the table is the alternative to rule for.
+
+**Not closed, deliberately:** a module that answers `remaining_count == 0` once per 255 answers is still
+never faulted (accepted at round 9 of PR #952), and one whose slot flaps before its 256th answer still
+restarts its run, because FR-026 ends the run at (re)discovery and the ruling moves only the hold.
+
+**Recommendation:** ratify both choices as built.
+**Ruling:** the key — human, 2026-12-22 (R3). Choices 1 and 2 — pending, human. **Amends:** none.
+**Supersedes:** none. **Related:** #1347, #1116, #1017, PR #952, spec FR-010, FR-015, FR-026, SC-006.
