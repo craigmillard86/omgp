@@ -508,4 +508,20 @@ async function finalize({ github, context, core, env }) {
   core.setFailed(`agent-noop: review-fix on #${pr} produced nothing after ${spent} — ${env.REASON || 'no output'}; attempt ${attempt}, needs-human ${escalated ? 'applied' : 'NOT applied'}, job failed (#361).`);
 }
 
-module.exports = { detect, finalize, readFigures, isVerdict, isFixer, retryBudget, closingRefs, closingIssues };
+// #1505: `--model` says what was asked for; the result record's `modelUsage` says what ran. A dated
+// or context-suffixed form of the pinned id is the same model; any other id is not.
+function checkModel({ core, env }) {
+  if (!env.EXEC_FILE) return;                    // no run to judge; detect reports that case
+  if (!env.PINNED) { core.setFailed('model-check: PINNED is empty — nothing to compare against'); return; }
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(env.EXEC_FILE, 'utf8')); }
+  catch (e) { core.setFailed(`model-check: execution file unreadable (${e.message}) — the model used is unknown`); return; }
+  const rec = [].concat(raw).reverse().find(x => x && typeof x === 'object' && x.modelUsage);
+  if (!rec) { core.setFailed('model-check: the execution file has no modelUsage — the model used is unknown'); return; }
+  const used = Object.keys(rec.modelUsage);
+  const same = id => id.startsWith(env.PINNED) && /^(-\d{8})?(\[[^\]]*\])?$/.test(id.slice(env.PINNED.length));
+  if (used.some(same)) { core.info(`model-check: ran on ${env.PINNED}`); return; }
+  core.setFailed(`model-check: pinned to ${env.PINNED} but the run used ${used.join(', ') || 'no model'} (#1505). The agent's work is kept; check the pin.`);
+}
+
+module.exports = { checkModel, detect, finalize, readFigures, isVerdict, isFixer, retryBudget, closingRefs, closingIssues };
