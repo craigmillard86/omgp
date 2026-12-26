@@ -9291,3 +9291,89 @@ a bug fix, and needs its own issue — the rotation would have to be re-derived 
 2026-12-20 #155 entry's §6 ruling left unstated, and it does not disturb the 2026-12-23 entries
 above. **Related:** #1127, PR #1482 (red-team finding 2 at `b8de859`), #155, #157 (`ERR_BUSY`
 back-off), #110 F2(b), `docs/trunk-link-layer.md` §6, §7, spec FR-002, SC-003.
+
+## 2026-12-26 — #1127: §6's staleness bound names *status*, which §6's own alternation refreshes at half the poll rate
+
+**Context:** the red-team pass on PR #1482 (at `6e2cbab`) measured that above P a backplane's
+**status and `event_pending`** refresh every **2 × ⌈N / P⌉ superframes** — 20 ms at N = 15 — on a
+fully healthy rig with no trunk §7 hold of any kind, where `docs/trunk-link-layer.md` §6's second
+bullet states "the **staleness bound** on a backplane's status and `event_pending` count is
+⌈N / P⌉ × T_poll — 10 ms for the 15-address maximum at the reference rate". The factor is **two**,
+and it is not the §7 composition the 2026-12-23 entry above records: it is present with every
+backplane due in every superframe.
+
+**Why.** §6 step 1 defines a status poll as "GET_STATUS or BP_SLOT_MAP **alternating**", and the
+status block §6's bound names travels only in the GET_STATUS response
+(`protocol/omgp-protocol.yaml`, `PAYLOAD_INFO`: the `GET_STATUS` response carries `state`,
+`fault_code`, `uptime_s` and `event_pending`; `BP_SLOT_MAP`'s response is `slot_count` + `bitmaps`
+and carries no status block at all). So a backplane's status arrives on every *second* poll of its
+own, whatever the regime, and the POLL period §6's first clause bounds at ⌈N / P⌉ superframes is
+half the STATUS period its second clause bounds at ⌈N / P⌉ × T_poll. **The two clauses of that
+bullet are jointly unsatisfiable for any schedule that keeps BP_SLOT_MAP in the rotation.** Labelled
+per CLAUDE.md rule 11: *by construction* from the generated `PAYLOAD_INFO` table and §6's own two
+sentences, and *demonstrated* at N = 2, 4, 6 and 15 by `#1127/trunk §6: a backplane's STATUS and
+event_pending refresh every 2 x ceil(N/P) superframes — TWICE the figure §6's staleness sentence
+states` (`tests/unit/test_core_scheduler.cpp`). Written first in its failing form — with ⌈N / P⌉ in
+place of 2 × ⌈N / P⌉ it fails at N = 15 — then committed in the form the engine satisfies.
+
+**What is pre-existing and what #1127 added.**
+
+- *Pre-existing, by construction from code #1127 does not touch:* at every N, on `main`, a healthy
+  backplane is polled every superframe and its status arrives every **second** superframe, i.e.
+  2 × T_poll where §6's bound at N ≤ P is 1 × T_poll. The withdrawn pre-#110 sentence in §6 ("an
+  event is host-visible within … ≤ 2 × T_poll") is exactly that figure, so the alternation factor
+  was in the document's own arithmetic before the two-regime rule replaced it. `main`'s absolute
+  figure is 4 ms, comfortably inside 10 ms, which is why nothing measured it until now.
+- *Added by #1127, by construction from the Poll phase of `issue_next()`:* the factor now multiplies
+  ⌈N / P⌉ rather than 1. The formula ⌈N / P⌉ × T_poll is therefore exceeded by the factor 2 at
+  **every** N, as it already was on `main`; the document's absolute **10 ms** figure is first
+  exceeded at **N = 7** (12 ms), reaching **20 ms at N = 15** — at N ≤ 6 the status period is 8 ms
+  or less. Per-backplane alternation (#1127) is not the cause: global superframe parity gave half
+  the rig *no GET_STATUS at all* above P, which is strictly worse.
+- *Also affected, and not previously disclosed:* `sc002_bound_us()`
+  (`tests/unit/test_core_events.cpp`) is `(2⌈N / P⌉ + 2) × T_poll`, exactly twice §6's amended
+  latency sentence (`docs/trunk-link-layer.md:76`, "(⌈N / P⌉ + 1) × T_poll"), for this same reason
+  and at every N including N ≤ P, where it is the pre-existing 4 × T_poll. It is a faithful
+  derivation of **SC-002's** own formula ("that module's backplane's status-poll period plus two
+  superframe periods"), *not* of §6's latency sentence; PR #1482's description said otherwise and is
+  corrected on that branch.
+
+**Why the engine was not changed instead.** Meeting §6's figure means taking BP_SLOT_MAP out of the
+status-poll rotation entirely — interleaving it at any cadence leaves one ⌈N / P⌉ gap in the
+GET_STATUS series, so no partial measure helps — and giving slot-map refresh a cadence of its own.
+§6 defines no such cadence, spec 003 asks for none, and the 2026-12-20 ruling fixed the rotation as
+"round-robin, P per superframe". Inventing one would be speculative implementation of unspecified
+behaviour (CLAUDE.md working agreements), and it would also change `main`'s transcript at N ≤ P,
+which #1127 is required to leave byte-for-byte alone. No code, test, threshold or bound is changed
+by this entry; the quantity is now measured where it was not measured before.
+
+**Proposed amendment to the second bullet and the latency sentence of `docs/trunk-link-layer.md` §6**
+(a human's edit; agents may not edit that file — `docs/OPERATING-POLICY.md` §2). This supersedes the
+replacement text proposed in the 2026-12-23 entry above, which kept the 10 ms figure and is
+therefore still false at `6e2cbab`; it folds that entry's §7 clause in unchanged:
+
+> - **Above P**, status polls are issued round-robin, P per superframe, and every enrolled backplane
+>   that is due is polled at least once every ⌈N / P⌉ superframes. Because step 1 alternates
+>   GET_STATUS with BP_SLOT_MAP and only GET_STATUS carries the status block, the **staleness
+>   bound** on a backplane's status and `event_pending` count is 2 × ⌈N / P⌉ × T_poll — 20 ms for
+>   the 15-address maximum at the reference rate, 4 ms at N ≤ P — measured from the superframe in
+>   which the backplane is next due. A backplane §7 is holding (inside an `ERR_BUSY` back-off, or
+>   SUSPECT between its §7 polls) is not due, takes no slot, and its status may be as stale as that
+>   hold plus one such window; §7's cadences, not this bound, govern how often it is polled.
+>
+> Worst-case control latency is then calculable from N: an event on a module is host-visible within
+> (backplane module-poll period) + (2 × ⌈N / P⌉ + 1) × T_poll, plus the wait for a demand slot …
+
+**Recommendation:** ratify the amendment as worded. The alternative — holding §6's 10 ms and moving
+BP_SLOT_MAP to a discovery cadence of its own — is a new scheduling rule, needs its own issue and
+its own ruling on how often a slot map must be re-read, and would be the better answer if a 20 ms
+`event_pending` latency at the 15-address maximum is judged too slow for FR-015/SC-002. That is a
+product judgement, not a defect in this implementation. Either way the engine stands as built, and
+`sc002_bound_us()` tracks whichever figure is ratified.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** the proposed §6 replacement text in
+the 2026-12-23 entry "#1127: trunk §6's staleness bound counts only the superframes a backplane is
+DUE in" (that entry's analysis stands; only its 10 ms figure is replaced). **Related:** #1127, PR
+#1482 (red-team findings 1 and 2 at `6e2cbab`), #155, #1360, #110 F2(b),
+`docs/trunk-link-layer.md` §6 step 1 and §6 "Status-poll capacity and staleness", spec FR-002,
+FR-015, SC-002.

@@ -379,6 +379,19 @@ bool CoreEngine::issue_next(uint64_t now_us) {
             // of the two opcodes for ever — no BP_SLOT_MAP, so no slot-map discovery, for half the
             // rig. A backplane's FIRST poll still takes the parity, so a rig polled every
             // superframe (N <= P, all due) issues the same opcode in the same superframe as before.
+            //
+            // THE COST, and §6's second divergence: `state`, `fault_code`, `uptime_s` and
+            // `event_pending` ride only in the GET_STATUS response, so alternation refreshes them
+            // on every SECOND poll of a backplane — above P that is 2 x ⌈N / P⌉ superframes, 20 ms
+            // at N = 15, where §6's staleness sentence states ⌈N / P⌉ x T_poll and "10 ms for the
+            // 15-address maximum" for that very quantity. §6 mandates both the alternation (step 1)
+            // and the figure, so the two cannot both hold while BP_SLOT_MAP is in the rotation; the
+            // factor is 2 on `main` as well (status every 2nd superframe at every N), and this
+            // feature carries it into the round-robin rather than introducing it. DEMONSTRATED by
+            // `#1127/trunk §6: a backplane's STATUS and event_pending refresh every 2 x ceil(N/P)
+            // superframes ...`; recorded, with the amendment §6 needs, in docs/OPEN-QUESTIONS.md
+            // (2026-12-26, #1127). Not resolved here: dropping BP_SLOT_MAP from the rotation needs
+            // a discovery cadence §6 does not define (CLAUDE.md: nothing speculative).
             BackplaneRecord& bp = backplanes_[idx];
             const bool slot_map =
                 bp.polled_before ? !bp.last_poll_slot_map : (superframe_ & 1u) != 0u;
