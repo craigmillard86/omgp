@@ -113,19 +113,30 @@ uint64_t unstuffed_frame_bytes(size_t l3_payload) {
 // backplane unpolled at that rate for as long as it is in use; one per superframe is the most §6
 // allows that still polls anything. NEVER ABOVE kBackplaneAddrs, which also bounds the loop.
 uint8_t status_poll_capacity(uint32_t bit_rate) {
+    // mutant-ok(equivalent, cxx_init_const): payload_bounds() overwrites it, and nothing reads it.
     uint8_t resp_min = 0;
     // GET_STATUS's response is fixed-length in the YAML (PAYLOAD_INFO), so payload_bounds()
     // cannot fail for it; LIMIT_max_l3_payload is the bound it would fall back to if it did.
+    // mutant-ok(equivalent, cxx_init_const): payload_bounds() overwrites it before it is read.
     uint8_t resp_max = LIMIT_max_l3_payload;
+    // mutant-ok(equivalent, cxx_init_const): payload_bounds() overwrites it, and nothing reads it.
     bool opaque = false;
     (void)l3::payload_bounds(OP_GET_STATUS, l3::Dir::Response, resp_min, resp_max, opaque);
     const uint64_t byte_us = link::byte_time_us(bit_rate);
     // Both requests carry an empty payload (PAYLOAD_INFO: GET_STATUS and PING requests are 0..0).
     const uint64_t frames = unstuffed_frame_bytes(0) + unstuffed_frame_bytes(resp_max);
     const uint64_t poll_us = frames * byte_us + TRUNK_T_turn_max_us + TRUNK_T_gap_us;
+    // trunk §9 has two rates, and link/health.hpp refuses any other. At both, the probe and the
+    // P-th poll leave enough slack that the changes labelled below give the same P (3 and 1):
+    // probe 380 us becomes 251 or 280 us at the reference rate, 1368 us becomes 250 or 1268 us
+    // at the fallback rate, and no sum lands exactly on T_poll. Computed from the generated
+    // constants on 2026-12-26; a change to a timing constant or a frame length can end it.
+    // mutant-ok(equivalent, cxx_mul_to_div, cxx_add_to_sub): the same P at both rates; see above.
     const uint64_t probe_us = unstuffed_frame_bytes(0) * byte_us + TRUNK_T_resp_us + TRUNK_T_gap_us;
     uint8_t p = 0;
+    // mutant-ok(equivalent, cxx_lt_to_le): P is 3 or 1, so the 15-address bound is never reached.
     while (p < kBackplaneAddrs &&
+           // mutant-ok(equivalent, cxx_le_to_lt): no sum equals T_poll at either rate; see above.
            probe_us + (static_cast<uint64_t>(p) + 1u) * poll_us <= TRUNK_T_poll_us) {
         ++p;
     }
@@ -1348,6 +1359,7 @@ uint64_t CoreEngine::fair_share_us() const {
         }
     }
     const size_t capacity = status_poll_capacity(wire_rate_);
+    // mutant-ok(equivalent, cxx_lt_to_le): at enrolled == capacity both arms are the same value.
     const size_t carried = enrolled < capacity ? enrolled : capacity;
     const uint64_t share = budget_.period_us / (static_cast<uint64_t>(carried) + 1u);
     // Floored, so the share cannot shrink below what an honest transaction costs and demote a
