@@ -1,0 +1,1 @@
+Agents may now merge their own green pull requests outside protected paths; run reports, `/harvest`, issue-filing rules, git hygiene and per-PR changelog entries are added from orion, selectively (see `docs/OPEN-QUESTIONS.md`, 2026-12-26).

@@ -8980,3 +8980,30 @@ entry left assumed, and quantifies — without editing — the CRC residual the 
 field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1343, #1327, #160,
 #110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §3.1 (the IDENTIFY response layout),
 §4, §4.1 (PARAM).
+
+## 2026-12-26 — Selective orion adoption: agent merge outside protected paths, run reports and /harvest, issue-filing and git rules, per-PR changelog
+
+**Status: RATIFIED by the maintainer** (2026-12-26, in session). Question put: how much of orion
+(the HIG-Vanguard repo-level framework used in the Weave repo) to adopt. Answers: merge policy
+"**Agent merges all but protected paths (Recommended)**"; extras "Run reports + /harvest",
+"Issue-filing rules", "Branch and worktree hygiene", "Changelog file per pull request". Not chosen:
+orion's literal merge rule, installing `orion.sh`/`.claude/orion/`, the `@BASE_CLAUDE.md` include,
+`/dev-next`, the develop/release branch and default-branch change, branch-limit hooks.
+
+**What this amends.** `docs/OPERATING-POLICY.md` §2 ("Agents MUST NOT ... Merge to `main`") and §3
+("Every merge") — both stale against GOVERNANCE §1, which since 2026-09-02 already lets the
+`agent-merge` workflow merge agent PRs at or below `auto_merge_max_tier`. They now say what is true:
+an agent may squash-merge its own green PR that touches no protected path, and may never merge a
+protected-path, `needs-human` or `risk:t3` PR or bypass branch protection. `docs/GOVERNANCE.md` §1
+gets one clause saying the same boundary applies to in-session merges. `CLAUDE.md` gains "Delivery
+conventions (from orion)". **Supersedes:** nothing; the 2026-08-31/09-02/09-12 merge rulings stand.
+
+**What this does NOT change (CLAUDE.md rule 11).** (1) Branch protection's "one human review" is a
+GitHub setting; this change cannot and does not alter it, so an in-session `gh pr merge` on a
+non-protected PR still needs it satisfied — by construction the agent stops, and the maintainer
+either approves or relaxes the setting (human-owed). (2) `specs/**/spec.md` and `contracts/` are
+named protected paths but are not in CODEOWNERS or `risk-score.yml` T3 yet — PR #1472 (open)
+covers that; until it lands the protection is this document's text, a control and not a guarantee.
+(3) The workflows are unchanged: the autonomous loop's behaviour is the same as before. (4) The
+`review-followups.yml` change (bullet follow-ups to the run report instead of one `task` each) is a
+protected path and is filed as an issue, not made here.

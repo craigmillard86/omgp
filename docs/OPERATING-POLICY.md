@@ -24,6 +24,10 @@ and a claim is a visible label + comment that any human can revoke by
 removing `in-progress`.
 
 Agents MAY, unattended:
+- Squash-merge a pull request they authored when it touches no protected
+  path and every check and required verdict is green at its head
+  (CLAUDE.md "Delivery conventions"; the `agent-merge` workflow does the
+  same for the autonomous loop, GOVERNANCE §1; ruled 2026-12-26)
 - Create branches; commit; open and update pull requests (labelled
   `agent-authored` and `feature:<id>` where applicable; `<id>` is an id
   from `tools/gh-setup.sh` — `f1-codecs` … `f5-cli`, ruling 2026-08-29)
@@ -33,8 +37,10 @@ Agents MAY, unattended:
 - Regenerate `build/gen/` outputs via `tools/codegen.py`
 
 Agents MUST NOT, ever:
-- Merge to `main` or modify branch protection, workflows' permissions, or
-  repository settings
+- Merge a PR that touches a protected path or is labelled `needs-human` /
+  `risk:t3` (CLAUDE.md "Delivery conventions"), merge on a red or pending
+  check, bypass branch protection (`--admin`), or modify branch protection,
+  workflows' permissions, or repository settings
 - Edit `protocol/omgp-protocol.yaml`, any file under `tests/vectors/`, the
   three documents in `docs/` (spec, protocol-l3, trunk-link-layer), or this
   policy — these are human-ruling artefacts; propose changes via issue
@@ -46,7 +52,9 @@ Agents MUST NOT, ever:
 
 ## 3. Human-required decision points
 
-- Every merge (branch protection enforces `ci-gate` + one human review)
+- Every merge of a PR that touches a protected path, is labelled
+  `needs-human`/`risk:t3`, or is human-authored (branch protection enforces
+  `ci-gate` + one human review)
 - Protocol changes (YAML + docs move together, human-authored or
   human-ratified)
 - Golden-vector regeneration (requires justification in the commit message)

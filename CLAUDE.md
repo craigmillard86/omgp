@@ -168,3 +168,43 @@ telemetry reads exactly these signals and nothing else.
   offered as evidence, state what the output would have been if the claim
   were false; if identical, the evidence supports nothing and must not be
   cited.
+
+## Delivery conventions (from orion)
+
+Selected from orion on 2026-12-26 (`docs/OPEN-QUESTIONS.md`, "Selective orion adoption"); not the orion
+framework itself. Where this section and orion's text differ, this file wins.
+
+**Agent merge.** An agent squash-merges a pull request it authored, on its own, when ALL hold at one head:
+every check is green ("no checks reported" counts as red: poll for the run first, the host can take
+minutes), the verdicts the `agent-merge` workflow requires for the PR's tier are clean, the PR is mergeable
+and not a draft or fork. Use `gh pr merge <n> --squash --match-head-commit <head sha>`, never `--admin`,
+never `--delete-branch` from a worktree (delete the branch afterwards, local and remote). If branch
+protection refuses (the required human review), stop and tell the maintainer: that is the maintainer's
+step, never a bypass. **A human merges** any PR that touches a protected path — `docs/omgp-spec*`,
+`docs/protocol-l3.md`, `docs/trunk-link-layer.md`, `protocol/omgp-protocol.yaml`, `tests/vectors/**`,
+`specs/**/spec.md` and `specs/**/contracts/`, `CLAUDE.md`, `docs/GOVERNANCE.md`, `docs/OPERATING-POLICY.md`,
+`.github/workflows/**`, `tools/mutate.cfg` — and any PR labelled `needs-human`, `risk:t3` or
+`outside-change`, and any diff that records a ruling in `docs/OPEN-QUESTIONS.md` (the existing
+`agent-merge` guard). The agent merges one of these only on the maintainer's explicit word for that PR.
+
+**Filing issues.** Before filing, search open AND closed issues (`gh issue list --state all --search`):
+something that covers it, or was closed `not_planned`, means do not file; never defer to a closed issue.
+Never file "to be safe". File an issue straight away only for a critical finding (data loss, security, a
+broken release); everything else goes in the run report (`docs/RUN-REPORTS.md`) and is decided at
+`/harvest`. A small, safe finding in a file you are already changing is fixed now.
+
+**Run reports and harvest.** A session that finishes a task appends a report to its `audit/<login>`
+branch (never merged to `main`); `/harvest` (a person runs it) turns the pile into few grouped tickets.
+At 10 unharvested notes, end your report with `Harvest due: run /harvest`.
+
+**Git hygiene.** Never rebase, never `git stash` (a shared stack: use a WIP commit), update a branch by
+merging `origin/main` into it, never `git add -A`, never `--no-verify`, never force-push unless the
+maintainer asks for that push, never delete work you did not create. Remove a worktree and its branches
+once its PR merged. A session may start with `git pull --ff-only` on its branch (never a merge or force).
+
+**Changelog.** Every PR adds one `docs/changelog/<YYYY-MM-DD>-<branch>.md` (one line; see its README).
+
+**Where omgp wins over orion.** Tests precede implementation with the RED commit pushed first (rules 8,
+11), and the suite is run by the stage that owns it plus CI — CI's result is the evidence, but omgp's
+local pipeline run before a push is not skipped; human rulings, T3, the spec documents and golden vectors
+keep their human owners; `needs-human` stays a stop sign for agents.
