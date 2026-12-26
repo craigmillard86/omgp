@@ -640,10 +640,10 @@ def test_review_followups_wiring():
     # Presence pins only; behaviour (both threshold directions, word order) is the harness's job.
     assert ">= 0.9" in script, "dedup threshold must be the calibrated 0.9"
     assert "sameOrder(" in script, "dedup must respect word order (#341 red team round 2)"
-    # #134 guardrail 2, implemented 2026-09-12: MEDIUM+ only, and the tag is recognised backticked
+    # [HIGH] only (#1489; was #134 guardrail 2's MEDIUM+), and the tag is recognised backticked
     # as well as bare — the old bare-only strip never fired on real verdicts. Behaviour is the
     # harness's job; this pins that the guard exists at all.
-    assert "severityOf(" in script and "SEVERITY" in script, "the filer must apply #134's MEDIUM+ threshold"
+    assert "severityOf(" in script and "SEVERITY" in script, "the filer must apply the [HIGH]-only threshold (#1489)"
 
 
 NOOP_WORKFLOWS = (("agent-dispatch.yml", "implement", "ISSUE"), ("review-fix.yml", "fix", "PR"))
@@ -1558,8 +1558,8 @@ def test_round_budget_fails_closed_on_an_unreadable_or_disabled_budget(tmp_path)
 
 def test_round_budget_is_wired_into_both_verdict_prompts():
     """The budget only ever LOOSENS what blocks, so its own guardrails are the safety: the
-    [HIGH] escape hatch, the regression clause, the false-claim clause, and "filed, not
-    dropped". Pinned the same way #136's were, after the same lesson."""
+    [HIGH] escape hatch, the regression clause, the false-claim clause, and "scheduled, not
+    dropped" -- which since #1489 holds only for [HIGH]; rewording the prompts is #1509. Pinned the same way #136's were, after the same lesson."""
     for wfn, job in (("claude-review.yml", "review"), ("red-team.yml", "attack-pr")):
         prompt = _verdict_prompt(wfn, job)
         assert "ROUND BUDGET" in prompt, f"{wfn} dropped the round budget clause"
@@ -1567,15 +1567,15 @@ def test_round_budget_is_wired_into_both_verdict_prompts():
         assert "steps.rounds.outputs.previous_head" in prompt, f"{wfn} previous head unwired"
         assert "`[HIGH]`" in prompt, f"{wfn} dropped the HIGH escape hatch"
         assert "SINCE the previous verdict head" in prompt, f"{wfn} dropped the regression clause"
-        assert "scheduled, not dropped" in prompt, f"{wfn} must route past-budget findings to issues"
+        assert "scheduled, not dropped" in prompt, f"{wfn} must route past-budget findings to FOLLOW-UPS"
         assert "## FOLLOW-UPS" in prompt, f"{wfn} needs the section review-followups.yml consumes"
 
 
 def test_verdict_prompts_require_a_severity_tag_on_every_follow_up():
     """#951: 471 of 487 bot-filed follow-ups were UNTAGGED, so review-followups.yml's [LOW]
     filter (#134 guardrail 2) almost never fired — it can only drop what the reviewer tagged.
-    The filer still files an untagged bullet (a recorded judgement: fail toward filing), so the
-    lever is the prompt. Both verdict-emitting reviewers must demand a tag on every bullet and
+    Since #1489 the filer files only [HIGH], so an untagged bullet is NOT filed and the tag
+    matters more; the prompts still describe the old rule (#1509). The lever is the prompt. Both verdict-emitting reviewers must demand a tag on every bullet and
     say LOW is not filed. Presence pin only: whether a model obeys is measured on real traffic
     (tag rate of filed issues), not proved here."""
     for wfn, job in (("claude-review.yml", "review"), ("red-team.yml", "attack-pr")):
