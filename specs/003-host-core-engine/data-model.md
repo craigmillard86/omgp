@@ -217,7 +217,8 @@ struct DescriptorCacheEntry {
 ## 6. Demand items (R-07)
 
 Three fixed-capacity ring buffers (`LIMIT_max_nodes` entries each), drained in this fixed
-order every superframe after status polls and the enrolment probe (spec FR-020, R-07):
+order every superframe after status polls and the enrolment probe (spec FR-020, R-07) — plus a
+fourth, drained ahead of all three (amended 2026-12-22, #1112; see the note after the block):
 
 ```cpp
 struct EventDrainItem { uint8_t node_id; };  // GET_EVENT to node_id; repeated while event_pending > 0
@@ -236,6 +237,31 @@ struct ParamOpItem {
                                  // (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
 };
 ```
+
+*(Amended 2026-12-22, #1112: maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on the f3-core backlog", item 5 — gap 3 of the 2026-12-20 entry "T034-T036 (#704-#707):
+the shapes User Story 3 needed that `data-model.md` §6 and `contracts/core-cpp.md` do not give",
+option (a), ratify the order as built.)* The engine has **four** demand rings, not three. The
+fourth carries the accepted channel switch (spec FR-011, `contracts/core-cpp.md` §Engine
+`select_channel()`), also `LIMIT_max_nodes` deep and holding at most one item per node:
+
+```cpp
+struct ChannelSwitchItem { uint8_t node_id; uint8_t channel; };  // SELECT_CHANNEL; absolute
+                                                                  // channel index (rule 2)
+```
+
+Drain order every superframe's demand phase: **channel switches first**, then the FR-020 floor
+arbitration, then event drains, descriptor chunks and parameter operations as above. The channel
+ring is not subject to the FR-020 floor and a pending switch does not count as non-event demand
+work, so a burst of queued switches is served ahead of every pending event. The cost was measured
+and accepted with the ruling: `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): ..."
+pins the event's delay at 3 superframes behind 12 switches and 54 behind 111 (the largest burst
+of switches queued for OTHER nodes — `select_channel()` also admits the event's own node, so a
+burst of 112 is reachable, and PR #1371's red team REPORTED it at 112 superframes on a
+scratch harness before #1127 — not pinned by any committed case, and not an extrapolation from the
+pins). The second pin was 111 until #1127 capped the status polls of a superframe at P. Both are
+longer than SC-002's period, and SC-002 excepts exactly this case (amended 2026-12-23, #1407); the
+same amendment is recorded at `research.md` R-07.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 
@@ -427,7 +453,34 @@ struct ParamResultDelivery { ParamRequestId id; ParamResult result; };
 // uint32_t dropped_deliveries_ = 0;  // enqueue onto a full ring refuses (drop-newest) and
                                        // counts here rather than silently reordering or
                                        // evicting an older, possibly more urgent, notice
+// uint32_t dropped_lifecycle_deliveries_ = 0;     // #1061: the same refusals, split by
+// uint32_t dropped_param_result_deliveries_ = 0;  // ring; the two always sum to the total
 ```
+
+*(Amended 2026-12-22, #1113.)* **Per-stream counts (#1061).** Every refusal increments
+`dropped_deliveries_` and exactly one of the two per-stream counts, so an application can tell a
+lost lifecycle notice from a lost parameter result; `dropped_deliveries()` keeps its meaning (the
+total). All three are read-only accessors of the same name. **Owed health reports (#1066).** A
+module's `NodeSuspect`, `NodeOffline` or `NodeRecovered` that the lifecycle ring has no room for is
+*owed*, not dropped — the engine records per node what the application has been told and re-offers
+the difference once per superframe, in trunk §7's order (`NodeRecovered` for an episode the
+application was told of, then `NodeSuspect`, then `NodeOffline`). These three kinds are therefore
+offered **only into a ring with room**, so none of the three counters ever moves for them: a counter
+that moved for a notice still on its way would be a false report of loss. So the application never
+receives `NodeOffline` for a module whose `NodeSuspect` it did not receive. *(Amended again
+2026-12-22, red team round 2.)* A later transition of the same module may **cancel** an owed report
+rather than let it land — the engine converges what the application has been told towards the
+latched state, so a report the state has moved past is never offered again. A cancelled report is
+reported nowhere and counted nowhere, and that is a **class**, not a single case: an owed
+`NodeSuspect` or `NodeOffline` cancelled by the module recovering (an episode that opened and
+closed entirely while the ring was full is one shape of this) and an owed `NodeRecovered` cancelled
+by a fresh degrade. What the application loses is the knowledge that an intermediate transition
+happened; what it never loses, for a module that stays in use, is agreement about the module's
+*current* state — which is why no count is raised: module health is readable through the callback
+stream alone, so a count here would name nothing the application could re-read. Recorded in
+docs/OPEN-QUESTIONS.md (2026-12-22) as a ruling a maintainer may overturn. Drop-newest, and its
+counting, are unchanged for every other kind, this backplane's own
+`BackplaneSuspect`/`BackplaneOffline` and a departing module's `NodeRemoved` included.
 
 ## 9. Superframe budget state (R-11)
 

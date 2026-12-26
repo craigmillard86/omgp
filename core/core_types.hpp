@@ -292,6 +292,16 @@ struct NodeRecord {
     bool suspect_or_worse = false;    // true once SUSPECT; cleared by a valid answer
     bool offline = false;             // true once TRUNK_offline_after_suspect_ms elapses in
                                       // SUSPECT
+    // #1066: what the APPLICATION has been told of the two latches above — set only when the §8a
+    // ring ACCEPTED the NodeSuspect / NodeOffline, cleared only when it accepted the NodeRecovered
+    // (CoreEngine::report_node_health()). A difference from the latches is a report still OWED
+    // and is re-offered every superframe until the ring has room, so a transition the full ring
+    // refused is neither latched as delivered nor lost (spec FR-022). Reset with the record, so a
+    // departed module owes nothing (its NodeRemoved closes it, FR-010). NOT a data-model.md §3
+    // field, for the same reason silence_unattributed below is not: §3 holds the liveness state,
+    // and this records only how far its §8a delivery has got.
+    bool reported_suspect = false;
+    bool reported_offline = false;
     // One module-addressed transaction of this node's went UNANSWERED while its backplane's own
     // last own-behalf transaction (status poll, slot map or enrolment probe) had answered — a
     // silence whose party is not yet decided. It becomes this module's failure only when the
@@ -481,6 +491,13 @@ struct BackplaneRecord {
     // every poll. May read true with nothing left to settle (a flag cleared by a module's own
     // answer, or by its record being reset) — that costs one idle walk, never a wrong charge.
     bool bridged_silence_outstanding = false;
+    // trunk §6 GET_STATUS/BP_SLOT_MAP alternation, PER BACKPLANE (#1127): whether this backplane
+    // has had a status poll yet, and whether its last one was BP_SLOT_MAP. Its first poll takes
+    // the superframe's parity; every later one is the other opcode. NOT a data-model.md §4 field —
+    // added because under trunk §6's round-robin a backplane's turns can all fall on superframes
+    // of one parity, and the superframe-parity rule it replaces then never sends it BP_SLOT_MAP.
+    bool polled_before = false;
+    bool last_poll_slot_map = false;
     uint8_t consecutive_overrun_superframes = 0;
     // This backplane's own demotion window, exactly as NodeRecord::overrun_history: one bit per
     // charged GET_STATUS, so one per alternate superframe (trunk §6) while it answers.

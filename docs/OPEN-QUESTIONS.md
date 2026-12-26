@@ -9148,6 +9148,499 @@ runner shimmed. That the three binaries fit on CI is **not demonstrated** until 
 
 ---
 
+## 2026-12-23 — #1127: how host-core derives trunk §6's P, and four readings the round-robin needed
+
+**Context:** #1127 implements trunk §6's second status-poll regime (ruled 2026-12-20, the "#155 …
+trunk §6's poll regime is ruled" entry; spec 003 FR-002/FR-028/SC-003/SC-007 amended 2026-12-22 by
+PR #1360). The ruling and the amendment fix the behaviour; they do not say how P is computed, and
+#1127's enrichment comment asked for that to be ruled ((a) a status-poll-shaped figure, (b) a
+floor of 3, (c) a fixed P per rate). The maintainer released the issue on 2026-12-22 with "both
+blockers … cleared", and the issue body's Out-of-scope section allows a poll-specific figure "scoped
+to the poll-capacity calculation". The agent took (a) as the safe default. It is recorded here so
+the reading is visible and can be overruled. *Claim labels (CLAUDE.md rule 11):* each item says
+whether it is by construction or demonstrated, and by which test.
+
+1. **P derivation — (a), nominal, at the rate in use.** `status_poll_capacity()` in
+   `core/core_engine.cpp` computes trunk §6's own construction from generated symbols. A status poll
+   is an unstuffed GET_STATUS request frame, plus `T_turn_max`, plus the unstuffed response frame
+   (PAYLOAD_INFO `resp_max`), plus `T_gap`. A probe is an unstuffed PING frame, plus `T_resp`, plus
+   `T_gap`. P is the largest count with P polls and the probe ≤ `T_poll`. At `TRUNK_bit_rate` this
+   gives 480 µs, 380 µs and P = 3, *demonstrated* by `#1127/trunk §6: this suite's P oracle
+   reproduces the document's own figures` against a test-side oracle (`tests/support/
+   trunk6_capacity.hpp`). It is a NOMINAL figure, not FR-027's measurement: a P that moved with each
+   measured answer would make ⌈N / P⌉ a property of the traffic rather than of the scheduler.
+   FR-027's measured budget still governs demand traffic. The conservative seed in
+   `cost_estimate()` is untouched, as #1127 required. **Not covered:** a BP_SLOT_MAP answer longer
+   than GET_STATUS's 7-byte payload (a backplane of more than 24 slots) costs more than the figure,
+   so that superframe runs past the nominal mandatory time.
+2. **P is never below one.** At `TRUNK_bit_rate_fallback` the count is zero (§6: "a single status
+   poll already exceeds T_poll"). A superframe still carries one poll; otherwise no backplane is
+   polled at that rate. *Demonstrated* by the fallback-rate `[rotation]` case.
+3. **The fair-share floor scales with the rate.** `fair_share_us()` now divides by
+   min(enrolled, P) + 1, as #1127 asked. That alone still demotes every backplane at the fallback
+   rate (measured: 2470 / 2570 µs against a 1000 µs quotient), which #1127's rate-sensitivity
+   criterion forbids. So `kMinFairShareUs` (450, calibrated at the reference rate) is scaled by
+   byte_time(rate in use) / byte_time(`TRUNK_bit_rate`), giving 3870 µs at the fallback rate. This
+   answers the 2026-10-08 entry's open "should the share scale with the wire rate". At the reference
+   rate the floor no longer binds at any enrolment (the quotient bottoms out at 500 µs), *by
+   construction* while P = 3 there. The demotion algorithm itself (counter, threshold, #1322) is
+   untouched.
+4. **A SUSPECT backplane due for its trunk §7 poll takes a slot in that superframe.** #1127's
+   criterion says that, with N = 4 and one SUSPECT, "the three healthy backplanes are each polled
+   every superframe". Its regime-2 criterion and FR-002 as amended say "at most P per superframe".
+   Both cannot hold in the one superframe in ten where the SUSPECT poll is due, because that would
+   be four polls. The cap wins, since it is the ruled §6 rule. In that superframe one healthy
+   backplane slips one superframe, still inside its ⌈N / P⌉ window. In the other nine the SUSPECT
+   backplane takes no slot. *Demonstrated* by `#1127/trunk §7: a SUSPECT backplane takes a rotation
+   slot only in a superframe it is actually polled in`.
+5. **GET_STATUS / BP_SLOT_MAP alternate per backplane, seeded from parity.** A backplane's first
+   poll takes the superframe's parity, as before. Every later poll is the other opcode. A rig polled
+   every superframe therefore issues the same opcodes in the same superframes as before. A SUSPECT
+   backplane, previously polled on one parity for ever (10 superframes apart), now alternates.
+   *Demonstrated* at N = 4, 6, 15 by the alternation `[rotation]` case.
+
+**Recommendation:** ratify 1–5 as built, and record the P derivation in `specs/003-host-core-
+engine/data-model.md` §9 and `research.md` R-11 (Spec Kit artefacts, so a human's edit). If (b) or
+(c) is preferred instead, only `status_poll_capacity()` changes; the rotation does not.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none; item 3 answers the
+2026-10-08 fair-share entry's rate question without editing it. **Related:** #1127, #1360, #110
+F2(b)/F2(c), #1322, the 2026-12-20 #155 entry, the 2026-10-08 fair-share entries,
+`docs/trunk-link-layer.md` §6, §7, spec FR-002, FR-027, FR-028.
+
+---
+
+## 2026-12-23 — #1127: the round-robin regime has landed, so two implementation-status notes now read backwards
+
+**Context:** the red-team pass on PR #1482 (at `cdff468`) found that `docs/trunk-link-layer.md` §6's
+*Implementation status* paragraph still says host-core "implements the first regime only … the
+round-robin regime is document text the engine does not yet implement". At this head that is false:
+`core/core_engine.cpp`'s `status_poll_capacity()` and the Poll phase of `issue_next()` implement the
+second regime. The same stale fact appears twice more: `docs/THREAT-MODEL.md` §6 lists "the
+round-robin status-poll regime of trunk §6 (§4.4) — #1127" among controls "not yet implemented", and
+the 2026-12-20 #155 entry above ends "Host-core implements the first regime only; the rotation is
+tracked in #1127 and is a recorded divergence until it lands". The divergence rule 11 recorded has
+not disappeared — it has **inverted**: the documents now understate the engine instead of overstating
+it.
+
+**Why this entry and not an edit.** `docs/OPERATING-POLICY.md` §2 forbids an agent editing the
+specification, `protocol-l3.md` or `trunk-link-layer.md` "ever — these are human-ruling artefacts;
+propose changes via issue", and every commit that has ever touched `trunk-link-layer.md` or
+`THREAT-MODEL.md` is the maintainer's (`git log --format='%an' -- docs/THREAT-MODEL.md` → one
+commit, `Craig`). So the agent changed neither file and recorded the inversion here, where appending
+is permitted. **No issue carries this proposal**: `gh issue create` is denied in both this branch's
+sandboxes (attempted again in the review-fix pass at `b8de859`), so the verbatim replacement text
+below, plus PR #1482's description, is the whole of the proposal — the wording "proposed the edits as
+an issue" that stood here until the review-fix pass overstated that and is corrected, on this branch,
+before it ever reached `main`. This entry supersedes the 2026-12-20 #155 entry's
+"implements the first regime only" sentence as a statement of fact about the repository; it rules
+nothing and amends no document.
+
+**Proposed replacement for the last sentence of `docs/trunk-link-layer.md` §6** (a human's edit):
+
+> *Implementation status (CLAUDE.md rule 11):* host-core implements both regimes — at N ≤ P it
+> polls every enrolled backplane every superframe, above P the status polls rotate, P per
+> superframe, from a cursor that persists across superframes (#1127). The ⌈N / P⌉ window is
+> *demonstrated* at N = 4, 5, 8 and 15, at every window offset, by the `[rotation]` cases in
+> `tests/unit/test_core_scheduler.cpp`; it is not proved for every N, nor for every interleaving of
+> SUSPECT and `ERR_BUSY` back-off states. P itself is a nominal figure derived from this section's
+> own construction at the rate in use, not FR-027's measurement (2026-12-23 entry, item 1), and the
+> staleness bound assumes superframes do not overrun T_poll — which is assumed, not enforced, and
+> which a `BP_SLOT_MAP` answer from a backplane of more than 24 slots exceeds (same entry, item 1,
+> "Not covered").
+
+**Proposed edit to `docs/THREAT-MODEL.md` §6** (a human's edit): drop the bullet "the round-robin
+status-poll regime of trunk §6 (§4.4) — #1127;" — the regime is code at `cdff468`, so §4.4's
+"Bounded, not removed: trunk §6" is now a control the engine enforces, with the bound as stated
+above. The other four bullets are unaffected: #157, #158, #160, #161 and every backplane-side rule
+are still document text only.
+
+**Claim labels (CLAUDE.md rule 11).** That the engine implements the second regime is *demonstrated*
+by the `[rotation]` cases named above, which fail against `7cb2f0d` and pass at this head. That the
+two document sentences are false at this head follows by inspection of those two files at `cdff468` —
+a fact about the repository's current contents, not a property. Nothing in this entry changes any
+behaviour, test, threshold or bound.
+
+**Ruling:** pending — human (the two document edits). **Amends:** none. **Supersedes:** the
+2026-12-20 #155 entry's "Host-core implements the first regime only … a recorded divergence until it
+lands" sentence, as a fact; that entry's §6 ruling itself stands unchanged. **Related:** #1127,
+PR #1482, #155, #156, #110 F2(b), `docs/trunk-link-layer.md` §6, `docs/THREAT-MODEL.md` §6,
+`docs/OPERATING-POLICY.md` §2.
+
+---
+
+## 2026-12-23 — #1127: trunk §6's staleness bound counts only the superframes a backplane is DUE in
+
+**Context:** the red-team pass on PR #1482 (at `b8de859`) measured that above P a backplane which
+trunk §7 leaves *not due* — inside an `ERR_BUSY` back-off, or a SUSPECT backplane between its §7
+polls — takes no rotation slot and the cursor moves past it, so once it is due again it waits for its
+turn in the ring. Its status staleness is therefore *(the hold) + (up to ⌈N / P⌉ superframes)*, where
+§6's "Above P" bullet states the bound as "⌈N / P⌉ × T_poll — 10 ms for the 15-address maximum",
+with no exception for a backplane §7 is holding. At N = 15 the composed figure reaches 10 superframes
+(20 ms) against the document's 10 ms.
+
+**What is pre-existing and what this feature added.** Labelled per CLAUDE.md rule 11.
+
+- *Pre-existing, by construction from code this PR does not touch:* read unconditionally, §6's bound
+  is already false on `main`, at **every** N including N ≤ P where the rotation changes nothing.
+  `link/link_types.hpp:58` sets `kSuspectPollPeriod_us = 10 × T_poll`, and `health_.poll_due()`
+  (`link/health.cpp`, unchanged by #1127) is what makes a backplane due, so a SUSPECT backplane's
+  status is 10 superframes stale at N = 3, where §6's bound is 1 superframe. `ERR_BUSY`'s base
+  back-off (§7, `TRUNK_busy_backoff_base_ms = 20`) is likewise 10 superframes. The suite asserts this
+  cadence directly (`#1127/trunk §7: a SUSPECT backplane takes a rotation slot only in a superframe
+  it is actually polled in` requires consecutive polls ≥ `kSuspectPollPeriod_us` apart).
+- *Added by #1127, by construction from the Poll phase of `issue_next()`:* above P the wait after the
+  hold ends is up to ⌈N / P⌉ superframes instead of the 1 superframe the poll-every-backplane regime
+  took — up to 4 extra superframes (8 ms) at N = 15, and none at N ≤ P. The bound on that tail is
+  *demonstrated* at N = 4 by `#1127/trunk §7: a backplane inside its ERR_BUSY back-off consumes no
+  rotation slot …` and at the 15-address maximum by `#1127/trunk §6+§7: at the 15-backplane maximum
+  the hold a trunk §7 back-off puts on one backplane adds at most one ceil(N/P) window to ITS OWN
+  staleness …`, added in the review-fix pass at `b8de859` precisely because no case combined the
+  maximum N with a held backplane.
+
+**Why the engine was not changed instead.** Removing the tail means letting a backplane that has just
+become due jump a backplane whose turn it is — a staleness-ordered scheduler, not the "round-robin,
+P per superframe" §6 describes and the 2026-12-20 ruling fixed. The one-line alternative (leave the
+cursor on the not-due address rather than advancing past it) *starves the rest of the ring*: a
+backplane held for ever would pin the rotation's start point, and the same P addresses after it would
+take every slot. So the engine keeps the ruled regime, and it is the document sentence that needs the
+exception. No code, test, threshold or bound is changed by this entry.
+
+**Proposed amendment to the second bullet of `docs/trunk-link-layer.md` §6** (a human's edit; agents
+may not edit that file — `docs/OPERATING-POLICY.md` §2):
+
+> - **Above P**, status polls are issued round-robin, P per superframe, and every enrolled backplane
+>   that is due is polled at least once every ⌈N / P⌉ superframes. The **staleness bound** on a
+>   backplane's status and `event_pending` count is ⌈N / P⌉ × T_poll — 10 ms for the 15-address
+>   maximum at the reference rate — measured from the superframe in which the backplane is next due.
+>   A backplane §7 is holding (inside an `ERR_BUSY` back-off, or SUSPECT between its §7 polls) is not
+>   due, takes no slot, and its status may be as stale as that hold plus one ⌈N / P⌉ window; §7's
+>   cadences, not this bound, govern how often it is polled.
+
+**Recommendation:** ratify the amendment as worded, or rule that §6's bound is to be read as applying
+to due backplanes only (same effect, no document edit). Either way the engine stands as built. If
+instead the composed figure is to be bounded at ⌈N / P⌉ outright, that is a new scheduling rule, not
+a bug fix, and needs its own issue — the rotation would have to be re-derived around staleness order.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** none; it is the exception the
+2026-12-20 #155 entry's §6 ruling left unstated, and it does not disturb the 2026-12-23 entries
+above. **Related:** #1127, PR #1482 (red-team finding 2 at `b8de859`), #155, #157 (`ERR_BUSY`
+back-off), #110 F2(b), `docs/trunk-link-layer.md` §6, §7, spec FR-002, SC-003.
+
+---
+
+## 2026-12-26 — #1127: §6's staleness bound names *status*, which §6's own alternation refreshes at half the poll rate
+
+**Context:** the red-team pass on PR #1482 (at `6e2cbab`) measured that above P a backplane's
+**status and `event_pending`** refresh every **2 × ⌈N / P⌉ superframes** — 20 ms at N = 15 — on a
+fully healthy rig with no trunk §7 hold of any kind, where `docs/trunk-link-layer.md` §6's second
+bullet states "the **staleness bound** on a backplane's status and `event_pending` count is
+⌈N / P⌉ × T_poll — 10 ms for the 15-address maximum at the reference rate". The factor is **two**,
+and it is not the §7 composition the 2026-12-23 entry above records: it is present with every
+backplane due in every superframe.
+
+**Why.** §6 step 1 defines a status poll as "GET_STATUS or BP_SLOT_MAP **alternating**", and the
+status block §6's bound names travels only in the GET_STATUS response
+(`protocol/omgp-protocol.yaml`, `PAYLOAD_INFO`: the `GET_STATUS` response carries `state`,
+`fault_code`, `uptime_s` and `event_pending`; `BP_SLOT_MAP`'s response is `slot_count` + `bitmaps`
+and carries no status block at all). So a backplane's status arrives on every *second* poll of its
+own, whatever the regime, and the POLL period §6's first clause bounds at ⌈N / P⌉ superframes is
+half the STATUS period its second clause bounds at ⌈N / P⌉ × T_poll. **The two clauses of that
+bullet are jointly unsatisfiable for any schedule that keeps BP_SLOT_MAP in the rotation.** Labelled
+per CLAUDE.md rule 11: *by construction* from the generated `PAYLOAD_INFO` table and §6's own two
+sentences, and *demonstrated* at N = 2, 4, 6 and 15 by `#1127/trunk §6: a backplane's STATUS and
+event_pending refresh every 2 x ceil(N/P) superframes — TWICE the figure §6's staleness sentence
+states` (`tests/unit/test_core_scheduler.cpp`). Written first in its failing form — with ⌈N / P⌉ in
+place of 2 × ⌈N / P⌉ it fails at N = 15 — then committed in the form the engine satisfies.
+
+**What is pre-existing and what #1127 added.**
+
+- *Pre-existing, by construction from code #1127 does not touch:* at every N, on `main`, a healthy
+  backplane is polled every superframe and its status arrives every **second** superframe, i.e.
+  2 × T_poll where §6's bound at N ≤ P is 1 × T_poll. The withdrawn pre-#110 sentence in §6 ("an
+  event is host-visible within … ≤ 2 × T_poll") is exactly that figure, so the alternation factor
+  was in the document's own arithmetic before the two-regime rule replaced it. `main`'s absolute
+  figure is 4 ms, comfortably inside 10 ms, which is why nothing measured it until now.
+- *Added by #1127, by construction from the Poll phase of `issue_next()`:* the factor now multiplies
+  ⌈N / P⌉ rather than 1. The formula ⌈N / P⌉ × T_poll is therefore exceeded by the factor 2 at
+  **every** N, as it already was on `main`; the document's absolute **10 ms** figure is first
+  exceeded at **N = 7** (12 ms), reaching **20 ms at N = 15** — at N ≤ 6 the status period is 8 ms
+  or less. Per-backplane alternation (#1127) is not the cause: global superframe parity gave half
+  the rig *no GET_STATUS at all* above P, which is strictly worse.
+- *Also affected, and not previously disclosed:* `sc002_bound_us()`
+  (`tests/unit/test_core_events.cpp`) is `(2⌈N / P⌉ + 2) × T_poll`, exactly twice §6's amended
+  latency sentence (`docs/trunk-link-layer.md:76`, "(⌈N / P⌉ + 1) × T_poll"), for this same reason
+  and at every N including N ≤ P, where it is the pre-existing 4 × T_poll. It is a faithful
+  derivation of **SC-002's** own formula ("that module's backplane's status-poll period plus two
+  superframe periods"), *not* of §6's latency sentence; PR #1482's description said otherwise and is
+  corrected on that branch.
+
+**Why the engine was not changed instead.** Meeting §6's figure means taking BP_SLOT_MAP out of the
+status-poll rotation entirely — interleaving it at any cadence leaves one ⌈N / P⌉ gap in the
+GET_STATUS series, so no partial measure helps — and giving slot-map refresh a cadence of its own.
+§6 defines no such cadence, spec 003 asks for none, and the 2026-12-20 ruling fixed the rotation as
+"round-robin, P per superframe". Inventing one would be speculative implementation of unspecified
+behaviour (CLAUDE.md working agreements), and it would also change `main`'s transcript at N ≤ P,
+which #1127 is required to leave byte-for-byte alone. No code, test, threshold or bound is changed
+by this entry; the quantity is now measured where it was not measured before.
+
+**Proposed amendment to the second bullet and the latency sentence of `docs/trunk-link-layer.md` §6**
+(a human's edit; agents may not edit that file — `docs/OPERATING-POLICY.md` §2). This supersedes the
+replacement text proposed in the 2026-12-23 entry above, which kept the 10 ms figure and is
+therefore still false at `6e2cbab`; it folds that entry's §7 clause in unchanged:
+
+> - **Above P**, status polls are issued round-robin, P per superframe, and every enrolled backplane
+>   that is due is polled at least once every ⌈N / P⌉ superframes. Because step 1 alternates
+>   GET_STATUS with BP_SLOT_MAP and only GET_STATUS carries the status block, the **staleness
+>   bound** on a backplane's status and `event_pending` count is 2 × ⌈N / P⌉ × T_poll — 20 ms for
+>   the 15-address maximum at the reference rate, 4 ms at N ≤ P — measured from the superframe in
+>   which the backplane is next due. A backplane §7 is holding (inside an `ERR_BUSY` back-off, or
+>   SUSPECT between its §7 polls) is not due, takes no slot, and its status may be as stale as that
+>   hold plus one such window; §7's cadences, not this bound, govern how often it is polled.
+>
+> Worst-case control latency is then calculable from N: an event on a module is host-visible within
+> (backplane module-poll period) + (2 × ⌈N / P⌉ + 1) × T_poll, plus the wait for a demand slot …
+
+**Recommendation:** ratify the amendment as worded. The alternative — holding §6's 10 ms and moving
+BP_SLOT_MAP to a discovery cadence of its own — is a new scheduling rule, needs its own issue and
+its own ruling on how often a slot map must be re-read, and would be the better answer if a 20 ms
+`event_pending` latency at the 15-address maximum is judged too slow for FR-015/SC-002. That is a
+product judgement, not a defect in this implementation. Either way the engine stands as built, and
+`sc002_bound_us()` tracks whichever figure is ratified.
+
+**Ruling:** pending — human. **Amends:** none. **Supersedes:** the proposed §6 replacement text in
+the 2026-12-23 entry "#1127: trunk §6's staleness bound counts only the superframes a backplane is
+DUE in" (that entry's analysis stands; only its 10 ms figure is replaced). **Related:** #1127, PR
+#1482 (red-team findings 1 and 2 at `6e2cbab`), #155, #1360, #110 F2(b),
+`docs/trunk-link-layer.md` §6 step 1 and §6 "Status-poll capacity and staleness", spec FR-002,
+FR-015, SC-002.
+
+---
+
+## 2026-12-22 — Does §8a count a module health report CANCELLED before it is delivered? (#1113/#1061, red team round 2)
+
+**Context:** #1066 makes a `NodeSuspect`/`NodeOffline`/`NodeRecovered` the full §8a lifecycle ring
+cannot take *owed* rather than lost, so `offer_node_health()` pushes it only into a ring with room
+and none of §8a's three drop counters moves for it (`core/core_engine.cpp`,
+`dropped_lifecycle_deliveries()`). A later transition of the same module can **cancel** an owed
+report instead of letting it land, because `report_node_health()` reports the difference between
+what the application has been told and the currently latched state — a report the state has moved
+past is simply never offered again. Three shapes exist: an owed `NodeSuspect` cancelled by the
+module recovering (the episode that opens and closes entirely while the ring is full), an owed
+`NodeOffline` cancelled by the module recovering mid-episode, and an owed `NodeRecovered` cancelled
+by a fresh degrade. At this head all three are reported nowhere **and counted nowhere**, which the
+red team (round 2, finding 1, reproducers `ATK-1`/`ATK-5`) read against
+`dropped_lifecycle_deliveries()`'s own words — "a delivery the application will never get" — and
+against the PR's claim that exactly one such case existed. The claim was false: it is a class. What
+the counter semantics should be for that class is the question, and neither
+`docs/omgp-spec-v0.7.md` FR-021/FR-022 nor `docs/trunk-link-layer.md` §7 says.
+
+**Recommendation (taken as the safe default, and implemented):** count **nothing** for a cancelled
+health report, and say so as a class rather than as an exception. Reasons, each labelled: (a) the
+convergence that stands in place of a count — once the ring has room, what the application has been
+told equals what the engine has latched, for every module that stays in use — holds **by
+construction** of `report_node_health()`'s difference reporting plus `reoffer_node_health()`'s
+`told == latched` skip guard, and is **demonstrated** by the two `... CANCELLED by ...` cases in
+`tests/unit/test_core_lifecycle.cpp`; (b) a count here would be non-actionable: §8a's stated purpose
+is to let an application "decide what to re-read", and module health has no read-back accessor at
+all — `CoreEngine` exposes `discovery_state()`, `node_in_use()` and `backplane_enrolled()`, never
+suspect/offline — so the callback stream the owe mechanism already repairs is the only channel
+(**by construction** of the current public interface of `core/core_engine.hpp`, a control rather
+than a language guarantee); (c) the alternative, counting at the moment of cancellation, is exact
+and implementable (the owed set is three bits of `(reported_suspect, reported_offline)` against
+`(suspect_or_worse, offline)`; the count is the bits lost across a latch change) but is new
+accounting semantics beyond #1113's acceptance criteria, so implementing it here would be
+speculative under CLAUDE.md's working agreements. **Accepted cost, stated rather than hidden:** an
+application cannot learn that an intermediate transition happened at all, so a diagnostic log kept
+from the callback stream under-reports outages during a full-ring spell. The previous head
+(`ae07a74`) did move the counter for one of these shapes, but as part of the per-offer over-count
+that red team round 1 found and that `eea71ad` fixed — it was never a per-cancellation count.
+
+**Ruling:** pending — human. A maintainer who prefers option (c) can have it without disturbing the
+owe mechanism: the two cases named above are the falsifiers, and they assert the count is
+*unmoved*, so flipping the ruling means changing those assertions in the same commit as the code.
+**Amends:** `specs/003-host-core-engine/data-model.md` §8a and `contracts/core-cpp.md` (both in the
+same commit), `core/core_engine.hpp`'s `dropped_lifecycle_deliveries()` contract.
+**Supersedes:** none — the superseded text is this PR's own, quoted here verbatim as it stood at
+`eea71ad`: "The one health report not owed this way is the episode that opens and closes entirely
+while the ring is full: nothing is reported for it and nothing is counted, because the
+application's view of that module never diverged." **Related:** #1113, #1061, #1066, #1348.
+
+---
+
+## 2026-12-22 — #1112, gap 3 applied: the switch-ring order ratified as built, and the falsifier it lacked
+
+**Context.** The 2026-12-20 entry "T034-T036 (#704-#707): the shapes User Story 3 needed that
+`data-model.md` §6 and `contracts/core-cpp.md` do not give", gap 3, put the channel-switch ring
+ahead of R-07's three rings and outside the FR-020 floor, and called itself "the only one with no
+falsifier". The 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 5, ruled
+option (a): ratify the order as built, measure and pin the worst-case event delay. This entry
+records that application; it changes no file under `core/`.
+
+**The measurement.** `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): an event waits
+behind EVERY queued channel switch ...": one module with one event armed beside N other Discovered
+modules whose switches are queued at the same instant; superframes counted from the event
+backplane's first STATUS poll after the arm to that node's GET_EVENT.
+
+| N queued switches | superframes waited | armed -> delivered (simulated) | SC-002 bound |
+|---|---|---|---|
+| 0 (control) | 0 | 3390 us | 8000 us |
+| 12 (reference rig) | 3 | 13970 us | 8000 us |
+| 111 (largest reachable) | 111 | 514680 us | 8000 us |
+
+**Consequences a human should see.**
+
+1. **SC-002 is exceeded under a switch burst, already at N = 12.** That is the cost the ruling
+   accepted; the case pins the superframe counts and reports, without asserting, the simulated
+   time. SC-002 as written (spec.md, amended 2026-11-26) carries no exception for a burst of
+   channel switches. Amending it is a human-ruling edit to `spec.md` and is NOT made here.
+   **Recommended:** a one-line SC-002 note that the bound holds "in the absence of queued channel
+   switches", citing this entry, so the spec and the ratified behaviour agree.
+2. **N = `LIMIT_max_nodes` (128), which #1112's criterion named, is not reachable** through the
+   API: `select_channel()` takes only a Discovered node with no switch outstanding, and the
+   generated module window `ADDR_module_min..ADDR_module_max` holds 112 ids, one of them the
+   event's own node. The case measures N = 111 instead and `static_assert`s the inequality, so
+   the case must be revisited if the window ever grows to the ring's capacity. Safe default: the
+   largest burst the engine can actually be driven to.
+3. **`tests/scenarios/SCHEMA.md` does not exist at this head** (CLAUDE.md names it), so no
+   rig-level burst scenario was added — there is no schema to say whether N queued switches plus
+   a pending event can be expressed. Scenarios are lint-only until F4's runner exists in any case.
+
+**Claim labels (CLAUDE.md rule 11).**
+- "Every queued switch reaches the wire before a concurrently pending event, and the event drains
+  in the superframe after the last switch" — **demonstrated by** the named case at N = 12 and
+  N = 111, on this rig. Its falsifier was run: with `drain_channel_switches()` moved after the
+  event ring in `issue_demand()` (local, not committed), the case printed "delay 0" at both N with
+  3 of 12 and 0 of 111 switches ahead of the drain, and all four per-N checks failed.
+- The superframe counts (3, 111) — **demonstrated** on this rig only. How many switches fit in a
+  superframe is `admit_demand()`'s budget arithmetic, which depends on the number of enrolled
+  backplanes and measured costs; that N = 111 costs one superframe per switch because the polls of
+  8 backplanes leave only the first-item exception is **inferred** from the counts, not traced.
+- "The switch ring cannot starve the event ring indefinitely" — **by construction from core/'s
+  current contents** (one item per node, never re-queued, never re-issued), as the 2026-12-20
+  entry labelled it; the case shows the event draining right after a finite burst, which is
+  consistent with but does not prove it.
+- `LIMIT_max_nodes` unreachable — **by construction** from the generated constants (asserted at
+  compile time in the case) plus `select_channel()`'s admission test, a property of the repo's
+  current contents.
+
+**Artefacts updated with the ruling** (it authorised them): `specs/003-host-core-engine/data-model.md`
+§6 and `research.md` R-07, each with an amendment marker citing the ruling.
+
+**Ruling:** human, 2026-12-22 (the rulings entry above, item 5); this entry applies it. Item 1's
+SC-002 note is a recommendation only. **Amends:** none. **Supersedes:** none — it supplies the
+falsifier the 2026-12-20 T034-T036 entry's gap 3 lacked. **Related:** #1112, #1090, #1127,
+spec FR-020 (floor), FR-015, SC-002.
+
+---
+
+## 2026-12-22 — #1112 correction: N = 111 is the largest burst for OTHER nodes, not the largest the API admits
+
+**Context.** The entry above ("#1112, gap 3 applied") describes N = 111 as "largest reachable" in
+its table and, in consequence 2, as "the largest burst the engine can actually be driven to". That
+is an overclaim, raised in review of PR #1371 and confirmed here by reading the code: the whole of
+`select_channel()`'s admission test (`core/core_engine.cpp`, `param_target_ready()` then
+`switch_outstanding`) excludes neither a node with an event pending nor the event's own node. All
+112 ids in the module window `ADDR_module_min..ADDR_module_max` are therefore admissible at once,
+so **N = 112 is reachable**, and PR #1371's red team REPORTS that burst costing 112 superframes on
+a scratch harness — one more than the 111 pinned there. The pinned case asserts NO delay-equals-N
+relation to extrapolate from: it pins 3 at N = 12 and 111 at N = 111.
+
+**What stands unchanged.** The measurement, the pinned superframe counts (0, 3, 111), the simulated
+times (3390 / 13970 / 514680 us), the `static_assert`, and the ruling itself. N = `LIMIT_max_nodes`
+(128) remains unreachable — the window holds 112 ids, fewer than the ring's slots. The case's own
+comment was already accurate ("the worst case this engine can be driven to is every OTHER module
+id"); only the prose promoting that design choice into an API limit was wrong.
+
+**Correction.** Read the entry above with N = 111 as *the largest burst of switches queued for
+other nodes*, and its ratified worst-case cost as a bound on that shape, not on every reachable
+burst. `specs/003-host-core-engine/data-model.md` §6 and `research.md` R-07 are corrected in the
+same PR to say so and to name the reachable 112. No test, pin or `core/` file changes.
+
+**Claim labels (CLAUDE.md rule 11).** "All 112 module ids are admissible to `select_channel()`" —
+**by construction from `core/`'s current contents** (the two-check admission test read at
+56863d9), a control rather than a guarantee; no test exercises N = 112, so "costs 112 superframes"
+is **reported by PR #1371's red team** on a scratch harness, not measured here and not pinned by
+any committed case. It is NOT inferred from a delay-equals-N relation: the pinned case has no such
+relation to infer from, since it pins 3 at N = 12.
+
+**Ruling:** none required — this records a factual correction to an agent-written entry, not a new
+decision; the 2026-12-22 maintainer ruling (item 5) is untouched. **Amends:** the entry above,
+"#1112, gap 3 applied" (its table row and consequence 2), by this appended correction rather than
+by editing it. **Supersedes:** none. **Related:** #1112, PR #1371, spec SC-002.
+
+---
+
+## 2026-12-22 — #1112 second correction: the pinned case's own name and comment carried the overclaim the entry above said they did not
+
+**Context.** The entry above ("#1112 correction") states that "the case's own comment was already
+accurate ... only the prose promoting that design choice into an API limit was wrong". That
+statement is itself wrong, raised by both the review and the red team of PR #1371 at head
+`66e266a` and confirmed here by reading the file. At that head
+`tests/unit/test_core_events.cpp` carried the overclaim in two places the correction did not touch:
+
+- the TEST_CASE identity string — "the burst delay measured at N = 12 and at **the largest
+  reachable N**" — the one string every reader, every `ctest -R`/Catch2 filter and both amended
+  `specs/` artefacts reach the pinned case by; and
+- the in-body comment "— one of which is the event's own node. So **the worst case this engine can
+  be driven to** is every OTHER module id", which states the API-limit reading in terms.
+
+**What changed.** `tests/unit/test_core_events.cpp` only, and in prose only — no assertion, pinned
+number, `static_assert`, rig or `core/` file changes, and `UNIT_TEST_FLOOR` is unaffected (no check
+is added or removed):
+
+- the case name's tail now reads "at N = 111, the largest burst queued for OTHER nodes"; the
+  `"#1112 gap 3, ruled (a): ..."` prefix that `data-model.md` §6 and `research.md` R-07 cite is
+  deliberately unchanged;
+- the comment now says N = 111 is this case's design choice and that N = 112 — the event's own node
+  included — is reachable, with the reachability labelled *by construction from `core/`'s current
+  contents* and the 112-superframe figure labelled as *reported by PR #1371's red team on a scratch
+  harness, not re-run and not pinned here*;
+- `kLargest`/`kLargestDelay` are renamed `kOtherNodes`/`kOtherNodesDelay`, so the identifier does
+  not carry the claim either;
+- the comment calling `drain_sf == last_switch_sf + 1` "a structural consequence" is corrected: it
+  is a measurement at the two pinned N. PR #1371's red team reports the drain landing in the SAME
+  superframe as the last switch at N = 1, 4, 5 and 16, so the "+1" does not generalise. The
+  assertion is retained unchanged — it is pinned at N = 12 and N = 111, where it was measured.
+
+**Claim labels (CLAUDE.md rule 11).** "N = 112 is reachable" — **by construction from `core/`'s
+current contents** (`select_channel()`'s two-check admission test), a control, not a guarantee.
+"N = 112 costs 112 superframes" and "the +1 relation fails at N = 1, 4, 5 and 16" (those four
+sampled N only, none of them 12 — NOT every N <= 16: at N = 12 the "+1" holds and is pinned and
+passing here) — **reported by the
+adversarial review of PR #1371**, each from a scratch harness that `#include`s this test file; NOT
+re-measured in that PR and NOT pinned by any committed case. Everything the committed case asserts
+is unchanged and remains **demonstrated by** that case at N = 0, 12 and 111.
+
+**Ruling:** none required — a factual correction to agent-written prose, as the entry above was;
+the 2026-12-22 maintainer ruling (item 5) and every pinned number stay untouched. **Amends:** the
+entry above, "#1112 correction" (its "What stands unchanged" paragraph: the sentence absolving the
+case's own comment, and its "No test, pin or `core/` file changes" — a test file's prose does change
+here), by this appended correction rather than by editing it. **Supersedes:** none. **Related:**
+#1112, PR #1371, spec SC-002.
+
+---
+
+## 2026-12-26 — #1112: the N = 111 burst delay is 54 superframes since #1127, not 111
+
+**Context:** the three #1112 entries above give the delay behind a burst of 111 switches as 111
+superframes (514680 us), measured on 2026-12-22. #1127 then landed: a superframe polls at most
+P = 3 backplanes instead of all of them. On the merged tree the pinned case failed with `54 == 111`.
+
+**Measured 2026-12-26 on the merged tree, the same in three runs:** N = 111 waits 54 superframes
+(169790 us); N = 12 is unchanged at 3 (13970 us). All 111 switches still go out before the event,
+so the ruled order (option (a)) holds and its accepted cost is lower. The pin is now 54. The figure
+of 112 superframes for N = 112 predates #1127 and has not been measured again.
+
+**Claim labels:** both delays and the order are **demonstrated by** `#1112 gap 3, ruled (a): ...`.
+That #1127 is the cause is **inferred** from the counts, not traced.
+
+**Ruling:** 54 accepted as the pinned delay at N = 111 (maintainer, 2026-12-26, in session; the case
+asks for a human when a pin changes). **Amends:** the figures for N = 111 in the three #1112 entries
+above. **Supersedes:** none. **Related:** #1112, #1127, #1407.
+
+---
+
 ## 2026-12-26 — #1322: the demotion window's numbers, and two things the windowed-count ruling leaves open
 
 **Context:** item 14 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry decides
