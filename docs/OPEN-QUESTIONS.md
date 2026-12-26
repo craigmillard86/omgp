@@ -9148,11 +9148,6 @@ runner shimmed. That the three binaries fit on CI is **not demonstrated** until 
 
 ---
 
-**Ruling:** PENDING for the time budget. **Amends:** none. **Supersedes:** none.
-**Related:** #1426, #146, #1371, #1374, #1482.
-
----
-
 ## 2026-12-22 — #1112, gap 3 applied: the switch-ring order ratified as built, and the falsifier it lacked
 
 **Context.** The 2026-12-20 entry "T034-T036 (#704-#707): the shapes User Story 3 needed that
@@ -9217,6 +9212,8 @@ SC-002 note is a recommendation only. **Amends:** none. **Supersedes:** none —
 falsifier the 2026-12-20 T034-T036 entry's gap 3 lacked. **Related:** #1112, #1090, #1127,
 spec FR-020 (floor), FR-015, SC-002.
 
+---
+
 ## 2026-12-22 — #1112 correction: N = 111 is the largest burst for OTHER nodes, not the largest the API admits
 
 **Context.** The entry above ("#1112, gap 3 applied") describes N = 111 as "largest reachable" in
@@ -9251,6 +9248,8 @@ relation to infer from, since it pins 3 at N = 12.
 decision; the 2026-12-22 maintainer ruling (item 5) is untouched. **Amends:** the entry above,
 "#1112, gap 3 applied" (its table row and consequence 2), by this appended correction rather than
 by editing it. **Supersedes:** none. **Related:** #1112, PR #1371, spec SC-002.
+
+---
 
 ## 2026-12-22 — #1112 second correction: the pinned case's own name and comment carried the overclaim the entry above said they did not
 

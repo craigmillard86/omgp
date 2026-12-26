@@ -259,7 +259,8 @@ pins the event's delay at 3 superframes behind 12 switches and 111 behind 111 (t
 of switches queued for OTHER nodes — `select_channel()` also admits the event's own node, so a
 burst of 112 is reachable, and PR #1371's red team REPORTS it at 112 superframes on a scratch
 harness — not pinned by any committed case, and not an extrapolation from the pins, which are 3 at
-N = 12 and 111 at N = 111 and so assert no delay-equals-N relation), which exceeds SC-002's bound;
+N = 12 and 111 at N = 111 and so assert no delay-equals-N relation). That is longer than SC-002's period, and SC-002 excepts exactly this
+case (amended 2026-12-23, #1407);
 the same amendment is recorded at `research.md` R-07.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)

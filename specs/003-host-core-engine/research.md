@@ -365,8 +365,9 @@ window holds 112 ids, but 112 IS reachable — `select_channel()`'s admission te
 a node with an event pending, so the event's own node may also hold a switch, a burst PR #1371's
 red team REPORTS at 112 superframes on a scratch harness — not pinned by any committed case, and
 not an extrapolation from the pins, which are 3 at N = 12 and 111 at N = 111 and so assert no
-delay-equals-N relation) — which
-exceeds SC-002's bound (13970 us and 514680 us of simulated time against 8000 us).
+delay-equals-N relation). That is
+13970 us and 514680 us of simulated time against SC-002's 8000 us; SC-002 excepts a delivery behind
+a queued switch burst (amended 2026-12-23, #1407).
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
