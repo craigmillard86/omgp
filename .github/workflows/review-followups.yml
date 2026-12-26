@@ -1,5 +1,6 @@
 name: review-followups
-# Files the reviewer's proposed FOLLOW-UPS (scope ruling #134) as `task` issues, so an
+# Files the reviewer's [HIGH] FOLLOW-UPS (scope ruling #134; HIGH only since #1489) as `task`
+# issues; every other bullet stays in the verdict comment on the PR. So a serious
 # out-of-scope suggestion is TRACKED instead of evaporating (#136 red team, MEDIUM). Without
 # this the `## FOLLOW-UPS` section the reviewer emits had no consumer and neither agent could
 # open the issue.
@@ -94,12 +95,11 @@ jobs:
               // "- **None** — nothing outside the change" is still recognised while a proposal
               // whose first word happens to be "None" survives as the real follow-up it is.
               if (m && !/^none[.!]?$/i.test(unmark(m[1].split(' — ')[0]))) {
-                // #134 guardrail 2: "only file issues for MEDIUM+ substance genuinely out of scope.
-                // Pure-style LOWs are noted, not issued (no backlog spam)." Ruled 2026-09-05 and
-                // never implemented: the filer filed EVERY bullet, every round, on every PR — 152 of
-                // 190 open issues came from it, 35 from #172 alone. An UNTAGGED bullet counts as
-                // MEDIUM: failing toward filing, so a reviewer omitting a tag loses no proposal.
-                if (severityOf(m[1]) === 'LOW') core.notice(`followups: '${m[1].slice(0, 60)}' is [LOW] — noted, not filed (#134 guardrail 2)`);
+                // [HIGH] only (#1489, 2026-12-26; tightens #134 guardrail 2's MEDIUM+). At MEDIUM+
+                // the filer still opened hundreds of issues nobody triaged, and untagged bullets
+                // were mostly "this attack held" notes. Anything else is not lost: it stays in the
+                // verdict comment this run is reading, on the PR.
+                if (severityOf(m[1]) !== 'HIGH') core.notice(`followups: '${m[1].slice(0, 60)}' is [${severityOf(m[1]) || 'untagged'}] — left in the PR comment, not filed (#1489)`);
                 else items.push(m[1].trim());
               }
             }

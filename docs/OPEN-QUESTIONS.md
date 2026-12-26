@@ -8980,3 +8980,27 @@ entry left assumed, and quantifies — without editing — the CRC residual the 
 field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1343, #1327, #160,
 #110 F3, `docs/THREAT-MODEL.md` §3, §5, `docs/protocol-l3.md` §3.1 (the IDENTIFY response layout),
 §4, §4.1 (PARAM).
+
+---
+
+## 2026-12-26 — review-followups files only `[HIGH]` follow-ups (#1489)
+
+**Context:** between 2026-12-12 and 2026-12-26 the repo gained 394 issues, 365 of them opened by
+`github-actions[bot]`. The maintainer had the unplanned ones closed on 2026-12-26 ("Clean up
+backlog") and approved this fix the same day ("Yes", to building #1489).
+
+**Ruling:** `review-followups.yml` files a follow-up as a `task` issue only when it is tagged
+`[HIGH]`. `[MEDIUM]`, `[LOW]` and untagged bullets are not filed; they stay in the verdict comment
+on the PR. The separate summary comment #1489 proposed is not built, because the verdict comment
+already lists every bullet with its severity.
+
+**Demonstrated by** `tests/workflows/review_followups_harness.js` (red before the workflow edit).
+**Accepted cost:** a real defect tagged below `[HIGH]`, or not tagged, no longer gets a ticket; a
+person has to read it on the PR.
+**Not changed here:** the reviewer prompts in `claude-review.yml` and `red-team.yml` still say that
+`[MEDIUM]` and untagged bullets are filed. `claude-code-action` does not run a workflow that differs
+from `main`, so editing them here would leave this PR without a review.
+
+**Amends:** the 2026-09-12 "#134 guardrail 2 was never implemented" entry — its MEDIUM+ threshold
+and its untagged-counts-as-MEDIUM judgement. **Supersedes:** none.
+**Related:** #134, #951, #1489, `docs/GOVERNANCE.md` §4.
