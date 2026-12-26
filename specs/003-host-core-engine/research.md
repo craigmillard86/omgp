@@ -473,7 +473,12 @@ so #162's "demotes a node that consistently overruns its share" is realised with
 FR-002's own "every superframe, every enrolled backplane" guarantee. "Consistently" is a rolling
 window (mirrors R-07's event-rate tracking, same shape): a target whose measured cost exceeds a
 computed fair share (the remaining demand budget divided by the number of targets currently
-competing for it) for more than a configured number of consecutive superframes is demoted —
+competing for it) a configured number of times within its last few charges — N overruns within
+the last M, not N in a row (`data-model.md` §9) — is demoted *(Amended 2026-12-26, #1322:
+maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core
+backlog", item 14. This clause read "for more than a configured number of consecutive
+superframes", which a target answering honestly once in every three polls evaded for ever and
+which contradicted alternative (c) below)* —
 its own demand items drop to the back of their FIFO (R-07) until its measured cost returns to
 normal — and the demotion itself is one `LifecycleEvent`, so the application is told, not left
 to infer it from slower service.

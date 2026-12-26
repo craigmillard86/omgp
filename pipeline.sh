@@ -447,7 +447,29 @@ unit_sources_plain() {
 # merges main at #1374: total 12357814 over 36 binaries, floor total-5 = 12357809. Falsifier,
 # demonstrated there: at 12357815, one above the total, `./pipeline.sh unit` printed "executed check
 # count (12357814) below floor (12357815)".
-UNIT_TEST_FLOOR=12357809
+# Raised again 2026-12-26 by #1322 (the windowed-demotion cases in test_core_scheduler), on the tree
+# that merges main at #1371 (2a425d8): total 12494587 over 36 binaries, floor total-5 = 12494582 —
+# demonstrated by `./pipeline.sh build unit` at that head, "100% tests passed out of 36", "unit:
+# executed 12494587 check(s) (ctest path)", and the same figure is what CI's native job measured on
+# its merge ref for this head (run 52013521682, read from the review comment, NOT EXAMINED here).
+# Total-6 (test_link_interfaces, still the smallest at 6 checks in this run's per-binary EXECUTED
+# lines, the next smallest being test_smoke at 8) is 12494581, below the floor — arithmetic over the
+# 36 EXECUTED lines of this run's build/native/Testing/Temporary/LastTest.log, which sum to the
+# 12494587 printed above, and a property of the repo's current contents, not a guarantee.
+# WHICH ENVIRONMENT: measured locally on this branch's merged tree. origin/main has since moved to
+# 09dac2f (#1517), whose commits touch only .github/workflows/ and tools/refimpl/, so no unit-test
+# source differs between this tree and CI's merge ref and the two counts agree; a LATER main commit
+# that adds checks re-opens the margin (gate weaker, never falsely red) and one that REMOVES checks
+# could push CI below this floor (falsely red), exactly as the 2026-12-26 note above records.
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=12494588, one above the total,
+# `./pipeline.sh unit` printed "executed check count (12494587) below floor (12494588)" and did not
+# reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
+# reverted to total-5 before commit).
+# Raised again 2026-12-26 on the tree that also merges #1515 (its event-hold cases in
+# test_core_events): total 12718014 over 36 binaries, floor total-5 = 12718009. Falsifier, demonstrated
+# there: at 12718015, one above the total, `./pipeline.sh unit` printed "executed check count (12718014)
+# below floor (12718015)".
+UNIT_TEST_FLOOR=12718009
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
