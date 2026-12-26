@@ -291,18 +291,23 @@ def test_every_agent_loop_runs_on_opus():
 
 
 def test_the_implement_loop_checks_the_model_it_ran_on():
-    """#1505: an exact pin says what was asked for, not what ran. The step reads both passes'
-    execution files, names the same id as the pin, and runs after finalize so that a mismatch
+    """#1505: an exact pin says what was asked for, not what ran. One step judges each
+    pass's own execution file against the pinned id, and both run after finalize so that a mismatch
     can never keep a claim from being released."""
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "agent-dispatch.yml").read_text())
     steps = wf["jobs"]["implement"]["steps"]
     ids = [s.get("id") for s in steps]
     step = steps[ids.index("model")]
     assert step["env"]["PINNED"] == MODEL_BY_WORKFLOW["agent-dispatch.yml"]
-    assert "steps.agent_retry.outputs.execution_file" in step["env"]["EXEC_FILE"]
-    assert "steps.agent.outputs.execution_file" in step["env"]["EXEC_FILE"]
-    assert "always()" in step["if"] and "checkModel" in step["with"]["script"]
-    assert ids.index("model") > ids.index("finalize")
+    assert step["env"]["EXEC_FILE"] == "${{ steps.agent.outputs.execution_file }}"
+    assert step["if"] == "always() && steps.agent.conclusion != 'skipped'"
+    retry = steps[ids.index("model_retry")]
+    assert retry["env"]["EXEC_FILE"] == "${{ steps.agent_retry.outputs.execution_file }}"
+    assert retry["if"] == "always() && steps.agent_retry.conclusion != 'skipped'"
+    assert retry["env"]["PINNED"] == step["env"]["PINNED"]
+    for s in (step, retry):
+        assert "checkModel" in s["with"]["script"]
+        assert steps.index(s) > ids.index("finalize")
 
 
 # --- agent PR approval below T3 (ruling 2026-08-31) --------------------------------------------

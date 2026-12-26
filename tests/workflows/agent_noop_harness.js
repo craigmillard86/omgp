@@ -677,7 +677,12 @@ const during = '2026-09-12T10:00:30Z';
   check('model: only another model was used -> fails, naming both', /claude-opus-5-6/.test(model({num_turns: 3, modelUsage: {'claude-opus-5-5': {}}})) && /claude-opus-5-5/.test(model({num_turns: 3, modelUsage: {'claude-opus-5-5': {}}})));
   check('model: a longer id that merely starts with the pin -> fails', /claude-opus-5-6/.test(model({num_turns: 3, modelUsage: {'claude-opus-5-6': {}}}, {PINNED: 'claude-opus-5'})));
   check('model: no modelUsage in the record -> fails, since nothing was checked', /modelUsage/.test(model({num_turns: 3})));
-  check('model: no execution file -> silent, detect already reports it', model(null) === undefined);
+  check('model: no execution file -> fails, since the model is unknown', /unknown/.test(model(null)));
+  check('model: another model did most of the output -> fails', /most/.test(model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 0}, 'claude-opus-5-5': {outputTokens: 180000}}})));
+  check('model: the pin did most of the output -> passes', model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 900}, 'claude-haiku-5-5': {outputTokens: 40}}}) === undefined);
+  // The execution file is a message array in practice; the LAST record carries the totals.
+  check('model: an array is judged by its last record', model([{modelUsage: {[PIN]: {}}}, {num_turns: 3, modelUsage: {'claude-opus-5-5': {}}}]) !== undefined
+        && model([{modelUsage: {'claude-opus-5-5': {}}}, {num_turns: 3, modelUsage: {[PIN]: {}}}]) === undefined);
   check('model: no pin given -> fails', /PINNED/.test(model({num_turns: 3, modelUsage: {[PIN]: {}}}, {PINNED: ''})));
 
   for (const [n, ok] of results) console.log((ok ? 'ok   ' : 'FAIL ') + n);
