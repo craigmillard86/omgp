@@ -359,15 +359,14 @@ Rationale as recorded in the 2026-12-20 entry: a switch is an application reques
 window runs once it is on the wire, and the ring cannot hold the demand phase the way the event
 ring can (one item per node, never re-queued, never re-issued — protocol-l3 §3.2). Accepted cost,
 **demonstrated** by `tests/unit/test_core_events.cpp` "#1112 gap 3, ruled (a): ...": an event
-waits behind every queued switch — 3 superframes behind 12, 111 behind 111 (the largest burst of
+waits behind every queued switch — 3 superframes behind 12, 54 behind 111 (the largest burst of
 switches queued for OTHER nodes; `N = LIMIT_max_nodes` is not reachable because the module address
 window holds 112 ids, but 112 IS reachable — `select_channel()`'s admission test does not exclude
 a node with an event pending, so the event's own node may also hold a switch, a burst PR #1371's
-red team REPORTS at 112 superframes on a scratch harness — not pinned by any committed case, and
-not an extrapolation from the pins, which are 3 at N = 12 and 111 at N = 111 and so assert no
-delay-equals-N relation). That is
-13970 us and 514680 us of simulated time against SC-002's 8000 us; SC-002 excepts a delivery behind
-a queued switch burst (amended 2026-12-23, #1407).
+red team REPORTED at 112 superframes on a scratch harness before #1127 — not pinned by any
+committed case, and not an extrapolation from the pins). That is 13970 us and 169790 us of
+simulated time against SC-002's 8000 us (111 superframes and 514680 us for the second until #1127
+capped the status polls of a superframe at P). SC-002 excepts a delivery behind a queued switch burst (amended 2026-12-23, #1407).
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 

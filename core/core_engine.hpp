@@ -96,10 +96,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // One step of the superframe scheduler (spec FR-001/FR-002/FR-003/FR-004, trunk §6):
     // drains link::Master's receive path, applies whatever transaction just concluded, and —
     // if the wire is free — issues the next request this superframe's plan calls for, in
-    // trunk §6's order: one status poll per enrolled backplane (GET_STATUS and BP_SLOT_MAP on
-    // alternate superframes), then demand items up to the superframe budget, then exactly one
-    // enrolment probe. It invokes NO callback, directly or transitively (spec FR-021):
-    // outcomes are enqueued onto the §8a rings below, and only drain_callbacks() calls back.
+    // trunk §6's order: the superframe's status polls (every enrolled backplane at N <= P, P of
+    // them round-robin above P — #1127; GET_STATUS and BP_SLOT_MAP alternating per backplane),
+    // then demand items up to the superframe budget, then exactly one enrolment probe. It
+    // invokes NO callback, directly or transitively (spec FR-021): outcomes are enqueued onto
+    // the §8a rings below, and only drain_callbacks() calls back.
     //
     // ONE link::Master::begin() PER CALL, at most, and that is not an implementation detail:
     // link::Master runs one transaction at a time (trunk §3) and this engine owns no way to
@@ -199,6 +200,34 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // UINT32_MAX is not modelled, and at one drop per superframe that is ~99 days of wrap-free
     // counting — stated, not enforced.
     uint32_t dropped_deliveries() const;
+    // #1061: the same refusals split by stream, so an application that sees dropped_deliveries()
+    // move can tell a lost lifecycle notice (presence, health, module event, ...) from a lost
+    // parameter result and decide what to re-read. dropped_deliveries() keeps its meaning — the
+    // total across both rings — and equals the sum of these two (by construction: every refusal
+    // increments the total and exactly one of these, in enqueue_lifecycle() /
+    // enqueue_param_result(); demonstrated by `#1061: a refused lifecycle push and a refused
+    // param-result push are counted separately ...`). Never decrease; same wrap note as above.
+    // A module's NodeSuspect/NodeOffline/NodeRecovered moves NONE of the three, EVER — by
+    // construction: offer_node_health() is the only push site for those kinds and it never pushes
+    // into a full ring, so no refusal of theirs reaches the counting in enqueue_lifecycle()
+    // (#1066). Not an exception to "count what the application will never get" but a different
+    // guarantee in its place: what the ring has no room for is OWED and re-offered once per
+    // superframe until it lands, and when a later transition CANCELS an owed report instead
+    // (report_node_health() converges what the application has been told towards the latched
+    // state, so a report the state has moved past is never offered again) the application is left
+    // with no stale view to re-read — which is the only thing it could act on, since module health
+    // is readable through this callback stream alone. Cancellation is a CLASS, not one case: an
+    // owed NodeSuspect or NodeOffline cancelled by the module recovering, and an owed
+    // NodeRecovered cancelled by a fresh degrade. None is reported and none is counted, so an
+    // application cannot learn that an intermediate transition happened at all; what it is never
+    // left with is disagreement about the module's current state. Scope of that convergence: a
+    // module that stays in use — a departure enqueues NodeRemoved once, drop-newest, like any
+    // other kind. The QUESTION, and this recommendation, are recorded in docs/OPEN-QUESTIONS.md
+    // (2026-12-22, red team round 2); its ruling is PENDING a maintainer, not given.
+    // Demonstrated by `#1066/#1061: an owed health report is never counted as a lost delivery ...`
+    // and the two `... CANCELLED by ...` cases beside it.
+    uint32_t dropped_lifecycle_deliveries() const;
+    uint32_t dropped_param_result_deliveries() const;
     // #1355 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
     // f3-core backlog", item 12): ParamSetFailed reports NOT delivered because their node id had
     // been re-assigned to a different module by the time they were drained (FR-010), so
@@ -324,8 +353,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     bool param_target_ready(uint8_t node_id) const;
 
     // data-model.md §8a: the two enqueue points. Both are drop-NEWEST — a full ring refuses this
-    // item, leaves every queued item untouched, and counts the refusal in dropped_deliveries_,
-    // rather than evicting an older (possibly more urgent) notice or reordering the queue.
+    // item, leaves every queued item untouched, and counts the refusal in dropped_deliveries_
+    // and in that ring's own per-stream count (#1061), rather than evicting an older (possibly
+    // more urgent) notice or reordering the queue.
     // Return false = refused, nothing queued. Private: the application never enqueues; the
     // engine's own producers (T018/T020-T022/T027/T042) and T014's seam do.
     bool enqueue_lifecycle(const LifecycleEvent& ev);
@@ -344,7 +374,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // Where the CURRENT superframe's plan has got to. trunk §6 numbers the three parts; this
     // walks them in that order and never goes backwards within one superframe, which is what
-    // makes "every enrolled backplane's status poll precedes every other transaction of that
+    // makes "every status poll of a superframe precedes every other transaction of that
     // superframe" (FR-002) true by construction rather than by a comparison at the end.
     enum class Phase : uint8_t { Poll, Demand, Probe, Closed };
     // What the transaction currently outstanding at link::Master IS, so its terminal
@@ -611,10 +641,28 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // otherwise. A module that condemned itself answers for itself.
     void restore_nodes_behind(uint8_t backplane_addr);
     // One module's step of that cascade, and of nothing else. MONOTONE: a healthy module is
-    // reported NodeSuspect, a suspect one NodeOffline, and neither kind is reported twice — so the
-    // application never sees NodeOffline for a module it was never told was suspect, and a
-    // standing condition re-observed by a later notice enqueues nothing.
+    // latched suspect, a suspect one offline, and neither latch is set twice; what is REPORTED is
+    // report_node_health()'s, which is what makes the application never see NodeOffline for a
+    // module it was never told was suspect — even when the §8a ring refused the NodeSuspect
+    // (#1066) — and a standing condition re-observed by a later notice enqueue nothing new.
     void degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us);
+    // #1066 / spec FR-022: the ONE place NodeSuspect, NodeOffline and NodeRecovered are enqueued
+    // for a module. Brings what the application has been TOLD (NodeRecord::reported_suspect /
+    // reported_offline) towards the latched state (suspect_or_worse / offline), one accepted
+    // report at a time and in trunk §7's order — NodeRecovered first if an episode the application
+    // was told of has closed, then NodeSuspect, then NodeOffline — and stops at the first one the
+    // ring cannot take, so that report stays OWED instead of being latched as delivered. Called
+    // identically from the transition itself and from the per-superframe re-offer: there is no
+    // state in which a report is enqueued one way and not the other.
+    void report_node_health(NodeRecord& node, uint8_t node_id);
+    // The one push site of the three kinds, and the reason an owed report costs no drop count:
+    // pushes ONLY into a ring with room, so §8a's counters never move for a notice that is still
+    // coming (#1061/#1066; see dropped_lifecycle_deliveries()). False = still owed.
+    bool offer_node_health(const LifecycleEvent& ev);
+    // Once per superframe from open_superframe(): report_node_health() for every module whose
+    // reported state differs from its latched one. A no-op whenever the ring had room for every
+    // transition when it happened.
+    void reoffer_node_health();
     // Closes the bracket on every deferred module silence behind `backplane_addr` (the flags
     // complete_request() sets), on that backplane's OWN next transaction outcome. `answered` is
     // that outcome: true charges each held silence to its module as `Unreachable` — the bridge
@@ -754,8 +802,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // True while this node, or the backplane bridging for it, is demoted.
     bool target_demoted(uint8_t node_id) const;
     // spec FR-028's "fair share of the superframe budget": the superframe PERIOD divided by
-    // the number of targets a superframe must serve — one status poll per enrolled backplane
-    // (FR-002) plus the demand slot (FR-004), so `enrolled + 1`. Depends on enrolment alone, so
+    // the number of targets a superframe must serve — the status polls it carries (FR-002 as
+    // amended: min(enrolled, P), #1127) plus the demand slot (FR-004). Depends on enrolment and
+    // the rate in use alone, so
     // it is the same number whatever order this superframe's traffic went out in and whatever
     // cadence the caller used, which SC-005's determinism needs.
     //
@@ -765,10 +814,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // targets queued — below every transaction this trunk can perform, which would demote the
     // whole rig for being busy. Argued in docs/OPEN-QUESTIONS.md 2026-10-08, with the numbers.
     //
-    // FLOORED at kMinFairShareUs (core_engine.cpp): the quotient shrinks with enrolment where a
-    // transaction's cost does not, so below the floor a HEALTHY rig of five or more backplanes
-    // demotes every one of them for answering normally. Same entry, superseded by the later
-    // 2026-10-08 one that records the floor.
+    // FLOORED at kMinFairShareUs (core_engine.cpp), scaled to the byte time of the rate in use:
+    // the quotient shrinks with enrolment and the rate where a transaction's cost does not
+    // follow it, so below the floor a HEALTHY rig demotes every backplane for answering
+    // normally. Same entry, superseded by the later 2026-10-08 one that records the floor; the
+    // rate scaling by docs/OPEN-QUESTIONS.md 2026-12-23 (#1127).
     uint64_t fair_share_us() const;
     // Charges one completed, ANSWERED transaction's measured duration against the share in force
     // for the superframe that issued it, and demotes or recovers the target accordingly. Not
@@ -823,7 +873,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<LifecycleEvent, LIMIT_max_nodes> pending_lifecycle_;
     Ring<ParamResultDelivery, LIMIT_max_nodes> pending_param_results_;
     uint32_t dropped_deliveries_ = 0;
-    uint32_t suppressed_param_reports_ = 0; // #1355
+    uint32_t dropped_lifecycle_deliveries_ = 0;    // #1061: the lifecycle ring's share
+    uint32_t dropped_param_result_deliveries_ = 0; // #1061: the param-result ring's share
+    uint32_t suppressed_param_reports_ = 0;        // #1355
     // #1355: true when ev.node_id is in use by an enrolment other than ev.failed_generation.
     bool reassigned_since(const LifecycleEvent& ev) const;
 
@@ -860,9 +912,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t superframe_ = 0;
     bool superframe_open_ = false;
     Phase phase_ = Phase::Closed;
-    // Next backplane address the Poll phase will consider; walks ADDR_backplane_min upward once
-    // per superframe, so every enrolled backplane is polled exactly once (FR-002).
+    // trunk §6 round-robin (#1127; spec FR-002 amended 2026-12-22): the backplane address the
+    // Poll phase's circular scan STARTS from. Persists across superframes — moved, only when the
+    // superframe's P-poll cap binds, to the address after the last one polled — so a rig above P
+    // is covered in ⌈N / P⌉ superframes. Fixed-width, never allocated (CLAUDE.md rule 5).
     uint8_t poll_cursor_ = ADDR_backplane_min;
+    // This superframe's progress through that scan: addresses examined (0..15) and status polls
+    // issued (0..P). Both reset by open_superframe(); poll_cursor_ is not.
+    uint8_t poll_scanned_ = 0;
+    uint8_t polls_issued_ = 0;
     // Where the IDENTIFY scan (FR-006) starts, as an OFFSET from ADDR_module_min: advanced past
     // each id it issues for, so a node that never answers cannot hold the scan's head and starve
     // every higher id (see issue_demand()). Persists across superframes deliberately — a per-

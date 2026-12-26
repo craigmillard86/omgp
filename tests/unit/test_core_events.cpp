@@ -76,6 +76,7 @@
 #include "mock_l3_node.hpp"
 #include "omgp_protocol.h"
 #include "required_records.hpp"
+#include "trunk6_capacity.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -221,8 +222,32 @@ uint64_t byte_us() {
 // (spec FR-001). Hence four periods. A plan that is spent early opens the next superframe early
 // (core_engine.hpp's own note), so this is an upper bound on simulated time, which is exactly
 // what SC-002 asserts.
-uint64_t sc002_bound_us() {
-    return 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
+//
+// RE-DERIVED for #1127 (trunk §6 two-regime rule, ruled 2026-12-20) from SC-002's OWN formula
+// above — "status-poll period + two superframe periods" — not relaxed and NOT trunk §6's amended
+// latency sentence. Above P a backplane is polled once every ⌈N / P⌉ superframes, not every
+// superframe, and GET_STATUS is every second of ITS polls (§6 step 1's alternation, per backplane
+// since #1127), so its STATUS-poll period is 2 x ⌈N / P⌉ superframes; the two superframes for the
+// drain are unchanged. At N <= P the window is one superframe and this is the four periods above,
+// identically — every existing caller passes no N and gets exactly the bound it asserted before.
+// P is tests/support/trunk6_capacity.hpp's oracle, never read back from core/.
+//
+// WHERE THIS SITS AGAINST THE DOCUMENT, labelled per CLAUDE.md rule 11. `docs/trunk-link-layer.md`
+// §6 (amended 2026-12-22, #1360) states the latency as (module-poll period) + (⌈N / P⌉ + 1) x
+// T_poll, i.e. 2 x T_poll of trunk time at N <= P and (⌈N / P⌉ + 1) above P. This oracle is
+// (2⌈N / P⌉ + 2) x T_poll — exactly TWICE that figure at every N, and twice it on `main` too,
+// where the pre-existing 4 x T_poll was already double §6's 2 x T_poll. The factor is §6 step 1's
+// alternation, which the latency sentence omits: a status poll is "GET_STATUS or BP_SLOT_MAP
+// alternating", so the status-poll period SC-002 names is two poll periods, not one. The
+// divergence is the document's, is pre-existing at N <= P, and is recorded with the amendment it
+// needs in docs/OPEN-QUESTIONS.md (2026-12-26, #1127, "§6's staleness bound names status, which
+// alternation refreshes at half the poll rate"); raised as a BLOCKING finding by the red-team pass
+// at 6e2cbab, whose reading of the ARITHMETIC is correct. The tighter figure is not asserted here
+// because the engine does not meet it and no agent may amend §6 (OPERATING-POLICY §2).
+uint64_t sc002_bound_us(size_t enrolled = 1u) {
+    const size_t p = omgp_test::trunk6_capacity(omgp::TRUNK_bit_rate).p;
+    const uint64_t window = omgp_test::ceil_div(enrolled, p);
+    return (2u * window + 2u) * static_cast<uint64_t>(omgp::TRUNK_T_poll_us);
 }
 
 // --- the transcript (T023), stamped with the simulated instant each request went out ----------
@@ -868,6 +893,38 @@ TEST_CASE("AS1/FR-015/SC-002: a nonzero event_pending drains fully within the SC
     CHECK_FALSE(Bk::node(rig.engine(), node).event_faulted);
 }
 
+TEST_CASE("#1127 FR-015/SC-002: an event behind a ROTATED backplane is still reported, within "
+          "SC-002's own bound [events][us4][rotation]") {
+    // Six backplanes, one module each — above P, so each backplane is status-polled once every
+    // ⌈6 / P⌉ superframes (trunk §6 round-robin) and GET_STATUS reaches it on every second of
+    // those. The event is armed at EVERY phase of that cycle in turn (2 x ⌈N / P⌉ arming offsets),
+    // so the bound is tested against the worst phase and not only a lucky one.
+    const size_t p = omgp_test::trunk6_capacity(omgp::TRUNK_bit_rate).p;
+    constexpr uint8_t kBackplanes = 6;
+    REQUIRE(kBackplanes > p);
+    const size_t window = omgp_test::ceil_div(kBackplanes, p);
+    Rig rig;
+    uint8_t node = 0;
+    for (uint8_t i = 0; i < kBackplanes; ++i) {
+        node = rig.bring_up(static_cast<uint8_t>(omgp::ADDR_backplane_min + i));
+    }
+    const uint8_t bp = static_cast<uint8_t>(omgp::ADDR_backplane_min + kBackplanes - 1u);
+    const uint64_t bound = sc002_bound_us(kBackplanes);
+    for (uint32_t offset = 0; offset < 2u * window; ++offset) {
+        rig.arm(bp, 0, {});
+        rig.run_superframes(2u * static_cast<uint32_t>(window) + offset);
+        const size_t before = rig.recorder().events_of(node).size();
+        rig.arm(bp, 1, {event_of(omgp::EVT_FAULT_RAISED, 0, {static_cast<uint8_t>(offset)})});
+        const uint64_t armed_us = rig.now_us();
+        rig.run_until([&] { return rig.recorder().events_of(node).size() == before + 1u; }, 40u);
+        const std::vector<Delivery> events = rig.recorder().events_of(node);
+        REQUIRE(events.size() == before + 1u);
+        INFO("offset " << offset << ": delivered at " << events.back().at_us << ", armed at "
+                       << armed_us << ", bound " << bound);
+        CHECK(events.back().at_us - armed_us <= bound);
+    }
+}
+
 TEST_CASE("AS2/FR-016: several queued events arrive in the order the module queued them "
           "[events][us4]") {
     // US4 AS2. The scripted queue order IS the module's order (MockL3Node drains its queue
@@ -1305,9 +1362,10 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
     // window holds 112 ids and the whole of select_channel()'s admission test (param_target_ready()
     // then switch_outstanding) excludes neither a node with an event pending nor the event's own
     // node, so a burst of 112 — the event's own node included — is reachable (BY CONSTRUCTION from
-    // core/'s current contents) and was measured at 112 superframes by the adversarial review of
-    // PR #1371 on a scratch harness (REPORTED there, not re-run and not pinned here). Measuring the
-    // OTHER-nodes burst is this case's design choice; N = 112 is docs/OPEN-QUESTIONS.md 2026-12-22
+    // core/'s current contents) and was measured at 112 superframes, before #1127, by the
+    // adversarial review of PR #1371 on a scratch harness (REPORTED there, not re-run and not
+    // pinned here). Measuring the OTHER-nodes burst is this case's design choice; N = 112 is
+    // docs/OPEN-QUESTIONS.md 2026-12-22
     // ("#1112 correction") and a follow-up.
     constexpr uint8_t kReference = 12;
     constexpr uint8_t kOtherNodes =
@@ -1315,19 +1373,20 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
     static_assert(kOtherNodes + 1u < omgp::LIMIT_max_nodes,
                   "the module window is smaller than the channel ring; N = LIMIT_max_nodes would "
                   "be reachable if this fails, and the case should measure it");
-    // Superframes the event waited, MEASURED 2026-12-22 on this rig and pinned as the ratified
-    // bound. One structural part, two rig facts: every queued switch goes on the wire before the
-    // event (the ruling) is structural; that the drain lands in the superframe AFTER the last
-    // switch is MEASURED AT THESE TWO N ONLY and is NOT a structural consequence (the adversarial
-    // review of PR #1371 REPORTS it landing in the SAME superframe as the last switch at N = 1, 4,
-    // 5 and 16 — not re-run here, and no N below 12 is pinned by this case); and how many switches
-    // one superframe carries is admit_demand()'s budget on this rig, about four behind the 2
-    // backplanes N = 12 enrols (12 -> 3; 12 others fit one LIMIT_max_slots_per_backplane backplane,
-    // beside the event's own) and one behind the 8 that N = 111 enrols
-    // (111 -> 111). That the latter is the first-item exception alone, the polls of 8 backplanes
-    // leaving no room for a second item, is INFERRED from the counts, not traced.
+    // Superframes the event waited, MEASURED on this rig (N = 12 on 2026-12-22, N = 111 again on
+    // 2026-12-26) and pinned as the ratified bound. One structural part, two rig facts: every
+    // queued switch goes on the wire before the event (the ruling) is structural; that the drain
+    // lands in the superframe AFTER the last switch is MEASURED AT THESE TWO N ONLY and is NOT a
+    // structural consequence (the adversarial review of PR #1371 REPORTS it landing in the SAME
+    // superframe as the last switch at N = 1, 4, 5 and 16 — not re-run here, and no N below 12 is
+    // pinned by this case); and how many switches one superframe carries is admit_demand()'s budget
+    // on this rig, about four behind the 2 backplanes N = 12 enrols (12 -> 3; 12 others fit one
+    // LIMIT_max_slots_per_backplane backplane, beside the event's own) and about two behind the 8
+    // that N = 111 enrols (111 -> 54). Until #1127 it was one there and the delay was 111: every
+    // superframe polled all 8 backplanes. It now polls P = 3 of them (trunk §6), which leaves room
+    // for more switches. That this is the cause is INFERRED from the counts, not traced.
     constexpr uint32_t kReferenceDelay = 3;
-    constexpr uint32_t kOtherNodesDelay = 111;
+    constexpr uint32_t kOtherNodesDelay = 54;
 
     // Control: no burst, the drain rides in the same superframe as the poll that reported it. What
     // makes the two measurements below a statement about the SWITCHES and not about the rig.
@@ -1349,7 +1408,8 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
         // both N. That is what makes the pinned numbers evidence rather than decoration. The
         // simulated-time figure is reported, NOT asserted: it
         // is what the ruling accepted against SC-002's bound (13970 us at N = 12 and 514680 us at
-        // N = 111 against 8000 us, measured 2026-12-22 — recorded in docs/OPEN-QUESTIONS.md).
+        // N = 111 against 8000 us, measured 2026-12-22; 13970 us and 169790 us since #1127,
+        // measured 2026-12-26 — both recorded in docs/OPEN-QUESTIONS.md).
         INFO("N=" << static_cast<unsigned>(arm.n) << ": poll in superframe " << d.poll_sf
                   << ", GET_EVENT in " << d.drain_sf << " (delay " << (d.drain_sf - d.poll_sf)
                   << "), switches before the drain " << d.switches_before << " of "
