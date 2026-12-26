@@ -201,6 +201,11 @@ jobs:
                   return !(/^PENDING\b/i.test(m[1].trim()) && !DECISION.test(l));
                 });
                 if (ruling) { held = `records a ruling in docs/OPEN-QUESTIONS.md (${ruling.slice(1).trim().slice(0, 60)}) — a decision is the maintainer's, never an autonomous merge`; break; }
+                // #1463: an entry headed "Maintainer ruling(s) …" or "Ruling: …" records a decision
+                // whether or not it carries a `Ruling:` field. Added headings only; one that merely
+                // mentions a ruling, or says PROPOSED, does not match.
+                const headed = lines.find(l => /^\+#{1,6}\s+(?:\d{4}-\d{2}-\d{2}\s*[—–-]+\s*)?(?:Maintainer(?:['’]s)?\s+)?rulings?\b/i.test(l));
+                if (headed) { held = `adds a ruling entry to docs/OPEN-QUESTIONS.md (${headed.slice(1).trim().slice(0, 60)}) — a decision is the maintainer's, never an autonomous merge`; break; }
                 const removed = lines.filter(l => l.startsWith('-'));
                 if (removed.length) { held = `docs/OPEN-QUESTIONS.md is append-only and this diff removes ${removed.length} line(s) — supersede by appending, or let the maintainer merge it`; break; }
               }

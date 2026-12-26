@@ -16,6 +16,8 @@
 /docs/DEFINITION-OF-READY.md    @craigmillard86
 /.github/                       @craigmillard86
 /CLAUDE.md                      @craigmillard86
+# Skills and settings steer an agent as CLAUDE.md does (#1499).
+/.claude/                       @craigmillard86
 /.specify/memory/constitution.md @craigmillard86
 /tools/mutate.cfg               @craigmillard86
 
@@ -40,6 +42,8 @@
 # Tier 2 — toolchain pinning & pipeline definition
 /IDF_VERSION                    @craigmillard86
 /pipeline.sh                    @craigmillard86
+# A new or bumped third-party package is a human's call (GOVERNANCE §1, #1513).
+/tools/requirements.txt         @craigmillard86
 /tools/codegen.py               @craigmillard86
 /tools/mutate.sh                @craigmillard86
 /tools/mutate_report.py         @craigmillard86
