@@ -9641,9 +9641,10 @@ above. **Supersedes:** none. **Related:** #1112, #1127, #1407.
 
 ---
 
-## 2026-12-26 — Maintainer rulings on seven open design choices (#1322, #1347, #1362, #1363, #1431, #1461, #1470)
+## 2026-12-26 — Maintainer rulings on eight open design choices (#1322, #1347, #1362, #1363, #1431, #1461, #1470, #1511)
 
-Accepted by the maintainer in session on 2026-12-26 as one list, each as recommended. Claim label
+Accepted by the maintainer in session on 2026-12-26, each as recommended: items 1-7 as one list,
+item 8 on its own. Claim label
 (CLAUDE.md rule 11): the facts each question rested on are as the named issue or entry states them;
 none is demonstrated by a run recorded here.
 
@@ -9680,11 +9681,16 @@ none is demonstrated by a run recorded here.
    under the caller's `ParamRequestId`. This answers the 2026-12-23 entry "#1355 criterion 3 names
    `get_param()`; only `set_param()` captures the generation": the capture now has a reader.
    Accepted cost: the application must ask again.
+8. **#1511 — discovery gets a floor against parameter traffic.** When a discovery pass has work, it
+   takes the first demand slot of at least every second superframe, ahead of the parameter ring.
+   This mirrors FR-020's floor for events and leaves R-07's ring order as it is. The delay it
+   bounds is finite, set by a backlog of at most 128 entries. Accepted cost: a large parameter
+   batch finishes a little later while a new module is being found.
 
 **Ruling:** human, 2026-12-26 (this entry is the record). **Amends:** spec FR-026 (item 4).
 **Supersedes:** item 6 of the 2026-12-23 "Maintainer rulings on the review follow-ups" entry (item 1
 here); the PENDING rulings of the 2026-12-22 "#1343 CONFIRMED" entry and the 2026-12-23 #1355
 `get_param()` entry; item 1 of the 2026-12-23 "#1127: how host-core derives trunk §6's P" entry,
 whose items 2-5 stay PENDING except that P is never below one. **Related:** #1112, #1127, #1171,
-#1343, #1355, #1361, and the 2026-12-26 entries for #1322 and #1347 that ride with PRs #1514 and
+#1343, #1355, #1361, FR-020, R-07, and the 2026-12-26 entries for #1322 and #1347 that ride with PRs #1514 and
 #1515.
