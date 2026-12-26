@@ -150,6 +150,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // count as reported, so it is re-offered on the next sweep rather than lost for ever.
     // Nothing is reported as NodeDiscovered here: that fires on reaching Discovered (T022).
     //
+    // One thing outlives the cleared NodeRecord besides the id's own history: an FR-026 event-flood
+    // hold, which is keyed to (backplane, slot) and passes to whatever module next fills the slot
+    // (#1347; ruling R3, docs/OPEN-QUESTIONS.md 2026-12-22 f3-core rulings, item 9).
+    //
     // TOTAL for any input (spec FR-030's forward-compatibility rule, CLAUDE.md rule 7): a
     // slot_count above LIMIT_bp_slot_map_max_slots, a bitmap shorter than slot_count implies,
     // and bits set at or past slot_count are each ignored by bound rather than followed into an
@@ -498,7 +502,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     void release_event_fault_after_hold(NodeRecord& node, uint8_t node_id, uint64_t now_us);
     // Visits every in-use node once per superframe (open_superframe()). The only place a faulted
     // node's recovery can be noticed: while faulted it is drained not at all, so no drain of its
-    // own could ever end its hold.
+    // own could ever end its hold. Then ends the holds of slots that are vacant (#1347,
+    // BackplaneRecord::event_hold_until_us), each reported under its backplane address and slot.
     void tick_event_fault_holds(uint64_t now_us);
 
     // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2/§3.4) ----------------
