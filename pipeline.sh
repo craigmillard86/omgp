@@ -439,7 +439,11 @@ unit_sources_plain() {
 # total, `./pipeline.sh unit` printed "executed check count (12154661) below floor (12154662)" and
 # exited 1 while all 36 binaries passed (demonstrated at 5634ac6; constant reverted before
 # commit). That run also reproduced the total — 12154661 again, so it is not seed-dependent.
-UNIT_TEST_FLOOR=12154656
+# Raised again 2026-12-26 for the merge of main at #1482 (#1355's and #1127's cases): total 12248673
+# over 36 binaries on that merged tree, floor total-5 = 12248668. Falsifier, demonstrated there: at
+# 12248674, one above the total, `./pipeline.sh unit` printed "executed check count (12248673) below
+# floor (12248674)". A later merge of main re-opens the margin, as the note above says.
+UNIT_TEST_FLOOR=12248668
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
