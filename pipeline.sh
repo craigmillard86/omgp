@@ -469,7 +469,11 @@ unit_sources_plain() {
 # test_core_events): total 12718014 over 36 binaries, floor total-5 = 12718009. Falsifier, demonstrated
 # there: at 12718015, one above the total, `./pipeline.sh unit` printed "executed check count (12718014)
 # below floor (12718015)".
-UNIT_TEST_FLOOR=12718009
+# Raised again 2026-12-26 by #1240 (the undecodable-run cases in test_core_busy_budget), on 7ecf0c6:
+# total 13203662 over 36 binaries, floor total-5 = 13203657. Falsifier, demonstrated there: at
+# 13203663, one above the total, `./pipeline.sh unit` printed "executed check count (13203662) below
+# floor (13203663)".
+UNIT_TEST_FLOOR=13203657
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
