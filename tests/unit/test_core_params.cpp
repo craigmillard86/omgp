@@ -72,6 +72,10 @@ struct CoreEngineTestSeam {
     static size_t param_queued(CoreEngine& engine) {
         return engine.param_queue_.size();
     }
+    // #1355: the suppression counter itself, so a case can stand it at its ceiling.
+    static uint32_t& suppressed_param_reports(CoreEngine& engine) {
+        return engine.suppressed_param_reports_;
+    }
     static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
         return engine.nodes_[CoreEngine::node_index(node_id)];
     }
@@ -285,6 +289,15 @@ class Rig {
     // install() leaves a slot spare for it by counting more slots than it fills.
     void plug_slot(uint8_t slot) {
         set_slot(slot, true);
+    }
+
+    // #1355: the backplane reports a different slot_count, by the same two halves as
+    // set_slot(). Slots past the new count are dropped from the occupancy, so a shrink releases
+    // their ids through the slot_count path of reconcile_slot_map(), not the emptied-slot one.
+    void resize(uint8_t slot_count) {
+        slot_count_ = slot_count;
+        occupied_ &= (1u << slot_count) - 1u;
+        set_slot(0, (occupied_ & 1u) != 0u);
     }
 
     void set_slot(uint8_t slot, bool occupied) {
@@ -1452,7 +1465,8 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     // discovery this case forced has its own NodeDiscovered event, and the application has still
     // not drained, so §8a refuses and counts THAT — correctly, and it is a health-stream loss,
     // not a parameter one. The counter cannot tell the two apart (which is its own follow-up),
-    // so the oracle for the parameter stream is the count of reports actually delivered below.
+    // so the oracle for the parameter stream is suppressed_param_reports() below — every report
+    // here names a re-assigned id, so the count DELIVERED is zero by design (#1355).
 
     // And it is still reportable once the application drains: parked, never lost.
     for (uint64_t i = 0; i < 4000u && Bk::param_queued(engine) != 0u; ++i) {
@@ -1461,7 +1475,12 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     }
     REQUIRE(Bk::param_queued(engine) == 0u);
     engine.drain_callbacks(kParamCapacity * 4u);
-    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == kParamCapacity);
+    // #1355 (maintainer ruling 2026-12-22, item 12, option (a); this assertion's change authorised
+    // by the maintainer in session, naming this case): every report names `departed`, whose id is
+    // now held by the module in slot 4. None is delivered against that module; each is suppressed
+    // and counted instead, never silently dropped.
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+    CHECK(engine.suppressed_param_reports() == kParamCapacity);
 }
 
 TEST_CASE("FR-005: a queued operation for a HEALTHY node is issued while an unreportable drop is "
@@ -2001,4 +2020,222 @@ TEST_CASE("#1354: a queued Set whose node leaves before it is issued reports the
     REQUIRE(ev != nullptr);
     CHECK(ev->failed_param_id == 7u);
     CHECK(ev->failed_scope == kScopeModule);
+}
+
+// =================================================================================================
+// #1355 / #1062 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
+// f3-core backlog", item 12, option (a)): a parameter report carries the enrolment generation its
+// operation was accepted for. One whose node id is held by a DIFFERENT enrolment when it is
+// delivered is suppressed and counted, never delivered against the wrong module.
+// =================================================================================================
+
+namespace {
+
+// Empties slot 0 and fills spare slot 4, so slot 4's module takes slot 0's old id (FR-010: the
+// lowest free id), and runs until it is discovered. Returns that id.
+uint8_t hand_slot0_id_to_slot4(Rig& rig) {
+    const uint8_t id = rig.a_discovered_node();
+    const size_t before = rig.discovered_count();
+    rig.unplug_slot(0);
+    REQUIRE(rig.engine().discovery_state(id) != DiscoveryState::Discovered);
+    rig.plug_slot(4);
+    rig.run_until("the module in slot 4 to be discovered",
+                  [&] { return rig.discovered_count() >= before; });
+    REQUIRE(rig.engine().discovery_state(id) == DiscoveryState::Discovered); // the id was REUSED
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("#1355: a node id's enrolment generation changes on every re-assignment and survives the "
+          "record reset [params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    const uint8_t id = rig.a_discovered_node();
+    const uint8_t g1 = Bk::node(rig.engine(), id).enrol_generation;
+    CHECK(g1 != 0u);
+
+    SECTION("same slot, unplugged and plugged again") {
+        rig.unplug_slot(0);
+        rig.plug_slot(0);
+        rig.run_until("the module to be rediscovered", [&] {
+            return rig.engine().discovery_state(id) == DiscoveryState::Discovered;
+        });
+        CHECK(Bk::node(rig.engine(), id).enrol_generation != g1);
+    }
+    SECTION("the id handed to another slot") {
+        REQUIRE(hand_slot0_id_to_slot4(rig) == id);
+        CHECK(Bk::node(rig.engine(), id).enrol_generation != g1);
+    }
+}
+
+TEST_CASE("#1355: a queued parameter operation captures the generation it was accepted for "
+          "[params][us2]") {
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    REQUIRE(rig.engine().set_param(node, 3, 0, 10) == CoreStatus::Ok);
+    ParamOpItem item{};
+    REQUIRE(Bk::pop_param(rig.engine(), item));
+    CHECK(item.enrol_generation != 0u);
+    CHECK(item.enrol_generation == Bk::node(rig.engine(), node).enrol_generation);
+}
+
+TEST_CASE("#1355: a Set answered ERROR whose id is re-assigned before the drain is suppressed and "
+          "counted, apart from dropped_deliveries() [params][us2]") {
+    // report_param_outcome()'s site: the report is queued, then the id changes hands.
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{false, 0, omgp::ERR_NOT_PERMITTED});
+    REQUIRE(engine.set_param(node, 9, 1, 300) == CoreStatus::Ok);
+    rig.run_until("the failed Set to be reported", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) == 1u;
+    });
+    REQUIRE(hand_slot0_id_to_slot4(rig) == node);
+    const uint32_t dropped_before = engine.dropped_deliveries();
+    REQUIRE(engine.suppressed_param_reports() == 0u);
+
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+    CHECK(engine.suppressed_param_reports() == 1u);
+    // A distinct counter: a suppression is not a §8a ring refusal.
+    CHECK(engine.dropped_deliveries() == dropped_before);
+    // Nothing else about the id is suppressed: its own presence events are delivered.
+    CHECK(rig.recorder().count(LifecycleKind::NodeRemoved) >= 1u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) +
+              rig.recorder().count(LifecycleKind::NodeRediscovered) >=
+          1u);
+}
+
+TEST_CASE("#1355: a failed Set whose id is NOT re-assigned is delivered as before, field by field "
+          "[params][us2]") {
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{false, 0, omgp::ERR_NOT_PERMITTED});
+    REQUIRE(rig.engine().set_param(node, 9, 1, 300) == CoreStatus::Ok);
+    rig.run_until("the failed Set to be reported", [&] {
+        return Bk::lifecycle_pending(rig.engine(), LifecycleKind::ParamSetFailed) == 1u;
+    });
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count(LifecycleKind::ParamSetFailed) == 1u);
+    const LifecycleEvent* ev = rig.recorder().first(LifecycleKind::ParamSetFailed);
+    REQUIRE(ev != nullptr);
+    CHECK(ev->node_id == node);
+    CHECK(ev->failed_param_id == 9u);
+    CHECK(ev->failed_reason == omgp::ERR_NOT_PERMITTED);
+    CHECK(rig.engine().suppressed_param_reports() == 0u);
+}
+
+TEST_CASE(
+    "#1355: a Get result is never suppressed — it names a request id, not a node — and its id "
+    "is released [params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 42, 0});
+    ParamRequestId id = 0;
+    REQUIRE(engine.get_param(node, 3, 0, id) == CoreStatus::Ok);
+    rig.run_until("the Get result to be queued", [&] { return Bk::results_pending(engine) == 1u; });
+    REQUIRE(hand_slot0_id_to_slot4(rig) == node);
+
+    engine.drain_callbacks(kParamCapacity * 4u);
+    REQUIRE(rig.recorder().result_ids.size() == 1u);
+    CHECK(rig.recorder().result_ids[0] == id);
+    CHECK(engine.suppressed_param_reports() == 0u);
+    // Released exactly as before (R-10, #1125): a new Get is not refused RequestIdReused.
+    ParamRequestId next = 0;
+    CHECK(engine.get_param(node, 3, 0, next) == CoreStatus::Ok);
+}
+
+TEST_CASE("#1355: the generation advances by exactly one per assignment and skips 0 when it wraps "
+          "[params][us2]") {
+    // "Changed" is not enough: a release that overwrote the kept generation with any other value
+    // would still read as changed. Exact values pin both the release sites' keeping and the
+    // assignment's increment.
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    const uint8_t id = rig.a_discovered_node();
+    const uint8_t g1 = Bk::node(rig.engine(), id).enrol_generation;
+    REQUIRE(g1 == 1u);
+    const auto cycle_slot0 = [&] {
+        rig.unplug_slot(0);
+        rig.plug_slot(0);
+        rig.run_until("the module to be rediscovered", [&] {
+            return rig.engine().discovery_state(id) == DiscoveryState::Discovered;
+        });
+    };
+    cycle_slot0();
+    CHECK(Bk::node(rig.engine(), id).enrol_generation == 2u);
+    Bk::node(rig.engine(), id).enrol_generation = 255u; // 254 re-assignments, by the seam
+    cycle_slot0();
+    CHECK(Bk::node(rig.engine(), id).enrol_generation == 1u); // 0 means "never assigned"
+}
+
+TEST_CASE("#1355: a dropped Set whose id is still held by the SAME enrolment is delivered, not "
+          "suppressed [params][us2]") {
+    // Suppression keys on the enrolment, not on presence: report_param_dropped() fires whenever
+    // the target is not Discovered, and an id still in use by the enrolment the Set was accepted
+    // for is not a different module. The state is set through the seam (the record stays in use,
+    // same generation, but not Discovered); whether a rig path reaches it is not shown here.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    REQUIRE(engine.set_param(node, 7, 0xFF, 5) == CoreStatus::Ok);
+    Bk::node(engine, node).discovery = DiscoveryState::Undiscovered;
+    rig.run_until("the dropped Set to be reported", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) == 1u;
+    });
+    REQUIRE(Bk::node(engine, node).in_use);
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 1u);
+    CHECK(engine.suppressed_param_reports() == 0u);
+}
+
+TEST_CASE("#1355: the suppression counter saturates at UINT32_MAX and the report is still consumed "
+          "[params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{false, 0, omgp::ERR_NOT_PERMITTED});
+    REQUIRE(engine.set_param(node, 9, 1, 300) == CoreStatus::Ok);
+    rig.run_until("the failed Set to be reported", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) == 1u;
+    });
+    REQUIRE(hand_slot0_id_to_slot4(rig) == node);
+    Bk::suppressed_param_reports(engine) = UINT32_MAX;
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+    CHECK(engine.suppressed_param_reports() == UINT32_MAX);
+}
+
+TEST_CASE("#1355: an id released by a backplane SHRINKING keeps its generation, so its next "
+          "assignment is exactly one more [params][us2]") {
+    // The third record reset: slots past a smaller slot_count are released through their own
+    // path in reconcile_slot_map(), which must keep the generation as the emptied-slot path does.
+    Rig rig;
+    bring_up_quiet_with_spare(rig); // five slots, 0..3 filled
+    uint8_t id = 0;
+    for (unsigned n = omgp::ADDR_module_min; n <= omgp::ADDR_module_max; ++n) {
+        const auto cand = static_cast<uint8_t>(n);
+        if (rig.engine().discovery_state(cand) == DiscoveryState::Discovered &&
+            Bk::node(rig.engine(), cand).slot == 3u) {
+            id = cand;
+        }
+    }
+    REQUIRE(id != 0u);
+    const uint8_t g = Bk::node(rig.engine(), id).enrol_generation;
+    rig.resize(3); // slot 3 is gone
+    REQUIRE_FALSE(Bk::node(rig.engine(), id).in_use);
+    rig.resize(5);
+    rig.plug_slot(3);
+    rig.run_until("slot 3's module to be rediscovered",
+                  [&] { return rig.engine().discovery_state(id) == DiscoveryState::Discovered; });
+    REQUIRE(Bk::node(rig.engine(), id).slot == 3u);
+    CHECK(Bk::node(rig.engine(), id).enrol_generation == static_cast<uint8_t>(g + 1u));
 }
