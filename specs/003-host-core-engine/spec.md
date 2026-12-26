@@ -503,7 +503,12 @@ confirm the application is told it has become unreachable and later told when it
   amend SC-002 to bound the first delivery" and its RATIFIED entry. NOT covered by this
   amendment: a first delivery whose attribution behind one of several reporting
   backplanes has to be guessed by a probe is still not bounded by this period — see the
-  2026-11-23 entry and the attribution ruling.)
+  2026-11-23 entry and the attribution ruling.) NOT covered either: an event whose first
+  delivery waits behind a queued channel-switch burst. The switch ring is drained ahead of
+  the event ring (`docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer rulings on the f3-core
+  backlog", item 5: #1112 gap 3, option (a)), so a burst can delay that delivery past this
+  bound; #1112 measures and pins the worst case. (Amended 2026-12-23, #1407:
+  `docs/OPEN-QUESTIONS.md` 2026-12-23 "Maintainer rulings on the review follow-ups", item 3.)
 - **SC-003**: A burst of 40 parameter-set operations submitted at once completes without
   a single superframe, from submission to completion, omitting a status poll FR-002 schedules
   for it: every enrolled backplane in every superframe at N ≤ P, and P round-robin polls per
