@@ -465,7 +465,11 @@ unit_sources_plain() {
 # `./pipeline.sh unit` printed "executed check count (12494587) below floor (12494588)" and did not
 # reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
 # reverted to total-5 before commit).
-UNIT_TEST_FLOOR=12494582
+# Raised again 2026-12-26 on the tree that also merges #1515 (its event-hold cases in
+# test_core_events): total 12718014 over 36 binaries, floor total-5 = 12718009. Falsifier, demonstrated
+# there: at 12718015, one above the total, `./pipeline.sh unit` printed "executed check count (12718014)
+# below floor (12718015)".
+UNIT_TEST_FLOOR=12718009
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
