@@ -783,7 +783,7 @@ TEST_CASE("AS1/FR-015/SC-002: a nonzero event_pending drains fully within the SC
 }
 
 TEST_CASE("#1127 FR-015/SC-002: an event behind a ROTATED backplane is still reported, within "
-          "trunk §6's amended bound [events][us4][rotation]") {
+          "SC-002's own bound [events][us4][rotation]") {
     // Six backplanes, one module each — above P, so each backplane is status-polled once every
     // ⌈6 / P⌉ superframes (trunk §6 round-robin) and GET_STATUS reaches it on every second of
     // those. The event is armed at EVERY phase of that cycle in turn (2 x ⌈N / P⌉ arming offsets),
