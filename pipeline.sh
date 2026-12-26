@@ -443,7 +443,11 @@ unit_sources_plain() {
 # over 36 binaries on that merged tree, floor total-5 = 12248668. Falsifier, demonstrated there: at
 # 12248674, one above the total, `./pipeline.sh unit` printed "executed check count (12248673) below
 # floor (12248674)". A later merge of main re-opens the margin, as the note above says.
-UNIT_TEST_FLOOR=12248668
+# Raised again 2026-12-26 by #1112 (the switch-burst case in test_core_events), on the tree that
+# merges main at #1374: total 12357814 over 36 binaries, floor total-5 = 12357809. Falsifier,
+# demonstrated there: at 12357815, one above the total, `./pipeline.sh unit` printed "executed check
+# count (12357814) below floor (12357815)".
+UNIT_TEST_FLOOR=12357809
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
