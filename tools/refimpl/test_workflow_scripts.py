@@ -290,6 +290,21 @@ def test_every_agent_loop_runs_on_opus():
     assert swept >= len(LOOPS)
 
 
+def test_the_implement_loop_checks_the_model_it_ran_on():
+    """#1505: an exact pin says what was asked for, not what ran. The step reads both passes'
+    execution files, names the same id as the pin, and runs after finalize so that a mismatch
+    can never keep a claim from being released."""
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "agent-dispatch.yml").read_text())
+    steps = wf["jobs"]["implement"]["steps"]
+    ids = [s.get("id") for s in steps]
+    step = steps[ids.index("model")]
+    assert step["env"]["PINNED"] == MODEL_BY_WORKFLOW["agent-dispatch.yml"]
+    assert "steps.agent_retry.outputs.execution_file" in step["env"]["EXEC_FILE"]
+    assert "steps.agent.outputs.execution_file" in step["env"]["EXEC_FILE"]
+    assert "always()" in step["if"] and "checkModel" in step["with"]["script"]
+    assert ids.index("model") > ids.index("finalize")
+
+
 # --- agent PR approval below T3 (ruling 2026-08-31) --------------------------------------------
 
 APPROVE_HARNESS = ROOT / "tests" / "workflows" / "agent_approve_harness.js"
