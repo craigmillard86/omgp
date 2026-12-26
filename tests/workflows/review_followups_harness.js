@@ -30,7 +30,12 @@ function world({existing = []} = {}) {
 }
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-async function run(w, {login = 'claude[bot]', body, number = 94, isPr = true} = {}) {
+// Only a [HIGH] bullet is filed (#1489), so the parse/dedup/cap cases below, written with untagged
+// bullets, are given that tag here; otherwise each "files nothing" case would pass on severity
+// alone. Tagged bullets and "none" bullets are left as written. `raw: true` turns this off.
+const tagHigh = (b) => b.replace(/^- (?![`*_]*\[(?:HIGH|MEDIUM|LOW)\]|[*_]*none[*_.!]*(?:\s+—|\s*$))/gim, '- [HIGH] ');
+async function run(w, {login = 'claude[bot]', body, number = 94, isPr = true, raw = false} = {}) {
+  if (!raw) body = tagHigh(body);
   const payload = {issue: {number, pull_request: isPr ? {url: 'u'} : undefined}, comment: {user: {login}, body}};
   const context = {repo: {owner: 'o', repo: 'r'}, payload};
   await new AsyncFunction('github', 'context', 'core', 'require', S.file)(w.github, context, w.core, require);
@@ -51,7 +56,7 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
 
   // Two proposals -> two task issues; severity tag and " — why" tail stripped from the title.
   w = world();
-  await run(w, {body: comment('- [MEDIUM] Bound the descriptor TLV loop — outside #45\'s criteria\n- Wire quality into CI — pre-existing gap')});
+  await run(w, {body: comment('- [HIGH] Bound the descriptor TLV loop — outside #45\'s criteria\n- Wire quality into CI — pre-existing gap')});
   check('two follow-ups -> two task issues filed', w.created.length === 2);
   check('title strips the [SEVERITY] tag and the " — why" tail',
         w.created.length === 2 && w.created[0].title === 'Bound the descriptor TLV loop' &&
@@ -318,7 +323,7 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
     check(`"${prop}" is not merged with "${open}"`, w.created.length === 1);
   }
 
-  // --- #134 guardrail 2: MEDIUM+ only, "no backlog spam" (2026-09-12) ------------------------
+  // --- [HIGH] only (#1489, 2026-12-26; tightens #134 guardrail 2's MEDIUM+) ------------------------
   // #134 ruled it and the filer never implemented it: every bullet became an issue, every round,
   // on every PR. 152 of 190 open issues came from this filer; #172 alone produced 35. Verdicts
   // DO tag severity, so the threshold is mechanical. Note the tag is written BACKTICKED in real
@@ -332,20 +337,27 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
   check('a bare [LOW] follow-up is not filed', w.created.length === 0);
   w = world();
   await run(w, {body: comment('- `[MEDIUM]` Bound the descriptor TLV loop — real hardening')});
-  check('a [MEDIUM] follow-up is still filed', w.created.length === 1);
+  check('a backticked [MEDIUM] follow-up is not filed', w.created.length === 0);
+  check('...and the log says so', w.log.some(m => /\[MEDIUM\].*not filed/.test(m)));
   w = world();
   await run(w, {body: comment('- `[HIGH]` Bound the descriptor TLV loop — real hardening')});
   check('a [HIGH] follow-up is still filed', w.created.length === 1);
-  // Untagged bullets fail TOWARD filing: the reviewer omitting a tag must not silently drop a
-  // real proposal. Recorded as a judgement in docs/OPEN-QUESTIONS.md, since #134 does not say.
+  // Untagged bullets are not filed either (reverses the 2026-09-12 judgement). On 2026-12-23/26 the
+  // untagged ones were mostly "this attack held" notes (#1464-#1469, #1477-#1480, #1491-#1498).
   w = world();
-  await run(w, {body: comment('- Make `MockWire::Kind::Respond` answer via the handler — untagged')});
-  check('an untagged follow-up is still filed', w.created.length === 1);
+  await run(w, {raw: true, body: comment('- Make `MockWire::Kind::Respond` answer via the handler — untagged')});
+  check('an untagged follow-up is not filed', w.created.length === 0);
+  w = world();
+  await run(w, {body: comment('- [MEDIUM] First thing — a\n- **[HIGH]** Second thing — b\n- [LOW] Third thing — c')});
+  check('a mixed list files only the [HIGH] one', w.created.length === 1 && w.created[0].title === 'Second thing');
+  w = world();
+  await run(w, {body: comment(Array.from({length: 12}, (_, i) => `- [MEDIUM] Minor ${i} — x`).join('\n') + '\n- [HIGH] Late but serious — y')});
+  check('unfiled bullets do not use up the cap', w.created.length === 1 && w.created[0].title === 'Late but serious');
   // The tag is stripped from the title either way, so a filed issue never carries it.
   w = world();
-  await run(w, {body: comment('- `[MEDIUM]` Bound the descriptor TLV loop — real hardening')});
+  await run(w, {body: comment('- `[HIGH]` Bound the descriptor TLV loop — real hardening')});
   check('the severity tag is stripped from the filed title',
-        w.created.length === 1 && !/MEDIUM/.test(w.created[0].title));
+        w.created.length === 1 && !/HIGH/.test(w.created[0].title));
 
   // A human closing a proposal as "not planned" is a ruling on it: a restated proposal must not
   // refile (#951; 487 such closures on 2026-11-22). A proposal closed as COMPLETED is different —
