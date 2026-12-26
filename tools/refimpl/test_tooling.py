@@ -84,8 +84,10 @@ def _fuzz_rig(tmp_path):
     (clone / "tools" / "fuzz-smoke.sh").write_text(FUZZ.read_text())
     shim = tmp_path / "shim"
     shim.mkdir()
-    for tool in ("cmake", "clang++"):
-        (shim / tool).write_text("#!/usr/bin/env bash\nexit 0\n")
+    # clang++ reads its input, as the real one does: exiting first killed the probe's `echo` with
+    # SIGPIPE now and then, and pipefail turned that into "clang with libFuzzer not found".
+    for tool, body in (("cmake", "exit 0"), ("clang++", "cat > /dev/null")):
+        (shim / tool).write_text(f"#!/usr/bin/env bash\n{body}\n")
         (shim / tool).chmod(0o755)
     build = clone / "build" / "fuzz"
     build.mkdir(parents=True)
@@ -1150,6 +1152,23 @@ exit 1
 """
 
 
+# Reports one mutant on link/zz_probe.cpp:2: NoCoverage from shard 0, Survived from the others, and
+# a Killed one elsewhere in link/. MULL_SHIM_STATUSES replaces that with one status for link/ alone.
+_MULL_SHIM_STATUS = r"""#!/usr/bin/env bash
+echo "$*" >> "$MULL_SHIM_LOG"
+while [ $# -gt 0 ]; do case "$1" in --report-name) name="$2" ;; --report-dir) dir="$2" ;; esac; shift; done
+sleep "${MULL_SHIM_SLEEP:-0}"
+root=$(cd ../.. && pwd -P)
+case "$name" in *.0) status=NoCoverage ;; *) status=Survived ;; esac
+m() { printf '{"id": "%s", "mutatorName": "%s", "status": "%s", "location": {"start": {"line": 2, "column": 9}, "end": {"line": 2, "column": 10}}}' "$1" "$1" "$2"; }
+printf '{"files": {"%s/link/zz_probe.cpp": {"mutants": [%s]}, "%s/link/crc16.hpp": {"mutants": [%s]}}}' \
+  "$root" "$(m cxx_ge_to_gt "${MULL_SHIM_STATUSES:-$status}")" \
+  "$root" "$(m cxx_add_to_sub "${MULL_SHIM_STATUSES:-Killed}")" > "$dir/$name.json"
+echo "Surviving mutants: 1"
+exit 1
+"""
+
+
 def _shard_run(tmp_path, **env_extra):
     clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
     env = _mull_shim_env(tmp_path, _MULL_SHIM_LOGS)
@@ -1193,6 +1212,72 @@ def test_mutate_attestation_stops_at_its_time_budget_and_says_so(tmp_path):
     out, calls = _shard_run(tmp_path, OMGP_MUTATE_SHARD_MS="0.001", OMGP_MUTATE_ATTEST_BUDGET_S="0")
     assert len(calls) == 1, (calls, out)
     assert "attestation time budget (0 s) used up" in out and "test_link_master [2/3]" in out, out
+
+
+def test_mutate_a_gating_run_executes_every_shard_before_it_can_pass(tmp_path):
+    """An oracle only ever kills a mutant, so a gating run may stop after a whole BINARY. A shard
+    is a fraction of an oracle: a mutant whose cases sit in a later shard comes back NoCoverage,
+    which the gate does not read, so a stop between shards passed with the survivor unseen
+    (PR #1512, both reviews). Shard 0 here covers nothing on the changed line; shard 1 survives."""
+    clone = shared_clone(tmp_path, "link/zz_probe.cpp", ZZ_PROBE_SRC)
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_STATUS)
+    (tmp_path / "shim" / "cmake").write_text(_CMAKE_SHIM_CASES)
+    log = tmp_path / "mull.args"
+    env.update({"MULL_SHIM_LOG": str(log), "OMGP_MUTATE_SHARD_MS": "0.001"})
+    rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--require",
+                     env_overrides=env, timeout=300)
+    assert "UNLABELLED survivor: link/zz_probe.cpp:2" in out, out
+    assert rc == 1 and "mutation: FAIL" in out, (rc, out)
+
+
+def _budget_run(tmp_path, statuses, **env_extra):
+    """An attestation of link/ and l3/ whose time runs out inside the first binary."""
+    clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
+    _commit(clone, "tests/unit/test_l3_payload.cpp", TEST_EDIT)
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_STATUS)
+    (tmp_path / "shim" / "cmake").write_text(_CMAKE_SHIM_CASES)
+    log = tmp_path / "mull.args"
+    env.update({"MULL_SHIM_LOG": str(log), "MULL_SHIM_STATUSES": statuses,
+                "OMGP_MUTATE_SHARD_MS": "0.001"}, **env_extra)
+    rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~2", "--require",
+                     env_overrides=env, timeout=300)
+    return rc, out, log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("status", ["Survived", "NoCoverage"])
+def test_mutate_attestation_out_of_time_is_partial_not_a_failure(tmp_path, status):
+    """A dir the budget kept from being reached is named as not attested. It is not the blind spot
+    the per-dir rule fails on, whose cause is unknown; and neither is a dir whose shards so far
+    covered no mutant."""
+    rc, out, calls = _budget_run(tmp_path, status, OMGP_MUTATE_ATTEST_BUDGET_S="0")
+    assert len(calls) == 1, (calls, out)
+    assert "NOT attested" in out and "link/" in out and "l3/" in out, out
+    assert rc == 0 and "mutation: FAIL" not in out, (rc, out)
+
+
+def test_mutate_attestation_budget_ends_a_shard_that_overruns_it(tmp_path):
+    """One shard can outlast the job by itself: on #1371 the third of ten ran for 34 minutes until
+    the job was cancelled, so a budget read only between shards does not bound the run."""
+    rc, out, calls = _budget_run(tmp_path, "Survived", OMGP_MUTATE_ATTEST_BUDGET_S="2",
+                                 MULL_SHIM_SLEEP="60")
+    assert len(calls) == 1, (calls, out)
+    assert "attestation time budget (2 s) used up" in out, out
+    assert "runner produced no report" not in out, out
+    assert rc == 0 and "NOT attested" in out, (rc, out)
+    doc = json.loads((tmp_path / "clone" / "build" / "mutate" / "report.json").read_text())
+    assert doc["attest"]["unreached"] == ["l3", "link"], doc
+
+
+def test_mutate_discloses_a_slow_binary_it_cannot_list(tmp_path):
+    """No case list means no shards: the binary runs whole, and says why."""
+    clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_LOGS)      # this cmake shim lists no case
+    log = tmp_path / "mull.args"
+    env.update({"MULL_SHIM_LOG": str(log), "OMGP_MUTATE_SHARD_MS": "0.001"})
+    _, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--require",
+                    env_overrides=env, timeout=300)
+    assert len(log.read_text().splitlines()) == 1, out
+    assert "test_link_master: slow, but it lists no test case — running it whole" in out, out
 
 
 # --- tools/mutate_report.py: the triage gate on synthetic Elements reports --------------------
