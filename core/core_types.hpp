@@ -790,10 +790,10 @@ constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
 //
 // A sixteenth (8 of 128) rather than the eighth #1348 suggested: R-06's exhaustion notices are not
 // reserved, one sweep can owe LIMIT_bp_slot_map_max_slots less the 112-id pool = 120 of them, and
-// `R-06: a standing node-id shortage is reported once per slot ...` requires all 120 to be
-// delivered with nothing dropped. 8 is the deepest reserve that leaves room for them. The value is
-// tunable and awaits ratification (docs/OPEN-QUESTIONS.md 2026-12-26, #1348), which also says what
-// no depth can buy: a burst of reserved notices still overflows the ring.
+// two cases in tests/unit/test_core_discovery.cpp (`R-06: a standing node-id shortage ...` is one)
+// require all 120 to be delivered. 8 is the deepest reserve that leaves room for them. The value
+// is tunable and awaits ratification; docs/OPEN-QUESTIONS.md 2026-12-26 (#1348) records that, and
+// what no depth can buy: a burst of reserved notices still overflows the ring.
 constexpr size_t kLifecycleReserveSlots =
     static_cast<size_t>(LIMIT_max_nodes) / 16u; // literal-ok: a fraction, not a protocol value
 static_assert(kLifecycleReserveSlots > 0,

@@ -9465,3 +9465,53 @@ same commit), `core/core_engine.hpp`'s `dropped_lifecycle_deliveries()` contract
 `eea71ad`: "The one health report not owed this way is the episode that opens and closes entirely
 while the ring is full: nothing is reported for it and nothing is counted, because the
 application's view of that module never diverged." **Related:** #1113, #1061, #1066, #1348.
+
+---
+
+## 2026-12-26 — #1348: how deep §8a's reserve is, and which kinds may use it
+
+**Context:** the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 15, rules that
+one lifecycle ring stays but "module events cannot fill the last slots, which are reserved for
+health and presence notices". It gives no number and no list of kinds. #1348 recommended both and
+asked for them to be confirmed. The implementation takes the list as recommended and a smaller
+number.
+
+**Question 1: how many slots?** Implemented: `kLifecycleReserveSlots = LIMIT_max_nodes / 16`, which
+is 8 of 128. #1348 recommended `LIMIT_max_nodes / 8` (16). That value breaks two existing cases in
+`tests/unit/test_core_discovery.cpp`: `R-06: a standing node-id shortage is reported once per slot,
+and the presence events behind it are still delivered` and `reconcile_slot_map: a hostile slot_count
+is clamped to LIMIT_bp_slot_map_max_slots and the starved slots are reported with the backplane and
+slot`. `NodeIdPoolExhausted` is not a reserved kind, one sweep of a full slot map can owe 232 - 112 =
+120 of those notices, and both cases require all 120 from one sweep. A reserve of 16 leaves 112
+slots for them (demonstrated: with `/ 8` both cases fail with `112 == 120`, and nothing else in the
+suite fails). A reserve of 8 leaves exactly 120, so 8 is the largest depth that keeps those
+assertions, and an agent may not weaken them (OPERATING-POLICY §2).
+
+What the depth buys: no run of `ModuleEvent`s, of any length, takes the last 8 slots. That holds by
+construction of `CoreEngine::lifecycle_admissible()`, the only test `enqueue_lifecycle()` applies
+before it pushes, given that `enqueue_lifecycle()` is the only place `core/` pushes onto that ring
+(true of the current contents of `core/`, so a control and not a guarantee). It is demonstrated by
+the `#1348: ...` cases in `tests/unit/test_core_callback_queue.cpp` and
+`tests/unit/test_core_events.cpp`.
+
+What no depth can buy: "no health notice is ever lost". A mass departure can owe one `NodeRemoved`
+per module in a single `run_superframe()`, so more reserved notices than there are free slots still
+overflow the ring, and the surplus is counted. `NodeSuspect`, `NodeOffline` and `NodeRecovered` are
+the exception, because #1066 re-offers them until they land.
+
+**Question 2: which kinds are reserved?** Implemented as #1348 proposed: the three presence kinds
+(FR-017), the eight health and bus kinds (FR-022, R-03), and `NodeEventFault` with
+`NodeEventFaultCleared`. The other thirteen kinds are refused inside the reserve, not only
+`ModuleEvent`, because the ruling says what the slots are for as well as what may not fill them. The
+event-fault pair is the judgement: FR-026 calls the fault "separate from FR-022's health
+transitions", so leaving it out is defensible. It is in because a flood would otherwise suppress the
+report that it is a flood.
+
+**Recommendation:** ratify both as built. To have 16 slots, a maintainer would also need either to
+make `NodeIdPoolExhausted` a reserved kind or to authorise a change to the two cases named above.
+
+**Ruling:** pending — human, on the depth and on the event-fault pair. The reserve itself is ruled.
+**Amends:** `specs/003-host-core-engine/data-model.md` §8a and
+`specs/003-host-core-engine/contracts/core-cpp.md`, in the same commit as the code. **Supersedes:**
+none. **Related:** #1348, #1113, #1066, #1061, #983, #1005, #952, spec FR-016, FR-017, FR-022,
+FR-026.
