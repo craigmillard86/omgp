@@ -830,7 +830,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // called for a transaction that failed: what elapsed then is trunk §7's retry and timeout
     // window, not that target's cost (see complete_request()).
     void account_overrun(uint64_t duration_us, TxKind kind);
-    void set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, bool& demoted, bool over);
+    // Records one charge event in the target's window and applies FR-028's rule to it: demoted on
+    // N overruns within its last M charges, cleared by one charge back inside the share
+    // (data-model.md §9; N and M are core_engine.cpp's own constants).
+    void set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, uint8_t& history,
+                     bool& demoted, bool over);
 
     link::Master master_;
     link::HealthTracker health_; // constructed with (clock, *this) — R-03
