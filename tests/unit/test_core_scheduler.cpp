@@ -1485,6 +1485,36 @@ TEST_CASE("FR-028: the demotion window is bounded — two overruns in every five
     CHECK(backplane_demotions(rig.recorder()) == 0u);
 }
 
+TEST_CASE("FR-028: a standing overrun stays demoted, and is reported once, past the end of its "
+          "history and its counter [scheduler][us2]") {
+    // Neither piece of charge state may un-demote a target by running out of room. The window is
+    // a shift register, driven here past its own width; the counter saturates, and is STIPULATED
+    // at its ceiling through the seam because reaching it honestly takes 255 polls.
+    Rig rig;
+    bring_up_rig(rig);
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    REQUIRE_FALSE(next_status_charge(rig, bp));
+    rig.engine().drain_callbacks(256);
+    rig.recorder().lifecycle.clear();
+
+    rig.make_expensive(bp);
+    for (int k = 0; k < 3; ++k) {
+        REQUIRE(next_status_charge(rig, bp));
+    }
+    REQUIRE(Bk::backplane(rig.engine(), bp).demoted == true);
+
+    Bk::backplane(rig.engine(), bp).consecutive_overrun_superframes = UINT8_MAX;
+    for (int k = 0; k < 10; ++k) {
+        REQUIRE(next_status_charge(rig, bp));
+        INFO("charge " << k + 1 << " past the demotion");
+        CHECK(Bk::backplane(rig.engine(), bp).demoted == true);
+        CHECK(Bk::backplane(rig.engine(), bp).consecutive_overrun_superframes == UINT8_MAX);
+    }
+    rig.engine().drain_callbacks(256);
+    CHECK(backplane_demotions(rig.recorder()) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::DemotionCleared) == 0u);
+}
+
 TEST_CASE("FR-028: the descriptor-chunk ring is deprioritised the same way as the other two "
           "[scheduler][us2]") {
     // rotate_past_demoted() is one template used on all three rings; this is the chunk ring's
@@ -1785,6 +1815,7 @@ TEST_CASE("FR-028: a node's overrun counter advances once per CHARGED TRANSACTIO
     // demand transactions against one share (docs/OPEN-QUESTIONS.md 2026-10-08). Zero the
     // counter through the seam so this case counts only the charges it makes itself.
     Bk::node(rig.engine(), victim).consecutive_overrun_superframes = 0u;
+    Bk::node(rig.engine(), victim).overrun_history = 0u; // the demotion window, the same way
     REQUIRE(Bk::node(rig.engine(), victim).demoted == false);
 
     rig.make_expensive(victim_bp);

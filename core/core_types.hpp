@@ -397,13 +397,20 @@ struct NodeRecord {
     // same node, and a counter advanced twice would reach the threshold in two superframes
     // while claiming three. It does NOT make the counter above a count of consecutive
     // SUPERFRAMES — a node is charged only when it completes a demand transaction, so a
-    // superframe in which it has no demand item neither advances nor resets the counter, and
-    // for a node the threshold therefore counts consecutive CHARGED TRANSACTIONS however far
-    // apart they fall. That diverges from research.md R-11's "consecutive superframes", which
-    // the backplane half does satisfy (its GET_STATUS recurs on alternate superframes);
-    // the divergence and the artefact-level options are in docs/OPEN-QUESTIONS.md 2026-10-08.
-    // Added by T028.
+    // superframe in which it has no demand item neither advances nor resets the counter or the
+    // window below, and for a node both therefore count CHARGED TRANSACTIONS however far apart
+    // they fall. A backplane's GET_STATUS recurs on alternate superframes, so its charges do
+    // keep a cadence; the asymmetry and the artefact-level options are in
+    // docs/OPEN-QUESTIONS.md 2026-10-08. Added by T028.
     uint32_t overrun_charged_superframe = 0;
+    // The outcomes of this node's last eight charge events, newest in bit 0, 1 = over its fair
+    // share. FR-028's demotion test counts the low kDemoteWindowCharges bits (core_engine.cpp),
+    // as ruled 2026-12-22: N overruns within the last M, not N in a row. Advanced by every charge
+    // and never reset by a clear, unlike the counter above — a history an honest answer could
+    // wipe is one an oscillating target could evade (issue #1322). 0 = never over share, which is
+    // also the right reading of "never charged". Specified in data-model.md §9; not in §3's
+    // listing.
+    uint8_t overrun_history = 0;
     bool demoted = false; // demand items drop to the back of their FIFO (R-07)
 };
 
@@ -475,6 +482,9 @@ struct BackplaneRecord {
     // answer, or by its record being reset) — that costs one idle walk, never a wrong charge.
     bool bridged_silence_outstanding = false;
     uint8_t consecutive_overrun_superframes = 0;
+    // This backplane's own demotion window, exactly as NodeRecord::overrun_history: one bit per
+    // charged GET_STATUS, so one per alternate superframe (trunk §6) while it answers.
+    uint8_t overrun_history = 0;
     bool demoted = false; // demotes only this backplane's MODULES' demand-item priority
                           // (R-07); the backplane's own status poll (FR-002) and the
                           // enrolment probe (FR-003) are never affected — see FR-028

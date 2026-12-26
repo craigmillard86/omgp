@@ -447,6 +447,33 @@ corrected 2026-09-21 per spec FR-027). The actual elapsed time of every complete
 (via `Clock`) then updates that target's `last_measured_duration_us` for the next superframe
 that schedules it.
 
+**The demotion window** *(added 2026-12-26, #1322: maintainer ruling 2026-12-22,
+`docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 14)*. FR-028's
+"consistently" is a windowed count: a target is demoted when at least **N = 3** of its last
+**M = 5** charge events measured over its fair share. Both numbers are scheduling policy of this
+engine (`kDemoteAfterOverrunSuperframes` and `kDemoteWindowCharges` in `core/core_engine.cpp`),
+not protocol limits.
+
+- **Charge event.** One completed, *answered* transaction of the target's own, compared with the
+  fair share. For a backplane that is its `GET_STATUS`, on alternate superframes (trunk §6), so a
+  standing overrun demotes within 2 × N superframes. For a node it is a completed demand
+  transaction, at most one per superframe, however far apart they fall — the node arm's window is
+  not a window of superframes (`docs/OPEN-QUESTIONS.md` 2026-10-08, pending). An unanswered
+  transaction is no charge event and leaves the window as it was.
+- **State.** `uint8_t overrun_history` on both the node record (§3) and the backplane record (§4):
+  the last eight outcomes, newest in bit 0, 1 = over share. The test counts the low M bits.
+- **Demote.** Tested on an overrunning charge only; an honest charge never demotes.
+- **Clear.** One charge measured back inside the share clears `demoted` and resets
+  `consecutive_overrun_superframes`. It does **not** reset `overrun_history`, which advances on
+  every charge event whatever `demoted` is: a history an honest answer could wipe is the
+  consecutive rule again. A target that keeps oscillating is therefore demoted again by its next
+  overrun that finds N in the window, rather than staying demoted.
+- **`consecutive_overrun_superframes`** keeps its meaning — the length of the current unbroken run
+  of overrunning charges — and no longer decides demotion.
+
+What this bounds is density: a target over its share fewer than N times in every M charges is not
+demoted, by construction of the count.
+
 ## 10. `BP_SLOT_MAP` response payload (R-01, new protocol addition)
 
 ```

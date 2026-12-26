@@ -22,16 +22,33 @@ namespace {
 // once (61 -> 56) when max_l3_payload split from max_l3_message.
 constexpr uint8_t kDescChunkMax = static_cast<uint8_t>(LIMIT_max_l3_payload - 3);
 
-// spec FR-028 / research.md R-11 say "a configured number of consecutive superframes" and no
-// artefact gives the number, so this is THIS ENGINE's choice, argued in docs/OPEN-QUESTIONS.md
-// (2026-10-08): a core/ constant rather than a YAML limit, because it is a scheduling policy
-// with no protocol meaning — nothing on the wire depends on it and no other implementation has
-// to agree about it (CLAUDE.md rule 1 governs the protocol, not this). Three, by analogy with
-// trunk §7's TRUNK_suspect_after_failures: long enough that one expensive answer does not
-// deprioritise a target, short enough that a standing overrun is acted on within a handful of
-// superframes. Not a spec symbol, so it is NOT read from the generated header (rule 4 forbids
-// restating a spec constant, which this is not).
+// spec FR-028's "consistently" is a WINDOWED count — N overruns within the last M — by the
+// maintainer ruling of 2026-12-22 (docs/OPEN-QUESTIONS.md, "Maintainer rulings on the f3-core
+// backlog", item 14; research.md R-11, data-model.md §9). The ruling gives the shape and not the
+// numbers, so both are THIS ENGINE's choice, argued in docs/OPEN-QUESTIONS.md (2026-10-08 for N,
+// 2026-12-26 for M): core/ constants rather than YAML limits, because this is a scheduling
+// policy with no protocol meaning — nothing on the wire depends on it and no other
+// implementation has to agree about it (CLAUDE.md rule 1 governs the protocol, not this). Not
+// spec symbols, so NOT read from the generated header (rule 4 forbids restating a spec
+// constant, which these are not).
+//
+// N. Three, by analogy with trunk §7's TRUNK_suspect_after_failures: long enough that one
+// expensive answer does not deprioritise a target, short enough that a standing overrun is acted
+// on within a handful of superframes.
 constexpr uint8_t kDemoteAfterOverrunSuperframes = 3;
+// M, in CHARGE EVENTS of the target itself (see account_overrun()): a backplane's GET_STATUS on
+// alternate superframes, a node's completed demand transactions. Not superframes, for either arm.
+// Five is the smallest window that catches strict alternation (over, honest, over, honest, over:
+// three in five), and the smallest is wanted because a longer one demotes a target for overruns
+// further apart. Four already catches the oscillator of issue #1322, which spends one honest
+// answer in three. Pinned from both sides: `FR-028: the overrun count is WINDOWED` fails at four
+// and `FR-028: the demotion window is bounded` at six.
+constexpr uint8_t kDemoteWindowCharges = 5;
+// M > N is what lets the window forgive an honest answer: at M == N the only qualifying window is
+// N overruns in a row, which is the consecutive rule the ruling replaced. The upper bound is the
+// width of the uint8_t history the window is read from (core_types.hpp's overrun_history).
+static_assert(kDemoteWindowCharges > kDemoteAfterOverrunSuperframes && kDemoteWindowCharges <= 8,
+              "FR-028: the demotion window is longer than its threshold and fits its history");
 
 // The floor under fair_share_us(), and the same kind of constant as the threshold above: this
 // engine's scheduling policy, not a protocol value, so it is not a YAML limit either.
@@ -1253,14 +1270,25 @@ uint64_t CoreEngine::fair_share_us() const {
     return share < kMinFairShareUs ? kMinFairShareUs : share;
 }
 
-void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, bool& demoted,
-                             bool over) {
+void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, uint8_t& history,
+                             bool& demoted, bool over) {
+    // One charge event: the newest outcome enters at bit 0 and the oldest falls off the top.
+    // BEFORE either branch, so the window advances on every charge whatever `demoted` is, and
+    // nothing below ever resets it. That is load-bearing: a history zeroed by an honest answer is
+    // the consecutive rule again, and an oscillator would never collect N (issue #1322).
+    // Demonstrated by `FR-028/SC-007: a backplane that answers honestly just before each run
+    // would demote it is demoted and reported all the same`, which fails with a reset in either
+    // place below.
+    history = static_cast<uint8_t>((static_cast<unsigned>(history) << 1u) | (over ? 1u : 0u));
     if (!over) {
         consecutive = 0u;
         if (demoted) {
             // FR-028: cleared as soon as one measured transaction is back inside the share.
-            // Deliberately asymmetric with the threshold below — a target that has recovered
-            // should not go on being deprioritised while it proves it.
+            // Deliberately asymmetric with the windowed threshold below — a target that has
+            // recovered should not go on being deprioritised while it proves it. The 2026-12-22
+            // ruling covers the demote side only; whether the clear should be windowed too is
+            // open (docs/OPEN-QUESTIONS.md 2026-12-26), and until then an oscillator is demoted
+            // and cleared repeatedly rather than kept demoted.
             // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             demoted = false;
             LifecycleEvent ev{};
@@ -1271,15 +1299,20 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
         }
         return;
     }
-    // A saturation guard, so a target that overruns for ever does not wrap its counter back
-    // through zero and un-demote itself. The boundary needs 255 consecutive overrunning polls
-    // to reach, which no test produces and no rig would survive reaching — so `<` and `<=`
-    // agree on every value this counter actually takes (a control on that, not a guarantee).
-    // mutant-ok(equivalent, cxx_lt_to_le): the UINT8_MAX boundary is not reachable in practice.
+    // The length of the current unbroken run. It no longer decides anything — the window below
+    // does — and is kept as the record's own account of a STANDING overrun. Saturating, so that
+    // a target overrunning for ever does not read as one that has just begun.
     if (consecutive < UINT8_MAX) {
         ++consecutive;
     }
-    if (demoted || consecutive < kDemoteAfterOverrunSuperframes) {
+    unsigned overruns = 0;
+    for (uint8_t age = 0; age < kDemoteWindowCharges; ++age) {
+        overruns += (static_cast<unsigned>(history) >> age) & 1u;
+    }
+    // Only an overrunning charge reaches this test, so an honest answer never demotes, however
+    // full the window behind it is. And a standing demotion cannot be undone from here by
+    // anything wrapping, by construction: the one assignment of `false` is in the branch above.
+    if (demoted || overruns < kDemoteAfterOverrunSuperframes) {
         return;
     }
     demoted = true;
@@ -1306,8 +1339,8 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
     //     kinds carry different payloads, so they cost different amounts: MEASURED on the
     //     benchmark rig an honest GET_STATUS round trip is ~380-400 us where the slot map's is
     //     shorter, so a backplane charged for both alternates over and under any single share
-    //     and `consecutive_overrun_superframes` never accumulates — the counter would be
-    //     measuring the superframe parity, not the backplane. GET_STATUS is the uniform probe:
+    //     and its charge history would be measuring the superframe parity, not the backplane —
+    //     which the window below would now demote it for. GET_STATUS is the uniform probe:
     //     every enrolled backplane answers one, with the same payload shape, on every other
     //     superframe (trunk §6). A standing overrun therefore takes
     //     2 x kDemoteAfterOverrunSuperframes superframes to demote, which is the "bounded
@@ -1343,7 +1376,7 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
         // mutant-ok(equivalent, cxx_gt_to_ge): differs only at duration == share; see above.
         const bool over = duration_us > share;
         set_demoted(tx_addr_, true, backplanes_[bp].consecutive_overrun_superframes,
-                    backplanes_[bp].demoted, over);
+                    backplanes_[bp].overrun_history, backplanes_[bp].demoted, over);
         return;
     }
     case TxKind::EventDrain:
@@ -1353,8 +1386,8 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
     // A SELECT_CHANNEL is a module-addressed DEMAND transaction like the four above, so its
     // measured cost is that node's (FR-028). The acceptance it is answered with is an empty
     // payload (protocol-l3 §3.2), so it is the cheapest demand item this engine issues and no
-    // honest module can be demoted by one — stated, not relied on: what demotes is a run of
-    // charges over the fair share, whatever opcode produced them.
+    // honest module can be demoted by one — stated, not relied on: what demotes is enough
+    // charges over the fair share in the window, whatever opcode produced them.
     case TxKind::SelectChannel: {
         const size_t idx = node_index(tx_node_);
         if (idx == kNoNodeIndex || !nodes_[idx].in_use) {
@@ -1366,17 +1399,17 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
         // three. K = 1 already gives events one per superframe and desc_stalled_superframe gives
         // reads one, so this marker binds only on the parameter rings — and on a mixture.
         //
-        // What it does NOT do is make the counter a count of consecutive SUPERFRAMES. A node is
-        // charged only on COMPLETING a demand transaction, so a superframe in which it has no
-        // demand item neither advances nor resets the counter: for a node the threshold counts
-        // consecutive CHARGED TRANSACTIONS, and three charges hours apart demote exactly as
-        // three charges in six superframes do. research.md R-11 asks for consecutive
-        // SUPERFRAMES and the backplane arm above gives that, its GET_STATUS recurring on
-        // alternate superframes; matching it here needs a per-superframe charge or an aging
-        // rule, which is an artefact decision and not this task's — recorded, with the
-        // observable consequence (a node that goes quiet while demoted stays demoted, since
-        // only another charged transaction reaches set_demoted()'s not-over branch), in
-        // docs/OPEN-QUESTIONS.md 2026-10-08. Both halves are pinned by `FR-028: a node's
+        // What it does NOT do is make the window a window of SUPERFRAMES. A node is charged only
+        // on COMPLETING a demand transaction, so a superframe in which it has no demand item
+        // neither advances its counter and window nor resets them: for a node the window is its
+        // last kDemoteWindowCharges CHARGED TRANSACTIONS, and three overruns hours apart demote
+        // exactly as three in six superframes do. The backplane arm above has a fixed cadence
+        // instead, its GET_STATUS recurring on alternate superframes; giving a node one needs a
+        // per-superframe charge or an aging rule, which is an artefact decision and not this
+        // engine's — recorded and still pending, with the observable consequence (a node that
+        // goes quiet while demoted stays demoted, since only another charged transaction reaches
+        // set_demoted()'s not-over branch), in docs/OPEN-QUESTIONS.md 2026-10-08 (and 2026-12-26
+        // for the window). Both halves are pinned by `FR-028: a node's
         // overrun counter advances once per CHARGED TRANSACTION, however far apart in time`.
         //
         // The TEST is killable (with `!=` the marker is never written, so no node is ever
@@ -1395,7 +1428,7 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
         // mutant-ok(equivalent, cxx_gt_to_ge): differs only at duration == share; see above.
         const bool over = duration_us > share;
         set_demoted(tx_node_, false, nodes_[idx].consecutive_overrun_superframes,
-                    nodes_[idx].demoted, over);
+                    nodes_[idx].overrun_history, nodes_[idx].demoted, over);
         return;
     }
     case TxKind::None:
@@ -1920,8 +1953,8 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // backplane, after three failures and reported a BUDGET overrun for a trunk fault, stacked on
     // top of the SUSPECT/OFFLINE transitions health_ already reports for the same silence (red
     // team round 3 on PR #907, ATTACK A2). The two signals stay distinct. Neither charged nor
-    // CLEARED: a failure leaves consecutive_overrun_superframes exactly as it was, so silence
-    // cannot launder an outstanding demotion either.
+    // CLEARED: a failure leaves consecutive_overrun_superframes and overrun_history exactly as
+    // they were, so silence cannot launder an outstanding demotion either.
     //
     // CLAUDE.md rule 11, the two halves separately (review round 4 on PR #907 — this attribution
     // previously named one case for both, and the clean slate that case started from could not

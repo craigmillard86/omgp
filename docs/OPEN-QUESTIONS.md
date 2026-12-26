@@ -9145,3 +9145,52 @@ runner shimmed. That the three binaries fit on CI is **not demonstrated** until 
 
 **Ruling:** PENDING for both: shards on the gating path, and the time budget. **Amends:** none.
 **Supersedes:** none. **Related:** #1426, #146, #1371, #1374, #1482.
+
+---
+
+## 2026-12-26 — #1322: the demotion window's numbers, and two things the windowed-count ruling leaves open
+
+**Context:** item 14 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry decides
+FR-028 demotion on "a windowed count (N overruns within the last M superframes)". It gives no
+numbers, and says nothing about how a demotion clears or about the node arm, whose charges have no
+superframe cadence.
+
+**What was built:** N = 3 (`kDemoteAfterOverrunSuperframes`, unchanged) of the last M = 5
+(`kDemoteWindowCharges`) charge events, in `core/core_engine.cpp`. They are engine policy and not
+YAML limits for the reason the 2026-10-08 threshold entry gives: nothing on the wire depends on
+them. Keeping N = 3 means a standing overrun demotes on the same charge as before. M = 5 is the
+smallest window that catches strict alternation, and the smallest is wanted because a longer one
+demotes for overruns further apart. The window advances on every charge and no clear resets it.
+
+**What it does not close:** a target over its share fewer than three times in every five charges
+is never demoted, **by construction**. The rule is a bound on density, not on every adversary.
+
+**Claim labels:** the issue's adaptive oscillator is demoted on its fourth status poll, eight
+superframes in, where the consecutive rule never demoted it: **demonstrated by** `FR-028/SC-007: a
+backplane that answers honestly just before each run would demote it is demoted and reported all
+the same`. M is pinned from both sides: `FR-028: the overrun count is WINDOWED` fails at M = 4 and
+`FR-028: the demotion window is bounded` at M = 6 (both run). All are in
+`tests/unit/test_core_scheduler.cpp`.
+
+**Question 1 — should the clear be windowed too?** It is as before: one charge inside the share
+clears. So the oscillator is demoted and cleared in turn, 19 times each in 120 superframes, and the
+application receives a `Demoted`/`DemotionCleared` pair every six superframes. **Recommendation:**
+yes, clear when fewer than N of the last M charges are over share, which uses the same state and no
+new constant. For the oscillator that means one report and a demotion that stands. The cost is that
+a target recovering from a standing overrun is held for three honest charges instead of one, and
+that the section `one charged transaction back inside the share clears it` of `FR-028: a node's
+overrun counter advances once per CHARGED TRANSACTION` has to change: it queues exactly one honest
+transaction. That assertion is not in item 14's authorisation, so the clear was left alone.
+
+**Question 2 — should the node arm's window ever count superframes?** A node's window is its last
+five charged demand transactions, however far apart, where a backplane's is ten superframes. This
+is the asymmetry of the 2026-10-08 "T028 (#699): a node's demotion counter counts charged
+TRANSACTIONS" entry, carried over unchanged. The window does lengthen what a node is remembered
+for: two overrunning descriptor chunks stay in it for the next three charges, where one honest
+answer used to erase them (read from `account_overrun()`, not demonstrated by a run).
+**Recommendation:** no; rule it with that entry, whose option (a) covers this too.
+
+**Ruling:** PENDING — human, for both questions. **Amends:** none by itself; the R-11 and
+`data-model.md` §9 amendments item 14 authorises ride with this entry's PR. **Supersedes:** none.
+**Related:** #1322, #699, PR #1297, item 14 of the 2026-12-22 f3-core rulings, the 2026-10-08
+entries named above, spec FR-028, SC-007, R-11.
