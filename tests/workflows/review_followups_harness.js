@@ -350,6 +350,19 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
   w = world();
   await run(w, {body: comment('- [MEDIUM] First thing — a\n- **[HIGH]** Second thing — b\n- [LOW] Third thing — c')});
   check('a mixed list files only the [HIGH] one', w.created.length === 1 && w.created[0].title === 'Second thing');
+  // A serious tag that is misplaced or outside the enum is still filed (red team on #1506)...
+  for (const b of ['[CRITICAL] Hostile descriptor crashes the host — x', '`link/framing.cpp` [HIGH] unbounded TLV loop — x',
+                   'FU-1: [HIGH] Bound the descriptor TLV loop — x', '[ HIGH ] Bound the descriptor TLV loop — x']) {
+    w = world();
+    await run(w, {raw: true, body: comment(`- ${b}`)});
+    check(`"${b}" is filed`, w.created.length === 1);
+  }
+  // ...but a leading lower tag wins, and [HIGH] in the explanation does not promote a bullet (#1382).
+  for (const b of ['[MEDIUM] Pin the guard — not [HIGH], behaviour is correct', 'Sha pinning held — it was rated [HIGH] before']) {
+    w = world();
+    await run(w, {raw: true, body: comment(`- ${b}`)});
+    check(`"${b}" is not filed`, w.created.length === 0);
+  }
   w = world();
   await run(w, {body: comment(Array.from({length: 12}, (_, i) => `- [MEDIUM] Minor ${i} — x`).join('\n') + '\n- [HIGH] Late but serious — y')});
   check('unfiled bullets do not use up the cap', w.created.length === 1 && w.created[0].title === 'Late but serious');

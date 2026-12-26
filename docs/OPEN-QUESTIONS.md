@@ -8983,6 +8983,29 @@ field `IDENTIFY` does not carry"* (#688, the key's origin — read it first), #1
 
 ---
 
+## 2026-12-26 — Model tiers: agent-dispatch's `implement` loop moves to claude-opus-5-6
+
+**Ruling:** the `implement` job of `.github/workflows/agent-dispatch.yml` — and only that loop —
+runs `claude-opus-5-6`, in both its `agent` step and its retry twin `agent_retry`. The other nine
+Claude loops stay on `claude-opus-5`. Authorised by the maintainer in session, 2026-12-26: "Also
+update to opus 5.6 for dev agents". "Dev agents" is read as the `implement` loop, the loop the
+2026-12-20 ruling singled out; that reading is the session's, not the maintainer's words.
+
+**Demonstrated by `test_every_agent_loop_runs_on_opus`:** red with the new expectation against the
+old workflow, green after the two `--model` lines. It compares every Claude step's exact id, so it
+also fails if only one of the two steps moves.
+
+**Assumed, not demonstrated** (CLAUDE.md rule 11): that `claude-opus-5-6` is available to the
+`CLAUDE_CODE_OAUTH_TOKEN` subscription. **Falsified by** the first `agent-dispatch` run after merge
+that picks an issue: its `modelUsage` must show `claude-opus-5-6`. If it does not, revert the two
+lines and the table entry.
+
+**Amends:** the 2026-12-20 "Model tiers: agent-dispatch's `implement` loop moves to
+claude-opus-5-5" entry — the model id only. **Supersedes:** none.
+**Related:** #1098, #1101, `docs/GOVERNANCE.md` §1/§3.
+
+---
+
 ## 2026-12-26 — review-followups files only `[HIGH]` follow-ups (#1489)
 
 **Context:** between 2026-12-12 and 2026-12-26 the repo gained 394 issues, 365 of them opened by
@@ -8996,10 +9019,10 @@ already lists every bullet with its severity.
 
 **Demonstrated by** `tests/workflows/review_followups_harness.js` (red before the workflow edit).
 **Accepted cost:** a real defect tagged below `[HIGH]`, or not tagged, no longer gets a ticket; a
-person has to read it on the PR.
+person has to read it on the PR. That includes a finding the round budget moved out of blocking.
+A `[HIGH]` or `[CRITICAL]` tag misplaced in the title still counts as `[HIGH]`.
 **Not changed here:** the reviewer prompts in `claude-review.yml` and `red-team.yml` still say that
-`[MEDIUM]` and untagged bullets are filed. `claude-code-action` does not run a workflow that differs
-from `main`, so editing them here would leave this PR without a review.
+`[MEDIUM]` and untagged bullets are filed. #1489 puts prompt changes out of scope; #1509 tracks them.
 
 **Amends:** the 2026-09-12 "#134 guardrail 2 was never implemented" entry — its MEDIUM+ threshold
 and its untagged-counts-as-MEDIUM judgement. **Supersedes:** none.

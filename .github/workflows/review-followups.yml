@@ -81,7 +81,13 @@ jobs:
             // bare — `[LOW]`, **[MEDIUM]**, [HIGH]. The old strip matched only the bare form, so on
             // real traffic it never fired and titles kept their tag (#341 round-2 review, #343).
             const SEVERITY = /^\s*[`*_]*\[(HIGH|MEDIUM|LOW)\][`*_]*\s*:?\s*/i;
-            const severityOf = (s) => { const m = SEVERITY.exec(s); return m ? m[1].toUpperCase() : ''; };
+            // No leading tag: a [HIGH] or [CRITICAL] elsewhere in the TITLE still counts as HIGH, so a
+            // misplaced serious tag is not lost. The " — why" tail is not read (red team on #1506).
+            const severityOf = (s) => {
+              const m = SEVERITY.exec(s);
+              if (m) return m[1].toUpperCase();
+              return /\[\s*(HIGH|CRITICAL)\s*\]/i.test(s.split(' — ')[0]) ? 'HIGH' : '';
+            };
             const lines = body.split('\n');
             const start = lines.findIndex(l => /^##\s*FOLLOW-UPS\b/i.test(l.trim()));
             if (start < 0) { core.notice('followups: no FOLLOW-UPS section — nothing to file'); return; }
