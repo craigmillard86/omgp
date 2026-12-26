@@ -313,6 +313,22 @@ oracle_class() {
     echo 2
   fi
 }
+# Attesting: only the CHANGED test binaries (#1426; ruling 2026-12-23 item 8), so that a test-only
+# diff fits deep_verify_timeout_minutes. A dir whose changed tests are not registered binaries (a
+# helper, a deleted test) keeps its whole oracle: the cap must never leave a dir unexecuted.
+if [ "$ATTEST" -eq 1 ]; then
+  CAPPED=""
+  for d in $ATTEST_DIRS; do
+    all=""; changed=""
+    for b in $ORACLE; do
+      case "$b" in "test_${d}_"*) ;; *) continue ;; esac
+      all="$all $b"
+      [ "$(oracle_class "$b")" -lt 2 ] && changed="$changed $b"
+    done
+    CAPPED="$CAPPED ${changed:-$all}"
+  done
+  ORACLE="$CAPPED"
+fi
 ORACLE=$(for b in $ORACLE; do echo "$(oracle_class "$b") $b"; done | sort -k1,1n -k2,2 |
   cut -d' ' -f2 | tr '\n' ' ')
 echo "mutation: oracle: $ORACLE"
@@ -499,14 +515,45 @@ gate_satisfied() {
 # binary's mutation cost is proportional to its own unmutated runtime, and one timed run each
 # (tens of milliseconds to a few seconds) buys the order. Timed here because it needs the built
 # binaries; the class order above is what --dry-run can disclose without a build.
+#
+# The same measurement sizes the SHARDS (#1426). Mull's warmup runs the whole unmutated binary
+# under timeout_ms, a T3 constant, and three core/ binaries outgrew it on CI: no report, red gate,
+# nothing wrong in the diff. A binary over the target below runs as N Catch2 shards instead, each
+# with its own warmup and report. The merge counts a mutant killed if ANY report kills it, so the
+# shards together kill what the whole binary kills, given that they cover every case. That needs
+# `--order decl`: Catch2 shuffles by default and shards of different shuffles overlap and miss.
+# N never exceeds the number of cases, because an empty shard exits non-zero. One case that alone
+# outlasts timeout_ms still fails, as it should. The target is an eighth of timeout_ms: the
+# warmup shares the machine, and an attestation's budget is checked between shards.
+SHARD_MS=${OMGP_MUTATE_SHARD_MS:-$((TIMEOUT_MS / 8))}
 if [ "$rc" -eq 0 ]; then
-  ORACLE=$(for name in $ORACLE; do
+  TIMED=$(for name in $ORACLE; do
     t0=$(date +%s%N)
     ( cd "$BUILD" && "./$name" > /dev/null 2>&1 ) || true
     echo "$(oracle_class "$name") $(( ($(date +%s%N) - t0) / 1000000 )) $name"
-  done | sort -k1,1n -k2,2n | awk '{print $3}' | tr '\n' ' ')
+  done | sort -k1,1n -k2,2n)
+  ORACLE=$(echo "$TIMED" | awk '{print $3}' | tr '\n' ' ')
   echo "mutation: oracle run order (class, then measured cost): $ORACLE"
 fi
+
+shards_of() {   # how many shards binary $1 runs as: measured ms over the target, at most one per case
+  local ms cases
+  ms=$(echo "${TIMED:-}" | awk -v n="$1" '$3 == n {print $2}')
+  cases=$( (cd "$BUILD" && "./$1" --list-tests --verbosity quiet 2>/dev/null) | grep -c . || true)
+  if [ "$cases" -eq 0 ] && awk -v ms="${ms:-0}" -v t="$SHARD_MS" 'BEGIN { exit !(ms > t) }'; then
+    echo "mutation: $1: slow, but it lists no test case — running it whole" >&2
+  fi
+  awk -v ms="${ms:-0}" -v t="$SHARD_MS" -v c="$cases" \
+    'BEGIN { n = int(ms / t) + 1; if (n > c) n = c; print (n < 1 ? 1 : n) }'
+}
+
+# An attestation never gates on a finding, so a partial one is still a report, while one cancelled
+# at the job's limit is nothing. Past this budget no further shard starts, one still running is
+# ended (`timeout`; a shard on #1371 ran for 34 minutes), and what did not run is named.
+ATTEST_BUDGET_S=${OMGP_MUTATE_ATTEST_BUDGET_S:-1200}
+RUN_T0=$(date +%s)
+STOPPED=""
+UNREACHED_DIRS=""
 
 RAN=""
 # Scope dirs whose own oracle binary RAN and reported "No mutants found" without writing a
@@ -542,21 +589,61 @@ for name in $ORACLE; do
   # 2026-10-07): 6m56s → 1m56s, the same 44 survivors, 75 of 77 Timeouts now Killed and no
   # other difference (tools/mutate_diff_reports.py) — a mutant that stalls discovery fails
   # the cold-boot case in its first second, and the flag spares it the stall-horizon cases.
-  ( cd "$BUILD" && "$RUNNER" --reporters IDE --reporters Elements "${EXTRA[@]}" --report-dir reports \
-      --report-name "$name" --ide-reporter-show-killed --timeout "$TIMEOUT_MS" --no-output \
-      --workers "${OMGP_MUTATE_WORKERS:-$(nproc)}" "./$name" --abort > "$name.mull.log" 2>&1 ) || true
-  if [ ! -f "$REPORTS/$name.json" ]; then
-    if grep -q 'No mutants found' "$BUILD/$name.mull.log"; then
-      for d in $SCOPE_DIRS; do
-        case "$name" in "test_${d}_"*) NO_MUTANT_DIRS="$NO_MUTANT_DIRS $d" ;; esac
-      done
-    else
-      echo "mutation: $name: runner produced no report — failing (see $BUILD/$name.mull.log):" >&2
-      { grep -iE 'error' "$BUILD/$name.mull.log" || true; } | head -3 >&2
-      rc=1
+  n=$(shards_of "$name")
+  [ "$n" -gt 1 ] && echo "mutation: $name: slow — running it as $n shards of its test cases"
+  for ((i = 0; i < n; i++)); do
+    rep="$name"; shown="$name"; SHARD=()
+    if [ "$n" -gt 1 ]; then
+      rep="$name.$i"; shown="$name [$((i + 1))/$n]"
+      SHARD=(--order decl --shard-count "$n" --shard-index "$i")
     fi
+    if [ "$ATTEST" -eq 1 ] && [ -n "$RAN$( ls "$REPORTS" )$NO_MUTANT_DIRS" ] &&
+       [ $(($(date +%s) - RUN_T0)) -ge "$ATTEST_BUDGET_S" ]; then
+      STOPPED="$shown"; break
+    fi
+    LIMIT=()
+    if [ "$ATTEST" -eq 1 ]; then
+      # Never negative (checked above), except for the first shard under a zero budget: `timeout 0`
+      # sets no limit, so that one runs to its end.
+      left=$((ATTEST_BUDGET_S - ($(date +%s) - RUN_T0)))
+      LIMIT=(timeout -k 10 "$((left > 0 ? left : 0))")
+    fi
+    shard_rc=0
+    ( cd "$BUILD" && "${LIMIT[@]}" "$RUNNER" --reporters IDE --reporters Elements "${EXTRA[@]}" --report-dir reports \
+        --report-name "$rep" --ide-reporter-show-killed --timeout "$TIMEOUT_MS" --no-output \
+        --workers "${OMGP_MUTATE_WORKERS:-$(nproc)}" "./$name" --abort "${SHARD[@]}" > "$rep.mull.log" 2>&1 ) || shard_rc=$?
+    # 124: ended by `timeout`; 137: by its follow-up KILL.
+    if [ "$ATTEST" -eq 1 ] && [ ! -f "$REPORTS/$rep.json" ] &&
+       { [ "$shard_rc" -eq 124 ] || [ "$shard_rc" -eq 137 ]; }; then
+      STOPPED="$shown (ended while running)"; break
+    fi
+    if [ ! -f "$REPORTS/$rep.json" ]; then
+      if grep -q 'No mutants found' "$BUILD/$rep.mull.log"; then
+        for d in $SCOPE_DIRS; do
+          case "$name" in "test_${d}_"*) NO_MUTANT_DIRS="$NO_MUTANT_DIRS $d" ;; esac
+        done
+      else
+        echo "mutation: $shown: runner produced no report — failing (see $BUILD/$rep.mull.log):" >&2
+        { grep -iE 'error' "$BUILD/$rep.mull.log" || true; } | head -3 >&2
+        rc=1
+      fi
+    fi
+    echo "mutation: $shown: $(grep -oE 'Surviving mutants: [0-9]+|No mutants found' "$BUILD/$rep.mull.log" | head -1 || echo 'ran')"
+    # No early stop between shards: a shard is a fraction of an oracle, and a mutant whose cases
+    # sit in a later one is NoCoverage so far, which the gate does not read (PR #1512).
+  done
+  if [ -n "$STOPPED" ]; then
+    echo "mutation: attestation time budget ($ATTEST_BUDGET_S s) used up — stopped before $STOPPED; survivors below may be killed by what did not run (trend only, nothing here gates)"
+    # Each attested dir with a binary of its own still unfinished: the reporter must not read an
+    # empty result there as the blind spot whose cause is unknown.
+    for d in $ATTEST_DIRS; do
+      for other in $ORACLE; do
+        case " $RAN " in *" $other "*) continue ;; esac
+        case "$other" in "test_${d}_"*) UNREACHED_DIRS="$UNREACHED_DIRS $d"; break ;; esac
+      done
+    done
+    break
   fi
-  echo "mutation: $name: $(grep -oE 'Surviving mutants: [0-9]+|No mutants found' "$BUILD/$name.mull.log" | head -1 || echo 'ran')"
   RAN="$RAN $name"
   if [ "$rc" -eq 0 ] && gate_satisfied; then
     REMAINING=""
@@ -577,7 +664,7 @@ done
 ATTEST_ARGS=()
 if [ "$ATTEST" -eq 1 ]; then
   ATTEST_ARGS=(--attest-ref "$REF" --attest-tests "$(oneline "$TEST_SCOPE")" \
-               --attest-dirs "$(oneline "$ATTEST_DIRS")")
+               --attest-dirs "$(oneline "$ATTEST_DIRS")" --attest-unreached "$UNREACHED_DIRS")
 fi
 python3 tools/mutate_report.py --reports "$REPORTS" --root "$ROOT" --scope-dirs "$SCOPE_DIRS" \
   --ranges "$BUILD/scope_ranges.json" --removed "$BUILD/scope_removed.json" \

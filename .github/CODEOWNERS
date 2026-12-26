@@ -19,6 +19,13 @@
 /.specify/memory/constitution.md @craigmillard86
 /tools/mutate.cfg               @craigmillard86
 
+# Tier 3 — Spec Kit ground truth (#1364, maintainer ruling 2026-12-23, OPEN-QUESTIONS item 10).
+# A feature's spec.md and contracts/ are what every other artefact is checked against, so
+# amending them needs the owner's review. plan.md, research.md, data-model.md and tasks.md
+# stay unowned: agents maintain them under the Spec Kit workflow.
+/specs/**/spec.md               @craigmillard86
+/specs/**/contracts/**          @craigmillard86
+
 # DELIBERATELY NOT OWNED (2026-09-12): docs/OPEN-QUESTIONS.md and specs/**/tasks.md.
 # GOVERNANCE.md §1 sanctions agents to append recommendations and to produce Spec Kit task
 # ordering, and agent-merge excepts exactly these two paths. Listing them here made branch

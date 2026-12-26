@@ -151,6 +151,13 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
   w = world({comments: [clean('review')], files: ['docs/GOVERNANCE.md', 'tools/x.py']});
   await approve(w, {tier: 'risk:t0'});
   check('a changed CODEOWNERS-listed file (exact pattern) -> not approved, file named', !approved(w) && w.log.some(l => /notice.*GOVERNANCE/.test(l)));
+  // #1364: the REAL CODEOWNERS owns every Spec Kit spec.md and every file under a contracts/.
+  w = world({comments: [clean('review')], files: ['specs/003-host-core-engine/spec.md']});
+  await approve(w, {tier: 'risk:t0'});
+  check('a changed specs/**/spec.md -> not approved, file named', !approved(w) && w.log.some(l => /notice.*specs\/003-host-core-engine\/spec\.md/.test(l)));
+  w = world({comments: [clean('review')], files: ['specs/003-host-core-engine/contracts/core-cpp.md']});
+  await approve(w, {tier: 'risk:t0'});
+  check('a changed specs/**/contracts/ file -> not approved, file named', !approved(w) && w.log.some(l => /notice.*contracts\/core-cpp\.md/.test(l)));
   // Round-6 red team + review on #420: the check mapped only `f.filename`, so renaming an owned
   // file to an unowned path (one entry, old path in previous_filename, possibly with a patch)
   // walked it — the same shape as agent-merge's check and risk-score's `paths`.
@@ -185,9 +192,10 @@ const check = (name, cond) => { results.push([name, !!cond]); if (!cond) process
   w = world({comments: [clean('review')], files: ['pipeline.sh']});
   await approve(w, {tier: 'risk:t1'});
   check('a root-file CODEOWNERS pattern (/pipeline.sh) -> not approved', !approved(w));
-  w = world({comments: [clean('review')], files: ['link/frame.cpp', 'tools/refimpl/omgp_link.py', 'specs/002-trunk-link-layer/spec.md']});
+  w = world({comments: [clean('review')], files: ['link/frame.cpp', 'tools/refimpl/omgp_link.py']});
   await approve(w, {tier: 'risk:t2', max: '2'});
-  check('unowned paths only (link/, tools/refimpl/, specs spec.md) -> refused only by other gates, not this one; T2 without red-team verdict stays refused', !approved(w));
+  check('unowned paths only (link/, tools/refimpl/) at T2 without a red-team verdict -> refused, and not by the CODEOWNERS gate',
+        !approved(w) && !w.log.some(l => /CODEOWNERS/.test(l)));
   w = world({comments: [clean('review'), clean('red-team')], files: ['link/frame.cpp', 'tools/refimpl/omgp_link.py']});
   await approve(w, {tier: 'risk:t2'});
   check('unowned paths with both verdicts clean -> approved', approved(w));

@@ -227,6 +227,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // and the two `... CANCELLED by ...` cases beside it.
     uint32_t dropped_lifecycle_deliveries() const;
     uint32_t dropped_param_result_deliveries() const;
+    // #1355 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
+    // f3-core backlog", item 12): ParamSetFailed reports NOT delivered because their node id had
+    // been re-assigned to a different module by the time they were drained (FR-010), so
+    // delivering them would blame the wrong module. Counted here, apart from
+    // dropped_deliveries(), so a suppression is never confused with a §8a ring refusal. Never
+    // decreases; saturates at UINT32_MAX.
+    uint32_t suppressed_param_reports() const;
 
     // --- parameters (spec FR-023/FR-024, R-10) ----------------------------------------------
 
@@ -865,6 +872,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t dropped_deliveries_ = 0;
     uint32_t dropped_lifecycle_deliveries_ = 0;    // #1061: the lifecycle ring's share
     uint32_t dropped_param_result_deliveries_ = 0; // #1061: the param-result ring's share
+    uint32_t suppressed_param_reports_ = 0; // #1355
+    // #1355: true when ev.node_id is in use by an enrolment other than ev.failed_generation.
+    bool reassigned_since(const LifecycleEvent& ev) const;
 
     // The engine-owned detail arena LifecycleEvent::module_event_detail points into
     // (core/core_types.hpp's LIFETIME block, docs/OPEN-QUESTIONS.md 2026-09-27's recommendation,
@@ -947,6 +957,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // the request actually goes out, read by complete_request() when it concludes.
     uint8_t tx_param_id_ = 0;
     uint8_t tx_param_scope_ = 0;
+    uint8_t tx_param_generation_ = 0; // #1355
     ParamRequestId tx_request_id_ = 0;
     // The rate this engine last put on the wire, so a probe handed out at the SAME rate does
     // not call link::Master::set_bit_rate() and count a rate change that did not happen.

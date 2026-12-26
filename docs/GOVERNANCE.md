@@ -170,7 +170,8 @@ the enforcement.
     read mechanically: the last red-team verdict at that head was `clean`
     (`tools/round_budget.py` reports it as `previous_red_team`), and every
     file changed since it is docs- or tests-only (`docs/**`, `specs/**`,
-    `tests/**`, `*.md`). Any source, workflow, tool, CMake or protocol
+    `tests/**`, `*.md`) — except a Spec Kit `spec.md` or `contracts/`
+    file, which is T3 (#1364). Any source, workflow, tool, CMake or protocol
     file in the delta, a previous `findings`, or no previous head means
     the whole PR is attacked again. The comment must say the scope was
     incremental and name the head it rests on. What this gives up: such a

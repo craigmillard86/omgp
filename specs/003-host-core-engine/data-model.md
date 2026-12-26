@@ -103,6 +103,9 @@ struct NodeRecord {
     uint64_t last_measured_duration_us = 0;  // 0 = never measured; seeded conservatively on use
     uint8_t consecutive_overrun_superframes = 0;
     bool demoted = false;             // demand items drop to the back of their FIFO (R-07)
+    uint8_t enrol_generation = 0;     // which enrolment of this id: advanced on every slot
+                                      // assignment (skipping 0), KEPT across the record reset
+                                      // like ever_discovered. (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
     // trunk §7 ERR_BUSY budget (#157, amended 2026-12-21): see BusyState below.
     BusyState busy{};
 };
@@ -228,6 +231,9 @@ struct ParamOpItem {
     uint16_t value;        // Set only
     ParamRequestId request_id;  // Get only (R-10); Set carries none — fire-and-forget except
                                  // for its own failure report (FR-023)
+    uint8_t enrol_generation;   // Set only: the target's NodeRecord::enrol_generation when
+                                 // accepted (a Get's result names no node).
+                                 // (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
 };
 ```
 
@@ -300,6 +306,12 @@ struct LifecycleEvent {
                                          // queued for (0xFF = module, else a channel; always
                                          // written, no sentinel). (Amended 2026-12-22, #996:
                                          // OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 10.)
+    uint8_t failed_generation = 0;       // ParamSetFailed: the enrolment the Set was accepted
+                                         // for. If node_id is held by a DIFFERENT enrolment at
+                                         // delivery, the report is suppressed and counted
+                                         // (suppressed_param_reports()), not delivered; an id
+                                         // that is merely unassigned is still delivered.
+                                         // (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
     bool demoted_is_backplane = false;  // Demoted/DemotionCleared: node_id names a module, or
                                          // (this true) a backplane whose MODULES were demoted
     AdmissionStatus rejected_status = AdmissionStatus::Ok;  // NodeDescriptorRejected: which
