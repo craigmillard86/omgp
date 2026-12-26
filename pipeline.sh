@@ -418,7 +418,28 @@ unit_sources_plain() {
 # the total, `./pipeline.sh unit` printed "executed check count (11716985) below floor (11716986)"
 # and exited 1 while all 35 binaries passed (demonstrated on this branch; constant reverted before
 # commit).
-UNIT_TEST_FLOOR=11716980
+# Raised again 2026-12-26 by #1113's review-fix round 4 (review round 6 finding 2). Round 3's
+# figures above were measured LOCALLY at 5603342; the gate runs on CI's `pull_request` MERGE REF,
+# and at 31cee179 that ref counted more: the review reports "unit: executed 11728632 check(s)"
+# for run 51158919304 (NOT EXAMINED here — the job log is not reachable from this sandbox, so
+# that figure is the reviewer's), i.e. ~11652 above the 11716980 floor, not 5. The merge ref
+# carries main's growth, so "total-5" was true of the local tree and FALSE of the tree gated.
+# This head merges origin/main into the branch, so the two trees now agree, and the floor is
+# re-ratcheted to the MERGED tree's measured total: 12154661 over 36 binaries (the 36th,
+# test_core_evidence, came from main), demonstrated by `./pipeline.sh build unit` at this head —
+# "100% tests passed out of 36", "unit: executed 12154661 check(s) (ctest path)". Floor =
+# total-5 = 12154656. Total-6 (test_link_interfaces, still the smallest at 6 checks in this run's
+# per-binary EXECUTED lines) is 12154655, below the floor — arithmetic over this run's log, and a
+# property of the repo's current contents. WHICH ENVIRONMENT: measured locally on the merged tree.
+# It equals CI's merge ref only while main does not move; a later main merge re-opens the margin
+# (gate weaker, never falsely red) and a main commit that REMOVES checks could push CI below this
+# floor (falsely red). Deriving the floor mechanically, or naming the measuring environment in
+# specs/002-trunk-link-layer/contracts/tooling.md:53, is the proposed follow-up, not done here.
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=12154662, one above the
+# total, `./pipeline.sh unit` printed "executed check count (12154661) below floor (12154662)" and
+# exited 1 while all 36 binaries passed (demonstrated at this head; constant reverted before
+# commit). That run also reproduced the total — 12154661 again, so it is not seed-dependent.
+UNIT_TEST_FLOOR=12154656
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
