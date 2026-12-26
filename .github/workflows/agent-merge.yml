@@ -157,7 +157,8 @@ jobs:
               //    add a fresh file at the old path in the same PR, and two entries match; GitHub
               //    lists files by name, so the attacker chose which one was inspected. Every
               //    matching entry is checked, and a rename in EITHER direction is refused.
-              const oqfs = changed.filter(f => f.filename === OQ || f.previous_filename === OQ);
+              const oqfs = changed.filter(f => f.filename === OQ || f.previous_filename === OQ)
+                .sort((a, b) => Boolean(b.previous_filename) - Boolean(a.previous_filename));   // report a rename first
               let held = null;
               for (const oqf of oqfs) {
                 if (oqf.filename !== OQ || oqf.previous_filename) {
@@ -216,7 +217,7 @@ jobs:
                 let open = null;
                 for (const l of lines) {
                   const h = /^[+ ] {0,3}#{1,6}\s/.test(l);
-                  if (l.startsWith('@@') || /^\+#\s+Open questions\s*$/i.test(l)) open = null;
+                  if (l.startsWith('@@')) open = null;
                   else if (h) entries.push(open = {head: l, pending: false});
                   else if (open && l.startsWith('+') && /^(?:Ruling|Decision|Resolution)(?:\s*\([^)]*\))?\s*:\s*PENDING\b/i.test(bare(l))) open.pending = true;
                 }

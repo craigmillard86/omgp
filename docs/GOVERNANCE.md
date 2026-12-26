@@ -282,9 +282,10 @@ the enforcement.
     here: `agent-merge` refuses any diff that records a ruling in
     `docs/OPEN-QUESTIONS.md` — a `**Ruling:**` line whose value is not
     PENDING, or which carries a decision marker such as "ratified" — or that
+    adds a heading there without a PENDING ruling line of its own (#1463), or
     removes a line from the append-only record, renames it, or arrives with
-    no patch to inspect. Appending a question or a recommendation stays
-    autonomous.)
+    no patch to inspect. Appending a question marked PENDING, or a
+    recommendation, stays autonomous.)
   - **The claim is released by the merger, not by the PR's prose.** After a
     successful merge, `agent-merge` removes `in-progress` from and closes
     the issues the PR closes (`Closes/Fixes/Resolves #n`) plus the branch's
