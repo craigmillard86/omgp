@@ -522,8 +522,10 @@ function checkModel({ core, env }) {
   const same = id => id.startsWith(env.PINNED) && /^(-\d{8})?(\[[^\]]*\])?$/.test(id.slice(env.PINNED.length));
   if (used.some(same)) {
     // The action's helper model is normal beside the pin; one that wrote more than the pin is not.
-    // Counts the record omits read as 0, so this judges only what is reported.
-    const out = pick => used.filter(pick).reduce((n, id) => n + (Number(rec.modelUsage[id].outputTokens) || 0), 0);
+    // A record with no counts is judged by its ids alone; a count that is present but unusable fails.
+    const bad = used.find(id => { const u = rec.modelUsage[id]; return !u || (u.outputTokens !== undefined && !(Number.isFinite(u.outputTokens) && u.outputTokens >= 0)); });
+    if (bad) { core.setFailed(`model-check: unusable output count for ${bad} — the model used is unknown`); return; }
+    const out = pick => used.filter(pick).reduce((n, id) => n + (rec.modelUsage[id].outputTokens || 0), 0);
     if (out(same) >= out(id => !same(id))) { core.info(`model-check: ran on ${env.PINNED}`); return; }
     core.setFailed(`model-check: pinned to ${env.PINNED} but other models wrote most of the output (${used.join(', ')}) (#1505). The agent's work is kept.`);
     return;
