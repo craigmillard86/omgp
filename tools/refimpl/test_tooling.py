@@ -386,8 +386,8 @@ TEST_EDIT = "// rewritten by test_tooling.py: a test-only change under tests/uni
 
 def test_mutate_test_only_change_is_attested_not_skipped(tmp_path):
     """A diff that touches only tests/unit/test_link_*.cpp must NOT take the fast path: it
-    names one greppable attest line (mode, ref, dirs, the changed test files) and derives the
-    same oracle the source path would. The source scope it derives is the whole attested
+    names one greppable attest line (mode, ref, dirs, the changed test files) and its oracle is
+    the changed test binaries alone. The source scope it derives is the whole attested
     directory — trend mode has no changed-line ranges to narrow it to."""
     clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
     rc, out, dt = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--dry-run")
@@ -399,9 +399,8 @@ def test_mutate_test_only_change_is_attested_not_skipped(tmp_path):
     scope = scope_line(out)
     assert scope and all(f.startswith("link/") for f in scope), scope
     assert "link/master.cpp" in scope, scope
-    oracle = oracle_line(out)
-    assert oracle and all(b.startswith("test_link_") for b in oracle), oracle
-    assert set(oracle) <= unit_binaries(), oracle
+    # The oracle is the changed test's own binary, not the dir's (#1426, ruling 2026-12-23 item 8).
+    assert oracle_line(out) == ["test_link_master"], out
     assert dt < 60, dt
 
 
@@ -631,19 +630,9 @@ def test_mutate_attested_dir_with_no_source_fails_closed_inside_a_union(tmp_path
 
 def test_mutate_attestation_scope_is_the_union_of_the_changed_tests_dirs(tmp_path):
     """Nothing bounds an attestation to one directory: a diff touching both dirs' unit tests
-    attests both, and its oracle is every unit binary of BOTH dirs — the #146 estimate reasoned
-    about link/ alone (7 of 17 binaries), which red-team round 1 on #593 showed is not the worst
-    case. The wall clock itself stays unmeasured here (Mull is absent; see
-    docs/OPEN-QUESTIONS.md 2026-09-15): what this case pins is the SIZE of a two-dir
-    attestation, not the time.
-
-    Amended 2026-12-21 (#161, maintainer-approved): this docstring called the l3+link union
-    "the reachable MAXIMUM" and the last assertion pinned it as a majority of the tree's unit
-    binaries. Both were facts about the tree's contents, not about mutate.sh, and core/ has
-    since outgrown them: with test_core_descriptor_read core/ alone has more unit binaries than
-    l3/ and link/ together, so a core/-only test diff is the larger attestation (the one that
-    ran past deep-verify's 45-minute budget on PR #1151). The assertion now pins the oracle to
-    exactly the two dirs' binaries, which is the property this case is about."""
+    attests both. Amended 2026-12-26 (#1426, maintainer ruling 2026-12-23 item 8): its oracle is
+    exactly the CHANGED test binaries of those dirs, no longer every unit binary of both, so
+    that a test-only diff fits deep_verify_timeout_minutes."""
     clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
     _commit(clone, "tests/unit/test_l3_payload.cpp", TEST_EDIT)
     rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~2", "--dry-run")
@@ -654,9 +643,17 @@ def test_mutate_attestation_scope_is_the_union_of_the_changed_tests_dirs(tmp_pat
     oracle = oracle_line(out)
     assert set(oracle) <= unit_binaries(), oracle
     assert {b.split("_")[1] for b in oracle} == {"l3", "link"}, oracle
-    # Every unit binary of both dirs, and nothing else — not one dir's worth (the #146 7/17).
-    both = {b for b in unit_binaries() if b.split("_")[1] in ("l3", "link")}
-    assert set(oracle) == both, (sorted(oracle), sorted(both))
+    assert set(oracle) == {"test_link_master", "test_l3_payload"}, sorted(oracle)
+
+
+def test_mutate_attestation_keeps_the_dirs_oracle_when_no_changed_test_is_a_binary(tmp_path):
+    """A changed tests/unit/test_<dir>_* file CMakeLists.txt does not register (a helper, or a
+    deleted test) names no binary. The cap must not leave that dir with no oracle at all: it
+    keeps every unit binary of the dir, as before the cap."""
+    clone = shared_clone(tmp_path, "tests/unit/test_link_zz_helper.cpp", TEST_EDIT)
+    rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--dry-run")
+    assert rc == 0, out
+    assert set(oracle_line(out)) == {b for b in unit_binaries() if b.startswith("test_link_")}, out
 
 
 def test_mutate_attestation_gates_on_a_broken_run_never_on_its_findings(tmp_path):
@@ -1136,6 +1133,66 @@ def test_mutate_code_change_with_no_report_file_still_fails_closed(tmp_path):
     assert "mutation: FAIL" in out, out
     assert "blind spot" in out and "link/zz_probe.cpp" in out, out
     assert "blank or a // comment" not in out, out
+
+
+# --- tools/mutate.sh: a slow test binary runs in shards (#1426) ---------------------------------
+# Mull runs the whole unmutated binary once (the warmup) under tools/mutate.cfg's timeout_ms, a
+# T3 constant. test_core_events, _lifecycle and _scheduler outgrew 20 s on CI, so the runner
+# wrote no report and the gate went red with nothing wrong in the diff (PRs #1374, #1482).
+_CMAKE_SHIM_CASES = _CMAKE_SHIM.replace(
+    r"""printf '#!/bin/sh\nexit 0\n'""",
+    r"""printf '#!/bin/sh\nif [ "$1" = --list-tests ]; then printf "one\\ntwo\\nthree\\n"; fi\nexit 0\n'""")
+_MULL_SHIM_LOGS = r"""#!/usr/bin/env bash
+echo "$*" >> "$MULL_SHIM_LOG"
+case "$*" in *"${MULL_SHIM_BREAK:-no such argument}"*) echo "[error] Original test failed (warmup run)"; exit 1 ;; esac
+echo "No mutants found"
+exit 1
+"""
+
+
+def _shard_run(tmp_path, **env_extra):
+    clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_LOGS)
+    (tmp_path / "shim" / "cmake").write_text(_CMAKE_SHIM_CASES)
+    log = tmp_path / "mull.args"
+    env.update({"MULL_SHIM_LOG": str(log)}, **env_extra)
+    _, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~1", "--require",
+                    env_overrides=env, timeout=300)
+    return out, log.read_text().splitlines()
+
+
+def test_mutate_runs_a_slow_binary_in_shards_that_cover_every_case(tmp_path):
+    """Over the shard target, the binary runs once per shard with Catch2's own sharding flags,
+    every index from 0 to N-1 exactly once, never more shards than cases (an empty shard fails
+    the warmup), and in declaration order: Catch2 shuffles by default, and shards of different
+    shuffles are not disjoint. --timeout is untouched: it is still timeout_ms."""
+    out, calls = _shard_run(tmp_path, OMGP_MUTATE_SHARD_MS="0.001")
+    assert len(calls) == 3, (calls, out)      # three cases, so three shards at most
+    for i, c in enumerate(calls):
+        assert f"--order decl --shard-count 3 --shard-index {i}" in c, c
+        assert f"--report-name test_link_master.{i} " in c, c
+        assert "--timeout 20000 " in c, c
+
+
+def test_mutate_runs_a_fast_binary_whole(tmp_path):
+    out, calls = _shard_run(tmp_path, OMGP_MUTATE_SHARD_MS="600000")
+    assert len(calls) == 1 and "--shard" not in calls[0], (calls, out)
+    assert "--report-name test_link_master " in calls[0], calls
+
+
+def test_mutate_fails_when_one_shard_cannot_run(tmp_path):
+    """One shard with no report is the same blind spot as a binary with none."""
+    out, _ = _shard_run(tmp_path, OMGP_MUTATE_SHARD_MS="0.001", MULL_SHIM_BREAK="--shard-index 1")
+    assert "test_link_master [2/3]: runner produced no report" in out, out
+    assert "mutation: FAIL" in out, out
+
+
+def test_mutate_attestation_stops_at_its_time_budget_and_says_so(tmp_path):
+    """An attestation reports and never gates, so past its budget it stops starting shards and
+    names what it did not run, instead of being cancelled at the job's limit with no report."""
+    out, calls = _shard_run(tmp_path, OMGP_MUTATE_SHARD_MS="0.001", OMGP_MUTATE_ATTEST_BUDGET_S="0")
+    assert len(calls) == 1, (calls, out)
+    assert "attestation time budget (0 s) used up" in out and "test_link_master [2/3]" in out, out
 
 
 # --- tools/mutate_report.py: the triage gate on synthetic Elements reports --------------------
