@@ -253,7 +253,19 @@ const said = (w, re) => w.log.some(l => re.test(l));
     await run(w);
     check(`a heading that only mentions a ruling (${h.slice(0, 44)}) still merges`, mergedIt(w));
   }
-  w = oqPR([oq('@@ -1,2 +1,4 @@\n ## 2026-12-23 — Maintainer rulings on the review follow-ups\n+\n+## 2026-12-24 — a question\n')]);
+  // Round 1 on #1516: a guard on heading words is evaded by a synonym, so the entry must say PENDING.
+  for (const h of ['## 2026-12-26: Maintainer rulings on the follow-ups', '## 2026-12-26 — Maintainer decisions on the follow-ups',
+                   '## 2026-09-11 — Decision: the clause is dropped', '## 2026-12-26 — #1111 follow-ups: rulings (index entry)',
+                   '## 2026-12-26 — T039 (#710): RATIFIED — the floor', '   ## 2026-12-26 — Owner rulings', '## 2026-12-26 — Maintainer answers']) {
+    w = oqPR([oq('@@\n+' + h + '\n+\n+1. **#1425 — as recommended.** Record-only.\n')]);
+    await run(w);
+    check(`an added entry with no PENDING ruling (${h.trim().slice(0, 48)}) is held`, !mergedIt(w) && said(w, /PENDING/));
+  }
+  w = oqPR([oq('@@\n+## 2026-12-26 — a question\n+**Ruling:** PENDING — human\n+\n+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n')]);
+  await run(w);
+  check('one PENDING entry does not cover for the next entry', !mergedIt(w) && said(w, /Maintainer answers/));
+
+  w = oqPR([oq('@@ -1,2 +1,4 @@\n ## 2026-12-23 — Maintainer rulings on the review follow-ups\n+\n+## 2026-12-24 — a question\n+\n+**Ruling:** PENDING — human\n')]);
   await run(w);
   check('an existing ruling heading shown as diff context does not hold', mergedIt(w));
 
@@ -286,6 +298,7 @@ const said = (w, re) => w.log.some(l => re.test(l));
                            ['workflows', '.github/workflows/ci.yml'], ['CLAUDE.md', 'CLAUDE.md'],
                            ['pipeline definition', 'pipeline.sh'], ['mutation policy', 'tools/mutate.cfg'],
                            ['agent instructions', '.claude/skills/speckit-plan/SKILL.md'], ['agent settings', '.claude/settings.json'],
+                           ['a nested skill', 'tools/.claude/skills/x/SKILL.md'], ['a nested CLAUDE.md', 'sim/CLAUDE.md'],
                            ['third-party pins', 'tools/requirements.txt']]) {
     w = world({prs: [PR(['agent-authored', 'risk:t1'])], comments: {94: clean(HEAD)}, files: {94: [f]}});
     await run(w);
