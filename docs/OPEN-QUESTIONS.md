@@ -9635,5 +9635,6 @@ of 112 superframes for N = 112 predates #1127 and has not been measured again.
 **Claim labels:** both delays and the order are **demonstrated by** `#1112 gap 3, ruled (a): ...`.
 That #1127 is the cause is **inferred** from the counts, not traced.
 
-**Ruling:** PENDING — the case says a changed pin is for a human to look at. **Amends:** the figures
-for N = 111 in the three #1112 entries above. **Supersedes:** none. **Related:** #1112, #1127, #1407.
+**Ruling:** 54 accepted as the pinned delay at N = 111 (maintainer, 2026-12-26, in session; the case
+asks for a human when a pin changes). **Amends:** the figures for N = 111 in the three #1112 entries
+above. **Supersedes:** none. **Related:** #1112, #1127, #1407.
