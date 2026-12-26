@@ -9027,3 +9027,59 @@ A `[HIGH]` or `[CRITICAL]` tag misplaced in the title still counts as `[HIGH]`.
 **Amends:** the 2026-09-12 "#134 guardrail 2 was never implemented" entry — its MEDIUM+ threshold
 and its untagged-counts-as-MEDIUM judgement. **Supersedes:** none.
 **Related:** #134, #951, #1489, `docs/GOVERNANCE.md` §4.
+
+---
+
+## 2026-12-23 — Maintainer rulings on the review follow-ups (#1111, #1362–#1364, #1369, #1390, #1407, #1425, #1426, #1448)
+
+Answered by the maintainer in session on 2026-12-23, one question at a time, each against a
+recommended option, after the backlog clean-up of the same day. Each item names the issue that
+carries the work. Claim label (CLAUDE.md rule 11): the facts each question rested on are as
+the named issue states them; none is demonstrated by a run recorded here.
+
+1. **#1425 — correct as built.** A module that answers `ERR_INTERNAL` to every module-addressed
+   request is reported `NodeOffline` when the SUSPECT dwell expires. Under the 2026-12-22 ruling,
+   item 2, `ERR_INTERNAL` is neutral: it neither advances nor clears a trunk §7 run, and it does
+   not stop the time-based dwell. A module that only ever reports an internal fault is not
+   usable, and OFFLINE is the report the application needs. Record-only.
+2. **#1390 — the ruling wins over `docs/trunk-link-layer.md` §8's "Unforwardable module message"
+   bullet.** `ERR_INTERNAL` stays neutral with no carve-out, even though in that one case the
+   module did answer. The trunk document is amended by the maintainer to say that this
+   `ERR_INTERNAL` carries no liveness evidence (a protected document; agents propose, the
+   maintainer applies).
+3. **#1407 — SC-002 gains an exception for a queued channel-switch burst.** The ratified
+   switch-ring order (2026-12-22 ruling, item 5: #1112 gap 3, option (a)) can delay an event's
+   first delivery past SC-002's bound. `specs/003-host-core-engine/spec.md` SC-002 says so, and
+   names #1112 as the place the worst case is measured.
+4. **#1369 — `docs/protocol-l3.md` §4.1 gets the unlisted-value wording too.** The 2026-12-22
+   ruling, item 16, named §4.1 and §4.2; only §4.2 was amended. The `MODULE_TYPE` and
+   `PARAM.kind` rows are amended by the maintainer to match.
+5. **#1362 — the answer given rests on a false premise, so #1362 stays open.** The maintainer
+   answered "covered by #1361's per-entry fix": once rejection is per entry, a module that picks
+   refused bytes whose CRC-16 equals an honest module's descriptor can reject only its own entry.
+   That is not so for this variant. The 2026-12-22 "#1343 CONFIRMED" entry and the test it names
+   show the forger and the honest module reading the SAME entry, so a per-entry rejection still
+   reaches the honest one. #1361 still closes the other case (a co-keyed node reading a different
+   entry). How to close this one is not ruled: that entry's options (a), (b) and (c) stay PENDING.
+6. **#1363 — P for #1127 is (b), a floor of 3.** At least three round-robin status polls are
+   admitted per superframe above the per-superframe capacity, more when the budget allows.
+   Rejected: (a), seeding the estimate from a status poll's size, and (c), a fixed P per bit
+   rate in the protocol YAML.
+7. **#1111 — an agent diagnoses why `risk-score` fails at startup and opens a fix PR.** The fix
+   touches a workflow, so the maintainer reviews and merges it.
+8. **#1426 and the attest-mode overrun — cap attest mode.** A diff that changes only tests of a
+   mutation-scope directory runs, in attest mode, only the changed test binaries as its oracle,
+   so it fits `deep_verify_timeout_minutes`. Rejected: raising the timeout, and splitting the
+   slow binaries alone. This amends how the 2026-09-14 "Option A — attest, never" ruling (#146)
+   is carried out, not what it decides: attest mode still reports and still never gates.
+9. **#1448 — raise `main`'s `UNIT_TEST_FLOOR` now** to what `main` executes. PRs keep
+   ratcheting it as they do today; no automatic ratchet check.
+10. **#1364 — protect `specs/**/spec.md` and `specs/**/contracts/` as T3.** Both get a
+    CODEOWNERS entry and a `risk-score` T3 path rule.
+
+**Ruling:** human, 2026-12-23 (this entry is the record), except item 5, which is PENDING.
+**Amends:** the 2026-09-14 "Option A — attest, never" ruling (#146), in how it is carried out
+(item 8); SC-002 in `specs/003-host-core-engine/spec.md` (item 3). **Supersedes:** none; in
+particular the 2026-12-22 "#1343 CONFIRMED" entry's partial ruling stands. **Related:** #1112,
+#1127, #1343, #1361, and the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry.
+**Since then:** #1111 was fixed on 2026-12-26 by a repository Actions policy, not by a PR (item 7).
