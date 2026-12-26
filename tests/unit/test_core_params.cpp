@@ -1899,3 +1899,106 @@ TEST_CASE("CLAUDE.md rule 5: neither API call allocates [params][us2]") {
                 CoreStatus::InvalidValue);
     });
 }
+
+// =================================================================================================
+// #1354 / #996 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
+// f3-core backlog", item 10, option (a)): a ParamSetFailed names the SCOPE it failed for, so two
+// failed Sets of one param_id at different scopes are distinguishable. data-model.md §7.
+// =================================================================================================
+
+namespace {
+
+constexpr uint8_t kScopeModule = 0xFF; // protocol-l3 §4.1 PARAM.scope: 0xFF = module-scoped
+
+std::vector<LifecycleEvent> set_failures(const Recorder& r) {
+    std::vector<LifecycleEvent> out;
+    for (const LifecycleEvent& ev : r.lifecycle) {
+        if (ev.kind == LifecycleKind::ParamSetFailed) {
+            out.push_back(ev);
+        }
+    }
+    return out;
+}
+
+// Two Sets of `param_id` on one node at scopes `a` then `b`, both answered ERROR; returns the two
+// delivered reports in delivery order.
+std::vector<LifecycleEvent> two_failed_sets(Rig& rig, uint8_t param_id, uint8_t a, uint8_t b) {
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{false, 0, omgp::ERR_NOT_PERMITTED});
+    REQUIRE(rig.engine().set_param(node, param_id, a, 300) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(node, param_id, b, 300) == CoreStatus::Ok);
+    rig.run_until("both failed Sets to be reported", [&] {
+        return Bk::lifecycle_pending(rig.engine(), LifecycleKind::ParamSetFailed) == 2u;
+    });
+    rig.engine().drain_callbacks();
+    const std::vector<LifecycleEvent> got = set_failures(rig.recorder());
+    REQUIRE(got.size() == 2u);
+    return got;
+}
+
+} // namespace
+
+TEST_CASE(
+    "#1354: two failed Sets of one param_id at different scopes are distinguishable, and only "
+    "by failed_scope [params][us2]") {
+    Rig rig;
+    const std::vector<LifecycleEvent> got = two_failed_sets(rig, 9, kScopeModule, 1);
+    // Every other field the application reads is equal: scope is the whole difference.
+    CHECK(got[0].node_id == got[1].node_id);
+    CHECK(got[0].failed_param_id == got[1].failed_param_id);
+    CHECK(got[0].failed_reason == got[1].failed_reason);
+    // In the order the calls were made.
+    CHECK(got[0].failed_scope == kScopeModule);
+    CHECK(got[1].failed_scope == 1u);
+}
+
+TEST_CASE("#1354: failed_scope is always written — channel 0 reads 0 and module-wide reads 0xFF in "
+          "the same run [params][us2]") {
+    // 0x00 is a valid channel index (protocol-l3 §4.1), so the field has no sentinel. A field that
+    // was never assigned reads 0 for BOTH reports, so the 0xFF half is the half that discriminates.
+    Rig rig;
+    const std::vector<LifecycleEvent> got = two_failed_sets(rig, 9, 0, kScopeModule);
+    CHECK(got[0].failed_scope == 0u);
+    CHECK(got[1].failed_scope == kScopeModule);
+}
+
+TEST_CASE("#1354: a Set whose transaction never answers reports the scope it was issued for "
+          "[params][us2]") {
+    // report_param_outcome()'s Failed route: tx_param_scope_.
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    REQUIRE(rig.engine().set_param(node, 11, kScopeModule, 7) == CoreStatus::Ok);
+    rig.go_silent();
+    rig.run_until("the retry-exhausted Set to be reported", [&] {
+        return Bk::lifecycle_pending(rig.engine(), LifecycleKind::ParamSetFailed) == 1u;
+    });
+    rig.engine().drain_callbacks();
+    const LifecycleEvent* ev = rig.recorder().first(LifecycleKind::ParamSetFailed);
+    REQUIRE(ev != nullptr);
+    CHECK(ev->failed_param_id == 11u);
+    CHECK(ev->failed_scope == kScopeModule);
+}
+
+TEST_CASE("#1354: a queued Set whose node leaves before it is issued reports the scope it was "
+          "queued for [params][us2]") {
+    // report_param_dropped()'s route: item.scope. A scope of 0xFF, so an unassigned field (0)
+    // cannot pass.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t target = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 0, 0});
+    REQUIRE(engine.set_param(target, 7, kScopeModule, 100) == CoreStatus::Ok);
+    rig.unplug_slot(0);
+    REQUIRE(engine.discovery_state(target) != DiscoveryState::Discovered);
+    rig.run_until("the dropped Set to be reported", [&] {
+        return Bk::lifecycle_pending(engine, LifecycleKind::ParamSetFailed) == 1u;
+    });
+    engine.drain_callbacks(kParamCapacity * 2u);
+    const LifecycleEvent* ev = rig.recorder().first(LifecycleKind::ParamSetFailed);
+    REQUIRE(ev != nullptr);
+    CHECK(ev->failed_param_id == 7u);
+    CHECK(ev->failed_scope == kScopeModule);
+}

@@ -2555,19 +2555,22 @@ void CoreEngine::finish_descriptor(DescriptorCacheEntry& entry) {
     // there is exactly one site that sets `complete` and exactly one admission rule.
     l3::DescriptorReport report{};
     if (l3::validate_descriptor(entry.blob, entry.len, report) != l3::Status::Ok) {
-        reject_descriptor(entry, AdmissionStatus::FailsValidation);
+        // #1331: the report travels with the verdict, so the rejection says WHY.
+        reject_descriptor(entry, AdmissionStatus::FailsValidation, report);
         return;
     }
     const AdmissionStatus verdict = admit_descriptor(entry.blob, entry.len);
     if (verdict != AdmissionStatus::Ok) {
-        reject_descriptor(entry, verdict);
+        // No validator detail on a referential-integrity verdict (#1331): the blob passed it.
+        reject_descriptor(entry, verdict, l3::DescriptorReport{});
         return;
     }
     entry.complete = true;
     attach_descriptor(entry);
 }
 
-void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict) {
+void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
+                                   const l3::DescriptorReport& detail) {
     // Every node waiting on this entry (on_identify()'s shared-read path) is served the same bytes
     // under the same key, so every one of them is rejected — the same set attach_descriptor()
     // would have marked Discovered. Not a trunk §7 health state (ruling 2026-12-20, #1136): link
@@ -2591,6 +2594,10 @@ void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus 
         ev.kind = LifecycleKind::NodeDescriptorRejected;
         ev.node_id = id;
         ev.rejected_status = verdict;
+        // Every co-keyed waiter is told the same reason (#1331).
+        ev.rejected_l3_status = detail.status;
+        ev.rejected_record_type = detail.type;
+        ev.rejected_offset = detail.offset;
         // The state is set whether or not the report is accepted (§8a drop-newest), as for
         // DescriptorUnreadable: the defence must not depend on the application having room.
         (void)enqueue_lifecycle(ev);
@@ -2739,6 +2746,7 @@ void CoreEngine::report_param_outcome(TxKind kind, const ParamResult& result) {
     ev.kind = LifecycleKind::ParamSetFailed;
     ev.node_id = tx_node_;
     ev.failed_param_id = tx_param_id_;
+    ev.failed_scope = tx_param_scope_; // #1354
     ev.failed_reason = result.reason;
     (void)enqueue_lifecycle(ev);
 }
@@ -2806,6 +2814,7 @@ bool CoreEngine::report_param_dropped(const ParamOpItem& item) {
     ev.kind = LifecycleKind::ParamSetFailed;
     ev.node_id = item.node_id;
     ev.failed_param_id = item.param_id;
+    ev.failed_scope = item.scope; // #1354
     ev.failed_reason = kParamFailureNoErrorCode;
     return enqueue_lifecycle(ev);
 }
@@ -4044,10 +4053,22 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const
         // entry, and is not decided here.
         return ModuleEvidence::Inconclusive;
     }
-    if (err.code != ERR_UNKNOWN_TARGET) {
-        // Every other code is the MODULE refusing this request — ERR_UNKNOWN_OPCODE,
-        // ERR_BAD_PAYLOAD, ERR_NOT_PERMITTED, ERR_INTERNAL — which is evidence that it is alive.
+    if (err.code == ERR_BAD_PAYLOAD || err.code == ERR_UNKNOWN_OPCODE ||
+        err.code == ERR_NOT_PERMITTED) {
+        // An ALLOWLIST (#1350; maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer
+        // rulings on the f3-core backlog", item 2): only these codes show the MODULE parsed the
+        // request (it read the opcode, the payload, or the permission it needed), so only they
+        // are proof of life. A code the YAML allocates later is neutral by default, not alive.
         return ModuleEvidence::Alive;
+    }
+    if (err.code != ERR_UNKNOWN_TARGET) {
+        // ERR_INTERNAL is neutral: trunk §8 lets a backplane answer "the applicable protocol
+        // error ... on the module's behalf", and an internal fault is one a bridge can report as
+        // readily as a module, so it says nothing about which of them answered. Neither a failure
+        // nor a recovery: the run stays where it stood, as for ERR_BUSY. Any other allocated code
+        // is neutral for the same reason (an unallocated one never gets here: decode_error_resp()
+        // refuses it above, rule 7).
+        return ModuleEvidence::Inconclusive;
     }
     // ERR_UNKNOWN_TARGET is AMBIGUOUS, and which way depends on the opcode that was asked.
     // protocol/omgp-protocol.yaml gives 0x03 as "unknown param/channel" (docs/protocol-l3.md §67's

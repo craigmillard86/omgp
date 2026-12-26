@@ -123,6 +123,10 @@ omgp_add_catch_test(test_core_scheduler tests/unit/test_core_scheduler.cpp)
 omgp_add_catch_test(test_core_events tests/unit/test_core_events.cpp)
 # Presence, derived module liveness and forwarded backplane/bus health (spec 003 T041-T043).
 omgp_add_catch_test(test_core_lifecycle tests/unit/test_core_lifecycle.cpp)
+# Which bridged ERROR code is proof that the MODULE answered — classify_module_answer()'s
+# allowlist (#1350). Its own binary, cheap by design, so the mutation oracle for that classifier
+# is a binary tools/mutate.sh can run inside tools/mutate.cfg's timeout_ms; see the file header.
+omgp_add_catch_test(test_core_evidence tests/unit/test_core_evidence.cpp)
 # Accept-then-settle SELECT_CHANNEL, the descriptor-declared settle timeout and CHANNEL_SETTLED
 # handling (spec 003 T033-T036, User Story 3).
 omgp_add_catch_test(test_core_channel tests/unit/test_core_channel.cpp)

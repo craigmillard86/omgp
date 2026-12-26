@@ -1,0 +1,37 @@
+# Scenario: two failed Sets of one param_id at different scopes are told apart by scope (#996; #1354).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_params.cpp, "#1354: two failed Sets of one param_id at different
+# scopes are distinguishable, and only by failed_scope" (maintainer evidence ruling 2026-12-20).
+#
+# Verifies (once the runner exists): FR-023 with the 2026-12-22 ruling (docs/OPEN-QUESTIONS.md
+# "Maintainer rulings on the f3-core backlog", item 10). One module answers every SET_PARAM with
+# ERROR/ERR_NOT_PERMITTED. The application sets param 1 module-wide (scope 0xFF) and then on
+# channel 1. Two PARAM_SET_FAILED events arrive, in call order, naming the same node, param and
+# reason, and differing only in scope: 0xFF, then 1.
+name: f09-param-set-failed-scope
+requirement: "#1354 (FR-023, data-model.md §7 failed_scope; #996)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - override: {source: bp1/slot0, opcode: SET_PARAM, answer: error, error_code: 0x05}   # ERR_NOT_PERMITTED
+  - set_param: {node: bp1/slot0, param: 1, scope: 0xFF, value: 100}
+  - set_param: {node: bp1/slot0, param: 1, scope: 1, value: 100}
+  - advance_ms: 50
+  - expect_event_count: {source: bp1/slot0, type: PARAM_SET_FAILED, count: 2}
+  - expect_event: {source: bp1/slot0, type: PARAM_SET_FAILED, param: 1, scope: 0xFF, reason: 0x05}
+  - expect_event: {source: bp1/slot0, type: PARAM_SET_FAILED, param: 1, scope: 1, reason: 0x05}

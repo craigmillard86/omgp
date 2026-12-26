@@ -59,7 +59,7 @@ review_fix_max_attempts: 4
 # 2026-09-07; GOVERNANCE §4 "Adversarial round budget"). Past it, only a
 # [HIGH], a regression the fix rounds themselves introduced, or a false claim
 # in the PR body still BLOCKS; every other real finding becomes a FOLLOW-UP
-# issue via review-followups.yml. 0 disables the budget and restores the
+# in the verdict comment (only a [HIGH] one is filed as an issue, #1489). 0 disables the budget and restores the
 # unbounded loop; an unreadable value fails closed the same way (stricter,
 # never wider). Values above 10 are clamped DOWN to 10 — a typo must not make
 # the budget unreachable. Read at RUN time from the default branch.

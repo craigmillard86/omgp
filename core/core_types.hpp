@@ -13,6 +13,7 @@
 #pragma once
 
 #include "descriptor_admission.hpp"
+#include "l3/l3_types.hpp"
 #include "omgp_protocol.h"
 
 #include <cstddef>
@@ -746,6 +747,12 @@ struct LifecycleEvent {
     const uint8_t* module_event_detail = nullptr;
     uint8_t module_event_detail_len = 0;
     uint8_t failed_param_id = 0, failed_reason = 0; // ParamSetFailed
+    // ParamSetFailed: the scope the failed Set was issued (or queued) for, the wire width of
+    // protocol-l3 §3.1 SET_PARAM's `scope` (0xFF = module, else a channel index; 0 is a valid
+    // channel, so there is no sentinel and both report sites always write it). Meaningless for
+    // every other kind. data-model.md §7 lists it (#996/#1354; maintainer ruling 2026-12-22,
+    // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 10).
+    uint8_t failed_scope = 0;
     // The slot within node_id's backplane, for the two presence outcomes that are about a SLOT
     // rather than only about an id: NodeRemoved (which slot emptied) and NodeIdPoolExhausted
     // (which slot got no id at all, and so has no id to name it by). Meaningless for every
@@ -766,6 +773,17 @@ struct LifecycleEvent {
     // Meaningless for every other kind. data-model.md §7 lists it (#160, 2026-12-21); it was
     // added with NodeDescriptorRejected, as `slot` and `refused_error` were added with theirs.
     AdmissionStatus rejected_status = AdmissionStatus::Ok;
+    // NodeDescriptorRejected with rejected_status == FailsValidation ONLY (#1331): the streaming
+    // validator's own l3::DescriptorReport — its status, the offending record type and that
+    // record's byte offset in the blob (protocol-l3 §4.1; data-model.md §7) — so a module that
+    // never appears can be diagnosed from the callback alone. Every other kind and every other
+    // verdict carries the "no detail" values below. Two shapes come straight from
+    // l3_descriptor.cpp and are reported as they are, not reinterpreted: for MissingRequired the
+    // type is the required record that is ABSENT and the offset is the blob length; for
+    // BlobTooLarge both are 0.
+    l3::Status rejected_l3_status = l3::Status::Ok;
+    uint8_t rejected_record_type = 0;
+    uint16_t rejected_offset = 0;
 };
 
 // --- §8a Pending-delivery element ----------------------------------------------------------
