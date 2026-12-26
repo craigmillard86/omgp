@@ -210,8 +210,8 @@ jobs:
             - FOLLOW-UP: a real improvement, hardening or pre-existing gap
               OUTSIDE the linked issue's acceptance criteria. Do NOT ask for
               it in this PR — that only grows the change (this is the
-              accretion #128 spent five rounds on). Propose it as a new
-              issue instead. Raise a FOLLOW-UP only for MEDIUM-or-above
+              accretion #128 spent five rounds on). Propose it as a
+              follow-up instead. Raise a FOLLOW-UP only for MEDIUM-or-above
               substance; pure style/naming/preference is a noted `[LOW]`.
             NEVER route a defect, security hole, weakened test, spec
             divergence or unmet acceptance criterion to FOLLOW-UP — those
@@ -230,8 +230,8 @@ jobs:
             regression the fix rounds themselves introduced), or (c) the PR
             body makes a claim that is false at this head. Everything else
             — including a real defect you would otherwise block on — goes to
-            "## FOLLOW-UPS", where review-followups.yml files it as a `task`
-            issue: it is scheduled, not dropped. In particular, a divergence
+            "## FOLLOW-UPS": it is recorded in this comment, not filed as an
+            issue, because only a `[HIGH]` follow-up is. In particular, a divergence
             already recorded in docs/OPEN-QUESTIONS.md and awaiting a human
             ruling is a FOLLOW-UP past the budget, not a finding to raise
             again — say it is on file and move on. Review no less carefully;
@@ -241,9 +241,9 @@ jobs:
             a section headed exactly "## FOLLOW-UPS" — one bullet per
             proposed issue as "[HIGH|MEDIUM|LOW] TITLE — one line of why",
             or "none". Tag EVERY follow-up bullet: review-followups.yml
-            files each one as a task issue, but a [LOW] bullet (pure style
-            or nit) is noted and not filed, and it can only tell LOW from
-            real work if you say so. An untagged bullet is filed as MEDIUM.
+            files ONLY a [HIGH] bullet as a task issue. Every other bullet,
+            an untagged one included, stays in this comment and is not
+            filed, so a serious gap without its tag is never scheduled.
             End with a required final section "NOT EXAMINED:" listing what
             was out of scope of this pass (files skipped, areas not checked).
             If nothing was excluded: "NOT EXAMINED: nothing excluded".
