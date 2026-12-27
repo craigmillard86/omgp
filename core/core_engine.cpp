@@ -366,6 +366,8 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     // acceptance), so the engine has no further transaction of its own on that node whose outcome
     // could notice the window running out.
     tick_switch_timeouts(now_us);
+    // #1352: after the ticks above, so it counts what this superframe's demand phase will see.
+    tick_unreachable_turn();
 }
 
 bool CoreEngine::issue_next(uint64_t now_us) {
@@ -502,6 +504,102 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     if (health_.bus_fault()) {
         return false;
     }
+    // First of all, the turn a module unreachable on its own account is owed once per 10
+    // superframes (ruling 2026-12-27). Everything below holds such a module for as long as anything
+    // reachable has work.
+    const Resume turn = issue_unreachable_turn(now_us);
+    if (turn != Resume::Nothing) {
+        return turn == Resume::Issued;
+    }
+    // TWO passes over the same sequence, differing in one answer: held_as_unreachable()'s
+    // (#1352, red team PR #1527 round 2, finding 1). The first holds EVERY unreachable target,
+    // so every ring and the recovery sweep alike are offered the slot for a reachable target
+    // before any ring's all-unreachable fallback is. Only if that pass issues nothing at all —
+    // and refuses nothing, so the budget is not what stopped it — is the second pass run with
+    // the hold released, and R-07's ring order then decides which ONE unreachable item takes the
+    // superframe's slot. Asking per ring instead, as this did before, hands the slot to whichever
+    // all-unreachable ring is consulted first and leaves a reachable module's work in a later ring
+    // unserved for the whole outage — `#1352/FR-004: a ring whose every target is unreachable does
+    // not take the demand slot a LATER ring's reachable item wants` measures 8 superframes of it.
+    //
+    // Running the sequence twice repeats no effect: every path that changes state either issues
+    // (and returns), drops the item it acted on, or moves a node out of the state that selected it
+    // (resume_desc_read()), so the second pass sees what the first left and not the same item
+    // again. It is bounded by the same rings and the same id range as the first, so the demand
+    // phase stays a bounded pass (R-07), and it runs only in a superframe that would otherwise
+    // have issued nothing.
+    const Resume first = issue_demand_pass(now_us);
+    if (first != Resume::Nothing) {
+        return first == Resume::Issued;
+    }
+    // demand_issued_ is still false here — nothing was issued — so this is the superframe's FIRST
+    // demand item, which is the only one an unreachable target may have (research.md R-07).
+    unreachable_fallback_pass_ = true;
+    const Resume fallback = issue_demand_pass(now_us);
+    // Restored for every later call of this superframe and for every later superframe: the flag
+    // is this one pass's, and left set it would make the hold itself inert. Killed by the last
+    // section of `#1352/FR-004: a ring whose every target is unreachable does not take the demand
+    // slot a LATER ring's reachable item wants`, which spends a fallback and then has the hold
+    // apply again in a later superframe.
+    unreachable_fallback_pass_ = false;
+    return fallback == Resume::Issued;
+}
+
+CoreEngine::Resume CoreEngine::issue_unreachable_turn(uint64_t now_us) {
+    // Only as the superframe's first demand item: that is what keeps unreachable targets to one
+    // transaction per superframe, and what admits the item whatever it costs (admit_demand()).
+    if (demand_issued_ || turn_wait_ < kUnreachableTurnSuperframes) {
+        return Resume::Nothing;
+    }
+    constexpr unsigned kPool = ADDR_module_max - ADDR_module_min + 1u; // trunk §5's module ids
+    constexpr unsigned kKinds = 3; // the switch ring, the event ring, everything behind them
+    for (unsigned n = 0; n < kPool; ++n) {
+        const unsigned at = turn_cursor_ + n; // past kPool once this look has wrapped
+        const uint8_t node_id = static_cast<uint8_t>(ADDR_module_min + at % kPool);
+        if (!unreachable_on_own_account(node_id)) {
+            continue;
+        }
+        turn_node_ = node_id;
+        Resume outcome = Resume::Nothing;
+        for (unsigned k = 0; k < kKinds && outcome == Resume::Nothing; ++k) {
+            switch ((turn_source_ + at / kPool + k) % kKinds) {
+            case 0:
+                outcome = drain_channel_switches(now_us);
+                break;
+            case 1:
+                outcome = drain_events(now_us);
+                break;
+            default:
+                outcome = issue_non_event_demand(now_us);
+                break;
+            }
+        }
+        turn_node_ = kBusNodeId;
+        if (outcome == Resume::Issued) {
+            turn_wait_ = 0;
+            turn_source_ = static_cast<uint8_t>((turn_source_ + (at + 1u) / kPool) % kKinds);
+            turn_cursor_ = static_cast<uint8_t>((at + 1u) % kPool);
+        }
+        if (outcome != Resume::Nothing) {
+            return outcome; // Refused: nothing was spent, so the turn is still due
+        }
+    }
+    return Resume::Nothing; // no such module, or none with anything queued: the turn stays due
+}
+
+void CoreEngine::tick_unreachable_turn() {
+    if (turn_wait_ >= kUnreachableTurnSuperframes) {
+        return;
+    }
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        if (unreachable_on_own_account(id)) {
+            ++turn_wait_;
+            return;
+        }
+    }
+}
+
+CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // spec FR-011, AHEAD of all three of R-07's rings. The position is argued at
     // drain_channel_switches()' declaration (core_engine.hpp) rather than derived from FR-020,
     // which orders only the three; the short of it is that a switch is an application request whose
@@ -510,11 +608,8 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // floor is even consulted, deliberately: the floor arbitrates between the event ring and the
     // non-event work it can starve, and a switch competes with neither.
     const Resume switch_outcome = drain_channel_switches(now_us);
-    if (switch_outcome == Resume::Issued) {
-        return true;
-    }
-    if (switch_outcome == Resume::Refused) {
-        return false; // FR-005: the budget is spent; every unsent item carries over
+    if (switch_outcome != Resume::Nothing) {
+        return switch_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
     }
     // R-07's fixed order is event drains, then descriptor chunks, then parameter operations.
     // FR-020 itself only requires events ahead of the other two and is silent on desc-vs-param,
@@ -542,24 +637,42 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     const bool floor = event_floor_defers();
     if (!floor) {
         const Resume ev_outcome = drain_events(now_us);
-        if (ev_outcome == Resume::Issued) {
-            return true;
-        }
-        if (ev_outcome == Resume::Refused) {
-            return false; // FR-005: the budget is spent; every unsent item carries over
+        if (ev_outcome != Resume::Nothing) {
+            return ev_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
         }
     }
+    const Resume rest = issue_non_event_demand(now_us);
+    if (rest != Resume::Nothing || !floor) {
+        return rest;
+    }
+    // The floor deferred the event ring and nothing else could be issued: the slot goes to it.
+    return drain_events(now_us);
+}
+
+CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
     // Iterative, not recursive: the queue holds up to LIMIT_max_nodes items and a stale-item
     // chain must not become that many stack frames on a target with a fixed task stack
     // (CLAUDE.md rule 5's fixed-size reading). Terminates because every pass either returns or
     // consumes one item from a finite ring.
     // FR-028: a demoted target's item loses its PLACE in the ring, not its turn. Only when
     // nothing is already held — an item at the head mid-carry-over keeps the place FR-005 gave
-    // it, which is what "carry-over, not truncation" means.
-    if (!desc_held_) {
-        rotate_past_demoted(desc_queue_);
+    // it, which is what "carry-over, not truncation" means. That place is not kept for a target
+    // that has become unreachable since: its item goes back to the head of the ring, to be rotated
+    // past like any other (R-07's #1352 amendment). A turn puts back every other module's too, or
+    // the loop below would issue it in place of the turn's own.
+    if (desc_held_ && held_as_unreachable(desc_hold_.node_id) && desc_queue_.push(desc_hold_)) {
+        desc_queue_.bring_to_front(desc_queue_.size() - 1u);
+        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
+        desc_held_ = false;
     }
-    while (desc_held_ || desc_queue_.pop(desc_hold_)) {
+    for (;;) {
+        if (!desc_held_) {
+            rotate_past_deferred(desc_queue_, desc_queue_.size());
+            if (desc_queue_.empty() || held_as_unreachable(desc_queue_.at(0).node_id)) {
+                break; // nothing queued, or only what an outage is holding: on to the next ring
+            }
+            (void)desc_queue_.pop(desc_hold_);
+        }
         desc_held_ = true;
         const size_t idx = node_index(desc_hold_.node_id);
         if (idx == kNoNodeIndex || !nodes_[idx].in_use ||
@@ -600,49 +713,61 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
             continue;
         }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
-            return false; // FR-005: carries over, keeping its place at the head of the queue
+            return Resume::Refused; // FR-005: carries over, keeping its place at the head
         }
         if (begin_desc_chunk(desc_hold_.node_id, desc_hold_.offset, now_us)) {
             // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
-            return true;
+            return Resume::Issued;
         }
-        return false;
+        return Resume::Refused;
     }
     // R-07's third ring, after the chunks and before the discovery passes: a parameter
     // operation is the lowest-priority demand item, and a descriptor read already in flight
     // releases a node to Discovered where a parameter set changes nothing another node waits on.
     const Resume param_outcome = drain_params(now_us);
-    if (param_outcome == Resume::Issued) {
-        return true;
+    if (param_outcome != Resume::Nothing) {
+        return param_outcome;
     }
-    if (param_outcome == Resume::Refused) {
-        return false;
-    }
-    // Recovery sweep, reached only with the chunk ring EMPTY. A node in ReadingDescriptor with
-    // nothing queued for it is one whose read was interrupted: the entry it was waiting on was
-    // abandoned, or the node that was filling it had its own slot emptied (FR-010) and its
-    // chunk item was dropped with it. Without this, every node waiting on that entry — a
-    // like-for-like backplane's whole complement — would sit in ReadingDescriptor for ever.
-    // It cannot interfere with a healthy read: while one is in progress the ring is non-empty
-    // (each answered chunk queues the next), so this loop is not reached at all. Ascending node
-    // id, with no cursor of its own: every node it can serve is one whose LAST chunk made
-    // progress (a stalled one is skipped here and retried by retry_stalled_desc()), so no node
-    // can hold this sweep's head against the others the way a permanently-failing one could.
+    // Recovery sweep, reached only with NOTHING in the chunk ring servable this superframe. A node
+    // in ReadingDescriptor with nothing queued for it is one whose read was interrupted: the entry
+    // it was waiting on was abandoned, or the node that was filling it had its own slot emptied
+    // (FR-010) and its chunk item was dropped with it. Without this, every node waiting on that
+    // entry — a like-for-like backplane's whole complement — would sit in ReadingDescriptor for
+    // ever. It cannot interfere with a healthy read: a reachable item in the ring is brought to the
+    // head by rotate_past_deferred() and served by the loop above, which returns rather than
+    // reaching here (and while a healthy read is in progress the ring IS non-empty — each answered
+    // chunk queues the next). Ascending node id, with no cursor of its own: every node it can serve
+    // is one whose LAST chunk made progress (a stalled one is skipped here and retried by
+    // retry_stalled_desc()), so no node can hold this sweep's head against the others the way a
+    // permanently-failing one could.
+    //
+    // NOT gated on the ring being empty, deliberately (red team PR #1527, finding 1): the loop
+    // above also ends with the ring holding chunks for targets an outage is holding demand for, and
+    // a gate would then withhold this sweep from every other node too — the one thing User Story 1
+    // AS3 forbids a single unanswering slot or backplane to do. The hold is applied per node
+    // instead, just below, which is also where it belongs: the ring's own hold is per item.
     for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
         NodeRecord& node = nodes_[node_index(id)];
         if (!node.in_use || node.discovery != DiscoveryState::ReadingDescriptor) {
             continue;
         }
-        if (node.desc_stalled_superframe != 0) {
-            continue; // retry_stalled_desc()'s business, not this one's
+        if (node.desc_stalled_superframe != 0 && turn_node_ == kBusNodeId) {
+            // retry_stalled_desc()'s business, not this one's — except in a turn, where that pass
+            // does not run and a turn that failed would otherwise be the module's last.
+            continue;
+        }
+        if (held_as_unreachable(id)) {
+            // R-07's #1352 amendment, as the rings apply it: this pass would address the very
+            // target the hold is keeping off the trunk. Held and not excluded — on the fallback
+            // pass, with no demand traffic issued anywhere, this node has the superframe's first
+            // item, which for a module unreachable on its own account is its only route back
+            // (note_module_outcome()).
+            continue;
         }
         const Resume outcome = resume_desc_read(id, node, now_us);
-        if (outcome == Resume::Issued) {
-            return true;
-        }
-        if (outcome == Resume::Refused) {
-            return false;
+        if (outcome != Resume::Nothing) {
+            return outcome;
         }
     }
     // The IDENTIFY scan and the stalled-read retry ALTERNATE by superframe parity, and neither is
@@ -663,28 +788,34 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // for more than one superframe however the other behaves. The parity is read from superframe_,
     // which is also what makes the transcript a pure function of the plan (FR-019/SC-001) — no
     // wall-clock, no call count.
-    const bool retry_first = (superframe_ & 1u) != 0u;
-    // `pass < 2u` -> `pass <= 2u` adds a third pass, and for pass >= 1 `retry` is !retry_first, so
-    // it repeats pass 1's call. That call returned Nothing (anything else returned above) and
-    // left nothing a repeat could act on: scan_identify() changes no state when it finds nothing,
-    // and retry_stalled_desc() leaves every node it passed over out of ReadingDescriptor. Argued
-    // from the two callees, not measured.
-    // mutant-ok(equivalent, cxx_lt_to_le): a third pass repeats pass 1, which found nothing.
-    for (unsigned pass = 0; pass < 2u; ++pass) {
-        const bool retry = ((pass == 0u) == retry_first);
-        const Resume outcome = retry ? retry_stalled_desc(now_us) : scan_identify(now_us);
-        if (outcome == Resume::Issued) {
-            return true;
-        }
-        if (outcome == Resume::Refused) {
-            return false;
+    //
+    // NOT re-run on the fallback pass (#1352): neither pass consults the hold, so neither has
+    // anything further to offer a held target — but both act on NODE STATE, and the sweep above
+    // changes it (resume_desc_read() sends a node whose entry was reclaimed back to Identifying).
+    // Running them again would turn a superframe the first pass closed with nothing into one that
+    // issues an IDENTIFY for the node the sweep had just released, which is a second bite at the
+    // same demand slot rather than the hold being released. Demonstrated by `issue_demand:
+    // IDENTIFY and the stalled-read retry alternate by superframe parity ...`, whose even-
+    // superframe retry section asserts that sending a stalled node back to Identifying is ALL
+    // such a superframe issues. Nor in a turn, for the first of those reasons: what they issue
+    // would be some other node's.
+    if (!unreachable_fallback_pass_ && turn_node_ == kBusNodeId) {
+        const bool retry_first = (superframe_ & 1u) != 0u;
+        // `pass < 2u` -> `pass <= 2u` adds a third pass, and for pass >= 1 `retry` is
+        // !retry_first, so it repeats pass 1's call. That call returned Nothing (anything else
+        // returned above) and left nothing a repeat could act on: scan_identify() changes no state
+        // when it finds nothing, and retry_stalled_desc() leaves every node it passed over out of
+        // ReadingDescriptor. Argued from the two callees, not measured.
+        // mutant-ok(equivalent, cxx_lt_to_le): a third pass repeats pass 1, which found nothing.
+        for (unsigned pass = 0; pass < 2u; ++pass) {
+            const bool retry = ((pass == 0u) == retry_first);
+            const Resume outcome = retry ? retry_stalled_desc(now_us) : scan_identify(now_us);
+            if (outcome != Resume::Nothing) {
+                return outcome;
+            }
         }
     }
-    if (floor) {
-        // The floor deferred the event ring and nothing else could be issued: the slot goes to it.
-        return drain_events(now_us) == Resume::Issued;
-    }
-    return false;
+    return Resume::Nothing;
 }
 
 bool CoreEngine::non_event_demand_pending() const {
@@ -929,26 +1060,79 @@ bool CoreEngine::target_demoted(uint8_t node_id) const {
     return bp != kNoNodeIndex && backplanes_[bp].demoted;
 }
 
-template <typename Ring_> void CoreEngine::rotate_past_demoted(Ring_& ring) {
-    // At most one full pass, so this terminates whatever the ring holds: the bound is the item
-    // count read once, and nothing here can grow the ring.
-    const size_t passes = ring.size();
-    for (size_t i = 0; i < passes; ++i) {
-        if (!target_demoted(ring.at(0).node_id)) {
-            return; // the head is servable; FIFO among the not-demoted is untouched
-        }
-        auto item = ring.at(0);
-        decltype(item) popped{};
-        if (!ring.pop(popped)) {
-            return; // unreachable while passes <= size(): defensive, not a known path
-        }
-        // Order among the demoted is preserved too: each goes to the back in the order it was
-        // met, so a standing demotion does not reshuffle one target's own items.
-        (void)ring.push(popped);
+bool CoreEngine::target_unreachable(uint8_t node_id) const {
+    // research.md R-07's #1352 amendment, over R-03's two signals. Kept apart from
+    // target_demoted(): demotion is about what a target COSTS (FR-028) and is reported as such.
+    const size_t idx = node_index(node_id);
+    if (idx == kNoNodeIndex || !nodes_[idx].in_use) {
+        return false;
     }
-    // Every item is demoted, so the ring is back where it started and its original head is
-    // served this superframe anyway: FR-028 demotes PRIORITY, and a ring that served nobody
-    // would be starvation — the thing demotion exists to avoid.
+    // Neither is redundant: degrade_nodes_behind() marks Discovered modules only, so a node still
+    // in ReadingDescriptor behind a down backplane carries no flag of its own.
+    return nodes_[idx].suspect_or_worse || bridge_unreachable(nodes_[idx]);
+}
+
+bool CoreEngine::bridge_unreachable(const NodeRecord& node) const {
+    const link::HealthState bridge = health_.state(node.backplane_addr); // trunk §7's own states
+    return bridge == link::HealthState::SUSPECT || bridge == link::HealthState::OFFLINE;
+}
+
+bool CoreEngine::unreachable_on_own_account(uint8_t node_id) const {
+    const NodeRecord& node = nodes_[node_index(node_id)]; // called with module ids only
+    return node.in_use && node.suspect_or_worse && !bridge_unreachable(node);
+}
+
+bool CoreEngine::held_as_unreachable(uint8_t node_id) const {
+    if (turn_node_ != kBusNodeId) {
+        return node_id != turn_node_; // a turn is one module's (issue_unreachable_turn())
+    }
+    if (!target_unreachable(node_id)) {
+        return false;
+    }
+    // Two conditions release the hold, and both are issue_demand()'s: nothing has been issued in
+    // this superframe (demand_issued_), and the FALLBACK pass is running — the pass reached only
+    // because the first one, which holds every unreachable target, offered the slot to every ring
+    // and to the recovery sweep and none of them had reachable work to issue. Asking only the
+    // first condition made the fallback per RING (red team PR #1527 round 2, finding 1).
+    return demand_issued_ || !unreachable_fallback_pass_;
+}
+
+template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window) {
+    if (turn_node_ != kBusNodeId) {
+        // The turn's own FIRST item, so that its writes keep their order; every other item keeps
+        // its place and is held (held_as_unreachable()).
+        for (size_t i = 0; i < window; ++i) {
+            if (ring.at(i).node_id == turn_node_) {
+                ring.bring_to_front(i);
+                return;
+            }
+        }
+        return;
+    }
+    const size_t none = window;
+    size_t demoted = none; // the first item whose target is demoted but reachable
+    for (size_t i = 0; i < window; ++i) {
+        const uint8_t node_id = ring.at(i).node_id;
+        if (target_unreachable(node_id)) {
+            continue;
+        }
+        if (!target_demoted(node_id)) {
+            ring.bring_to_front(i);
+            return;
+        }
+        if (demoted == none) {
+            demoted = i;
+        }
+    }
+    if (demoted != none) {
+        ring.bring_to_front(demoted);
+    }
+    // Otherwise every target in the window is unreachable and the original head is served anyway,
+    // once no demand traffic of ANY ring wants this superframe (held_as_unreachable(), and
+    // issue_demand()'s fallback pass is what establishes it). A ring that served nobody would
+    // strand a module unreachable on its OWN account: only a module-addressed answer recovers it
+    // (note_module_outcome()), and while reachable work never ends nothing but the turn once per 10
+    // superframes addresses it (issue_unreachable_turn()).
 }
 
 CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
@@ -958,21 +1142,22 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
     if (event_queue_.empty()) {
         return Resume::Nothing;
     }
-    rotate_past_demoted(event_queue_);
     // Three reasons an item at the head is passed over rather than issued for, each below: its
     // node is gone (dropped), its node is FR-026-faulted for flooding (rotated), or its node
-    // has already had its turn this superframe (rotated, FR-025).
+    // has already had its turn this superframe (rotated, FR-025). A fourth ends the drain: its
+    // node is unreachable, and so is every other left (held_as_unreachable()).
     // FR-025's K = 1 per node per superframe TURN, with R-07's correction: the remainder
     // re-queues behind every OTHER node's pending event, not behind this node's own next one.
     // One pass, so a ring holding only nodes that already had their turn ends the phase instead
     // of spinning. `remaining_count` is read nowhere here, which is R-07's "MUST NOT size a
     // buffer or bound a loop" kept by construction rather than by review.
     // The bound is the ring's own length: every pass either returns, drops an item, or re-queues
-    // one it has already inspected, so a LARGER bound only repeats inspections and still ends at
-    // the same answer — and the emptiness test inside the loop returns Nothing below whatever
-    // the bound says. A smaller one (the decrement mutant leaves exactly one pass) is a real
-    // difference, killed by `one node's queued events do not delay another node's`.
-    // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
+    // one it has already inspected. A LARGER one is a real difference: `passes - i` is also how
+    // many items are still uninspected, and an inflated window lets rotate_past_deferred() bring a
+    // faulted node's item back ahead of an unreachable one for ever, killed by the faulted-node
+    // section of `#1352/FR-026/FR-010: an item the drain steps over or drops ...`. So is a smaller
+    // one (the decrement mutant leaves exactly one pass), killed by `one node's queued events do
+    // not delay another node's`.
     const size_t passes = event_queue_.size();
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
@@ -984,6 +1169,7 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
         if (event_queue_.empty()) {
             return Resume::Nothing; // every item was dropped by the check below
         }
+        rotate_past_deferred(event_queue_, passes - i);
         // Peeked, not popped, for drain_params()'s reason and FR-005's: an item this superframe
         // cannot afford must keep its PLACE in the ring (carry-over BY IDENTITY), and popping it
         // merely to look at it would put it behind every item queued after it. Only the two
@@ -1024,6 +1210,9 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
             (void)event_queue_.pop(spent);
             (void)event_queue_.push(spent);
             continue;
+        }
+        if (held_as_unreachable(item.node_id)) {
+            return Resume::Nothing; // held, not refused: the rings behind this one still run
         }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
             return Resume::Refused; // FR-005: carried over at the head, keeping its place
@@ -1068,11 +1257,10 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
     if (param_queue_.empty()) {
         return Resume::Nothing;
     }
-    rotate_past_demoted(param_queue_);
-    // As in drain_events(): the bound is the ring's length, and a larger one only repeats spent
-    // passes — the emptiness test inside the loop is what makes that true rather than reading a
-    // popped item's stale storage through at(0), which an inflated bound would otherwise do.
-    // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
+    // As in drain_events(): the bound is the ring's length, and `passes - i` the items still
+    // uninspected. An inflated one would let an unreportable item, rotated to the back below, be
+    // brought forward again ahead of an unreachable module's; killed by `#1352/FR-023: an
+    // operation whose report has nowhere to go does not keep an unreachable module ...`.
     const size_t passes = param_queue_.size();
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
@@ -1085,6 +1273,7 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
         if (param_queue_.empty()) {
             return Resume::Nothing; // every item was dropped by the checks below
         }
+        rotate_past_deferred(param_queue_, passes - i);
         // Peeked, not popped: an item this superframe cannot afford must keep its place in the
         // ring (FR-005's carry-over BY IDENTITY), and popping it to look at it would put it
         // behind every item queued after it.
@@ -1126,7 +1315,7 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             // Red team, PR #973 round 4, finding F1.
             //
             // It keeps its TURN but loses its PLACE, which is FR-028's own treatment of a
-            // demoted target in rotate_past_demoted() and NOT admit_demand()'s carry-over below.
+            // demoted target in rotate_past_deferred() and NOT admit_demand()'s carry-over below.
             // The difference is what clears the two: a refused budget is the superframe's own
             // and open_superframe() resets it, whereas room on a SHARED §8a ring is freed only
             // by the application calling drain_callbacks(). So this item cannot hold the head of
@@ -1154,9 +1343,8 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
                 // item is a pending report and nothing else, and the test at the top of this
                 // pass refuses to issue it however the rig changes around its node id.
                 parked.retired = true;
-                // Order among the unreportable is preserved, as in rotate_past_demoted(): each
-                // goes to the back in the order it was met. push() cannot refuse — the pop above
-                // it made the room.
+                // Each goes to the back in the order it was met. push() cannot refuse — the pop
+                // above it made the room.
                 // mutant-ok(equivalent, cxx_replace_scalar_call): cannot refuse after the pop.
                 (void)param_queue_.push(parked);
                 continue;
@@ -1164,6 +1352,9 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
             ParamOpItem dropped{};
             (void)param_queue_.pop(dropped);
             continue;
+        }
+        if (held_as_unreachable(item.node_id)) {
+            return Resume::Nothing; // held, not refused: the discovery passes still run
         }
         NodeRecord& node = nodes_[idx];
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
@@ -1273,13 +1464,13 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     if (channel_queue_.empty()) {
         return Resume::Nothing;
     }
-    // FR-028: a demoted target's switch loses its PLACE in this ring, as in the other three. It
-    // never loses the request: rotate_past_demoted() makes at most one full pass and keeps the
-    // original head when every item is demoted.
-    rotate_past_demoted(channel_queue_);
-    // As in drain_events()/drain_params(): the bound is the ring's length read once, so a larger
-    // one only repeats spent passes, and the emptiness test inside the loop is what keeps that from
-    // reading a popped item's stale storage through at(0).
+    // FR-028: a demoted target's switch loses its PLACE in this ring, as in the other three, and so
+    // does an unreachable one's. It never loses the request: rotate_past_deferred() keeps the
+    // original head when nothing better is queued.
+    // As in drain_events()/drain_params(): the bound is the ring's length read once. Here a larger
+    // one only repeats spent passes — this loop drops items and never sends one to the back — and
+    // the emptiness test inside it is what keeps that from reading a popped item's stale storage
+    // through at(0).
     // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
     const size_t passes = channel_queue_.size();
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
@@ -1292,6 +1483,7 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         if (channel_queue_.empty()) {
             return Resume::Nothing; // every item was dropped by the checks below
         }
+        rotate_past_deferred(channel_queue_, passes - i);
         // Peeked, not popped, for FR-005's reason: an item this superframe cannot afford keeps its
         // PLACE in the ring (carry-over by identity), and popping it merely to look at it would put
         // it behind every item queued after it.
@@ -1332,6 +1524,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             ChannelSwitchItem dropped{};
             (void)channel_queue_.pop(dropped);
             continue;
+        }
+        if (held_as_unreachable(item.node_id)) {
+            return Resume::Nothing; // held, not refused; its FR-012 window is still unarmed
         }
         NodeRecord& node = nodes_[idx];
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
@@ -1464,19 +1659,28 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
     // nothing below ever resets it. That is load-bearing: a history zeroed by an honest answer is
     // the consecutive rule again, and an oscillator would never collect N (issue #1322).
     // Demonstrated by `FR-028/SC-007: a backplane that answers honestly just before each run
-    // would demote it is demoted and reported all the same`, which fails with a reset in either
-    // place below.
+    // would demote it is demoted and reported all the same`, which fails if every honest charge
+    // resets it, and by `FR-028: a clear leaves the window as it was, so the next overrun can
+    // demote again`, which fails if only a clear does.
     history = static_cast<uint8_t>((static_cast<unsigned>(history) << 1u) | (over ? 1u : 0u));
+    unsigned overruns = 0;
+    for (uint8_t age = 0; age < kDemoteWindowCharges; ++age) {
+        overruns += (static_cast<unsigned>(history) >> age) & 1u;
+    }
+    // One count, two arms: once a demotion comes from this function, `demoted` equals
+    // `overruns >= N` after every charge. By construction: an honest charge shifts a 0 in, so it
+    // can only keep or lower the count and never demotes; an overrun shifts a 1 in, so it can only
+    // keep or raise the count and never clears.
     if (!over) {
         consecutive = 0u;
-        if (demoted) {
-            // FR-028: cleared as soon as one measured transaction is back inside the share.
-            // Deliberately asymmetric with the windowed threshold below — a target that has
-            // recovered should not go on being deprioritised while it proves it. The 2026-12-22
-            // ruling covers the demote side only; whether the clear should be windowed too is
-            // open (docs/OPEN-QUESTIONS.md 2026-12-26), and until then an oscillator is demoted
-            // and cleared repeatedly rather than kept demoted.
-            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
+        if (demoted && overruns < kDemoteAfterOverrunSuperframes) {
+            // FR-028: "A demotion clears when fewer than N = 3 of the last M = 5 charges are over
+            // the fair share" (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer
+            // rulings on eight open design choices", item 3; data-model.md §9). So a target whose
+            // overruns stay that dense stays demoted and is reported once. The accepted cost is
+            // the hold on a target that has recovered: at most three honest charges, by
+            // construction, since only M - 3 = 2 older outcomes are then left in the window.
+            // mutant-ok(equivalent, cxx_assign_const): clang 14 loads a bool as its low bit: 0.
             demoted = false;
             LifecycleEvent ev{};
             ev.kind = LifecycleKind::DemotionCleared;
@@ -1492,13 +1696,8 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
     if (consecutive < UINT8_MAX) {
         ++consecutive;
     }
-    unsigned overruns = 0;
-    for (uint8_t age = 0; age < kDemoteWindowCharges; ++age) {
-        overruns += (static_cast<unsigned>(history) >> age) & 1u;
-    }
-    // Only an overrunning charge reaches this test, so an honest answer never demotes, however
-    // full the window behind it is. And a standing demotion cannot be undone from here by
-    // anything wrapping, by construction: the one assignment of `false` is in the branch above.
+    // A standing demotion cannot be undone from here by anything wrapping, by construction: the
+    // one assignment of `false` is in the branch above.
     if (demoted || overruns < kDemoteAfterOverrunSuperframes) {
         return;
     }
@@ -1541,9 +1740,11 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
     //     payload bytes where a parameter set carries four. That is a real consequence and not
     //     an argument against charging them — a node reading an expensive descriptor does
     //     consume more than its share, and FR-028's answer to that is to reduce its demand
-    //     PRIORITY, which rotate_past_demoted() does while still serving it (so a demoted node
-    //     is served last, never starved) and which clears on its next transaction inside the
-    //     share. Recorded, with the alternative that was tried first, in
+    //     PRIORITY, which rotate_past_deferred() does while still serving it (so a demoted node
+    //     is served last, never starved) and which clears once fewer than N of its last M charges
+    //     are over the share — up to three honest charged transactions, not one (ruling
+    //     2026-12-26, eight design choices, item 3; see set_demoted()). Recorded, with the
+    //     alternative that was tried first, in
     //     docs/OPEN-QUESTIONS.md (2026-10-08, superseding the same day's earlier entry).
     //   * IDENTIFY, BP_SLOT_MAP and the enrolment probe are charged to NOBODY. The probe
     //     because FR-003 makes it unconditional and its target is by definition not a
@@ -1595,10 +1796,12 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
         // instead, its GET_STATUS recurring on alternate superframes; giving a node one needs a
         // per-superframe charge or an aging rule, which is an artefact decision and not this
         // engine's — recorded and still pending, with the observable consequence (a node that
-        // goes quiet while demoted stays demoted, since only another charged transaction reaches
-        // set_demoted()'s not-over branch), in docs/OPEN-QUESTIONS.md 2026-10-08 (and 2026-12-26
-        // for the window). Both halves are pinned by `FR-028: a node's
-        // overrun counter advances once per CHARGED TRANSACTION, however far apart in time`.
+        // goes quiet while demoted stays demoted, since only charged transactions reach
+        // set_demoted()'s not-over branch and clearing takes up to three), in
+        // docs/OPEN-QUESTIONS.md 2026-10-08. The window itself is ruled to count charged
+        // transactions (2026-12-26, eight design choices, item 3). Both halves are pinned by
+        // `FR-028: a node's overrun counter advances once per CHARGED TRANSACTION, however far
+        // apart in time`.
         //
         // The TEST is killable (with `!=` the marker is never written, so no node is ever
         // charged and the node-demotion case fails); the WRITE below is not, with the oracle

@@ -909,11 +909,25 @@ template <typename T, size_t N> class Ring {
     // The i-th item from the front, in insertion order; i < size(). Read-only and index-safe
     // by its own bound: an out-of-range index returns the front rather than reading past the
     // buffer, because its callers inspect the head of a ring they are mid-pass over
-    // (CoreEngine::rotate_past_demoted(), drain_events() and drain_params()) and must not be
+    // (CoreEngine::rotate_past_deferred(), drain_events() and drain_params()) and must not be
     // able to turn a counting slip into an out-of-bounds read. Added by T029; no mutation, so
     // it cannot reorder a FIFO.
     const T& at(size_t i) const {
         return storage_[(head_ + (i < count_ ? i : 0)) % N];
+    }
+
+    // Moves the i-th item from the front to the front; every other item keeps its order. No-op
+    // when i is 0 or out of range. The items it passes are shifted one place rather than sent to
+    // the back one by one, because the latter reorders them against any left behind (#1352).
+    void bring_to_front(size_t i) {
+        if (i >= count_) {
+            return;
+        }
+        const T item = storage_[(head_ + i) % N];
+        for (; i > 0; --i) {
+            storage_[(head_ + i) % N] = storage_[(head_ + i - 1) % N];
+        }
+        storage_[head_] = item;
     }
 
     size_t size() const {
