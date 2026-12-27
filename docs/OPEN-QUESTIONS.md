@@ -9918,9 +9918,13 @@ CLAUDE.md rule 7.
 
 **Context.** Item 3 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry
 decides Question 1 of that day's "#1322: the demotion window's numbers" entry: a demotion clears
-when fewer than N = 3 of the last M = 5 charges are over the fair share. It also settles that
-entry's Question 2: a node's window keeps counting charged transactions, not superframes. This
-entry records what was built from it and one consequence that is still open.
+when fewer than N = 3 of the last M = 5 charges are over the fair share. Item 3's last line also
+fixes this story's treatment of the node arm — a node's window keeps counting charged transactions,
+not superframes, which is what was built — but it does **not** close that entry's **Question 2**
+(should the node arm's window ever count superframes?). That question remains open and untouched by
+this PR: its ruling stands at `PENDING — human` in the #1322 entry, and only Question 1 is
+superseded here. This entry records what was built from item 3 and one consequence that is still
+open.
 
 **What was built.** `CoreEngine::set_demoted()` counts the window once and both arms read it. No
 constant and no field was added. The window still advances on every charge and nothing resets it.
@@ -9933,8 +9937,10 @@ constant and no field was added. The window still advances on every charge and n
   honest charges, and only charges count`.
 - The #1322 oscillator is demoted once and stays demoted: **demonstrated by** `FR-028/SC-007: a
   backplane that answers honestly just before each run would demote it is demoted and reported all
-  the same`. This holds while a pattern keeps three overruns in every five charges. A sparser one is
-  still never demoted, **by construction**, so the density hole the #1322 entry records is unchanged.
+  the same`. This holds while a pattern keeps three overruns in every five charges. A pattern that
+  puts fewer than three in *every* window of five — the #1322 entry's own wording, not an average
+  over a longer run — is still never demoted, **by construction**, so the density hole that entry
+  records is unchanged.
 
 **Question — should a demotion age out on a node that goes quiet?** The 2026-10-08 "T028 (#699): a
 node's demotion counter counts charged TRANSACTIONS" entry records that a demoted node with no more

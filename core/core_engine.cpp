@@ -1540,8 +1540,10 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
     //     an argument against charging them — a node reading an expensive descriptor does
     //     consume more than its share, and FR-028's answer to that is to reduce its demand
     //     PRIORITY, which rotate_past_demoted() does while still serving it (so a demoted node
-    //     is served last, never starved) and which clears on its next transaction inside the
-    //     share. Recorded, with the alternative that was tried first, in
+    //     is served last, never starved) and which clears once fewer than N of its last M charges
+    //     are over the share — up to three honest charged transactions, not one (ruling
+    //     2026-12-26, eight design choices, item 3; see set_demoted()). Recorded, with the
+    //     alternative that was tried first, in
     //     docs/OPEN-QUESTIONS.md (2026-10-08, superseding the same day's earlier entry).
     //   * IDENTIFY, BP_SLOT_MAP and the enrolment probe are charged to NOBODY. The probe
     //     because FR-003 makes it unconditional and its target is by definition not a
