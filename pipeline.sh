@@ -485,18 +485,18 @@ unit_sources_plain() {
 # `./pipeline.sh unit` printed "executed check count (12922844) below floor (12922845)" and did not
 # reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
 # reverted to total-5 before commit).
-# RE-MEASURED 2026-12-27 on the tree of the commit that set this value, with main at 726c721 (#1352,
-# #1240) merged in. test_core_events is 3530492 checks: #1431's slowest cases keep one flag per run where
+# RE-MEASURED 2026-12-27 on the tree of the commit that set this value, with main at 806a333 merged
+# in. test_core_events is 3530764 checks: #1431's slowest cases keep one flag per run where
 # the inner loop once asserted, so that the mutation run can finish. An earlier head of this branch
 # carried 20663474; main never did, and its own 12718009 is raised here, not lowered.
-# Total 18498868 over 36 binaries, floor total-5 = 18498863: "100% tests passed, 0 tests failed out of
-# 36", "unit: executed 18498868 check(s) (ctest path)". The smallest binary, test_link_interfaces, is 6
+# Total 18593793 over 36 binaries, floor total-5 = 18593788: "100% tests passed, 0 tests failed out of
+# 36", "unit: executed 18593793 check(s) (ctest path)". The smallest binary, test_link_interfaces, is 6
 # checks, so ON THAT TREE dropping any whole binary reds the gate. A later main commit that adds checks
 # widens the margin again (gate weaker, never falsely red).
-# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=18498869, one above that total,
-# `./pipeline.sh unit` printed "executed check count (18498868) below floor (18498869)" and exited
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=18593794, one above that total,
+# `./pipeline.sh unit` printed "executed check count (18593793) below floor (18593794)" and exited
 # non-zero while all 36 binaries passed (constant set to total-5 before commit).
-UNIT_TEST_FLOOR=18498863
+UNIT_TEST_FLOOR=18593788
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
