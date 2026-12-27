@@ -273,6 +273,14 @@ class Rig {
         arm_params(&one, 1);
     }
 
+    // The backplane goes on answering for itself and gives nothing for a parameter request: the
+    // wildcard is what a class with no step of its own falls back to, so not after arm_params().
+    void arm_param_silence() {
+        std::vector<L3Step>& steps = scripts_[bp_addr_];
+        steps.push_back(L3Step::of(SilenceStep{}));
+        node_.set_script(bp_addr_, steps.data(), steps.size());
+    }
+
     // Makes this backplane answer NOTHING at all, so a transaction addressed to it or to one of
     // its modules ends in link::Master's own retry exhaustion (trunk §7) rather than in an L3
     // answer. A one-step {SilenceStep} script: the wildcard is the NODE's disposition, so every
@@ -2582,15 +2590,21 @@ TEST_CASE("#1356: accepted-path twin — answers naming the node that was asked 
 TEST_CASE("#1356: a refused answer is no silence of the module's — the module is not reported "
           "suspect for an answer its backplane misaddressed") {
     // trunk §8's bracketing charges the module when its backplane answers for itself and gives
-    // NOTHING for the slot. Here it gives something, under the wrong id. `false` is the control.
-    const bool misaddressed = GENERATE(false, true);
-    INFO("misaddressed " << misaddressed);
+    // NOTHING for the slot. A misaddressed answer is something, under the wrong id. Two controls:
+    // the same answer rightly addressed, and a slot that does give nothing, which IS charged.
+    enum Answer { Right, Misaddressed, None };
+    const Answer answer = GENERATE(Right, Misaddressed, None);
+    INFO("answer " << answer);
     Rig rig;
     bring_up_quiet(rig);
     const uint8_t node = rig.a_discovered_node();
-    rig.arm_params(ParamStep{true, 1234, 0});
+    if (answer == None) {
+        rig.arm_param_silence();
+    } else {
+        rig.arm_params(ParamStep{true, 1234, 0});
+    }
     rig.recorder().clear();
-    if (misaddressed) {
+    if (answer == Misaddressed) {
         rig.node().set_answer_node_id(omgp::ADDR_backplane_min, omgp::ADDR_backplane_min);
     }
     const unsigned kGets = 3u * omgp::TRUNK_suspect_after_failures;
@@ -2601,12 +2615,12 @@ TEST_CASE("#1356: a refused answer is no silence of the module's — the module 
         rig.run_until("the Get to be reported",
                       [&] { return Bk::results_pending(rig.engine()) == 1u; });
         rig.engine().drain_callbacks();
-        CHECK(rig.recorder().results.back().ok == !misaddressed);
+        CHECK(rig.recorder().results.back().ok == (answer == Right));
     }
     CHECK(rig.engine().misaddressed_answers(omgp::ADDR_backplane_min) ==
-          (misaddressed ? kGets : 0u));
-    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
+          (answer == Misaddressed ? kGets : 0u));
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == (answer == None ? 1u : 0u));
     // Nor the backplane, whose own polls are answered in between: ruled 2026-12-27, until #1534.
     CHECK(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
-    CHECK_FALSE(Bk::node(rig.engine(), node).silence_unattributed);
+    CHECK(Bk::node(rig.engine(), node).silence_unattributed == (answer == None));
 }
