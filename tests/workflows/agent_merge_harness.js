@@ -17,7 +17,7 @@ const REPO = 'o/r';
 const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
 
-function world({prs = [], issues = [], comments = {}, files = {}, checks = null, status = null, mergeFails = null} = {}) {
+function world({prs = [], issues = [], comments = {}, files = {}, checks = null, runs = [], status = null, mergeFails = null} = {}) {
   const log = [];
   const prState = new Map(prs.map(p => [p.number, p]));
   const issueState = new Map(issues.map(i => [i.number, i]));
@@ -48,6 +48,10 @@ function world({prs = [], issues = [], comments = {}, files = {}, checks = null,
       checks: {
         listForRef: async () => ({data: checks || [{name: 'score', status: 'completed', conclusion: 'success'},
                                                    {name: 'ci-gate', status: 'completed', conclusion: 'success'}]}),
+      },
+      actions: {
+        // paginate() unwraps `workflow_runs` in Octokit; here every list answers as {data: [...]}.
+        listWorkflowRunsForRepo: async ({head_sha}) => ({data: runs.filter(r => r.head_sha === head_sha)}),
       },
       repos: {
         getCombinedStatusForRef: async () => ({data: status || {total_count: 0, state: 'pending'}}),
@@ -396,6 +400,42 @@ const said = (w, re) => w.log.some(l => re.test(l));
              checks: [{name: 'score', status: 'completed', conclusion: 'success'}, {name: 'red-team', status: 'completed', conclusion: 'skipped'}]});
   await run(w);
   check('skipped/neutral checks are green enough', mergedIt(w));
+
+  // --- superseded runs ---
+  // PR #1526 at 5be8b63: one push started every pull_request workflow twice. The older `ci` run
+  // was cancelled by its concurrency group, which also left its `ci-gate` job red; the newer run
+  // passed. listForRef returns both sets, because each run is its own check suite.
+  const wfRun = (suite, run_number, conclusion, o = {}) =>
+    ({check_suite_id: suite, run_number, conclusion, status: conclusion ? 'completed' : 'in_progress', workflow_id: 1,
+      event: 'pull_request', head_branch: 'task/26', head_sha: HEAD, ...o});
+  const job = (suite, name, conclusion) => ({name, status: 'completed', conclusion, check_suite: {id: suite}});
+  const twice = [job(9, 'score', 'success'), job(1, 'native', 'cancelled'), job(1, 'ci-gate', 'failure'),
+                 job(2, 'native', 'success'), job(2, 'ci-gate', 'success')];
+  const withRuns = async (checks, runs) => {
+    const x = world({prs: [PR(['agent-authored', 'risk:t1'])], comments: {94: clean(HEAD)}, checks, runs});
+    await run(x);
+    return x;
+  };
+  w = await withRuns(twice, [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success')]);
+  check('a cancelled run replaced by a newer green run of the same workflow -> merged', mergedIt(w));
+  for (const [name, runs] of [
+    ['a cancelled run with no newer run', [wfRun(1, 10, 'cancelled')]],
+    ['a cancelled run that is NEWER than the green one', [wfRun(1, 12, 'cancelled'), wfRun(2, 11, 'success')]],
+    ['a FAILED run, though a newer one is green', [wfRun(1, 10, 'failure'), wfRun(2, 11, 'success')]],
+    ['a newer run that also was cancelled', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'cancelled')]],
+    ['a newer run still in progress', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, null)]],
+    ['a newer green run of ANOTHER workflow', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success', {workflow_id: 2})]],
+    ['a newer green run for another event', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success', {event: 'push'})]],
+    ['a newer green run on another branch', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success', {head_branch: 'task/27'})]],
+    ['no run data at all', []],
+  ]) {
+    w = await withRuns(twice, runs);
+    check(`${name} -> not merged`, !mergedIt(w) && said(w, /checks not green: native=cancelled, ci-gate=failure/));
+  }
+  w = await withRuns([...twice, job(3, 'budgets', 'failure')], [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success'), wfRun(3, 5, 'failure', {workflow_id: 3})]);
+  check('a real failure beside a superseded run still blocks, and is the only one named', !mergedIt(w) && said(w, /checks not green: budgets=failure$/));
+  w = await withRuns([job(9, 'score', 'success'), {name: 'external', status: 'completed', conclusion: 'cancelled'}], [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success')]);
+  check('a cancelled check that belongs to no workflow run blocks', !mergedIt(w));
 
   w = world({prs: [PR(['agent-authored', 'risk:t1'])], comments: {94: clean(HEAD)}, status: {total_count: 2, state: 'failure'}});
   await run(w);
