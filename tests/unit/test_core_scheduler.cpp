@@ -298,7 +298,9 @@ struct Descriptor {
     uint16_t crc = 0;
 };
 
-Descriptor make_descriptor() {
+// `vendor` tells two descriptors apart. With `total` not 0 the blob is padded to that many bytes
+// with a record type §4 does not define, which a reader skips by length (CLAUDE.md rule 7).
+Descriptor make_descriptor(uint16_t vendor = 0x4321, size_t total = 0) {
     uint8_t buf[omgp::LIMIT_max_descriptor_bytes];
     omgp::l3::DescriptorWriter writer(buf, sizeof buf);
     REQUIRE(writer.add_protocol(omgp::l3::ProtocolRec{1, 0}) == omgp::l3::Status::Ok);
@@ -308,10 +310,19 @@ Descriptor make_descriptor() {
     REQUIRE(writer.add_name(omgp::l3::Str{reinterpret_cast<const uint8_t*>(name),
                                           static_cast<uint8_t>(__builtin_strlen(name))}) ==
             omgp::l3::Status::Ok);
-    REQUIRE(writer.add_model_id(omgp::l3::ModelIdRec{0x4321, 2, 3}) == omgp::l3::Status::Ok);
+    REQUIRE(writer.add_model_id(omgp::l3::ModelIdRec{vendor, 2, 3}) == omgp::l3::Status::Ok);
     // #1257: the engine admits only a descriptor the streaming validator accepts, so the
     // records this fixture does not care about are completed with §4.1's required set.
     omgp_test::add_missing_required(writer, buf);
+    while (writer.size() < total) {
+        // A record here is a two-byte head and up to 200 bytes. A single byte is never left over:
+        // no record could fill it.
+        const size_t left = total - writer.size();
+        const size_t record = left <= 202u ? left : (left == 203u ? 201u : 202u);
+        const std::vector<uint8_t> pad(record - 2u, 0xA5);
+        REQUIRE(writer.add_raw(0xF0, pad.data(), static_cast<uint8_t>(pad.size())) ==
+                omgp::l3::Status::Ok);
+    }
     Descriptor d;
     d.bytes.assign(buf, buf + writer.size());
     d.crc = omgp::l3::descriptor_crc(d.bytes.data(), d.bytes.size());
@@ -339,13 +350,17 @@ class Rig {
     // is the ERROR detail padding of "#110 F2c": an answer that is protocol-legal and simply
     // EXPENSIVE, which is how a target overruns its share without failing (spec SC-007).
     void install(uint8_t addr, uint8_t slot_count, uint32_t occupied) {
+        install(addr, slot_count, occupied, descriptor_);
+    }
+    // The same with a descriptor of the caller's, which must outlive the rig's use of it.
+    void install(uint8_t addr, uint8_t slot_count, uint32_t occupied, const Descriptor& d) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
         steps.push_back(L3Step::of(SlotMapStep{slot_count, occupied, occupied}));
         steps.push_back(L3Step::of(StatusStep{ready_status(0)}));
-        steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
-        steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
-                                                 static_cast<uint16_t>(descriptor_.bytes.size())}));
+        steps.push_back(L3Step::of(IdentifyStep{identify_for(d)}));
+        steps.push_back(
+            L3Step::of(DescChunkStep{d.bytes.data(), static_cast<uint16_t>(d.bytes.size())}));
         steps.push_back(L3Step::of(ParamStep{true, 2048, 0}));
         node_.set_script(addr, steps.data(), steps.size());
     }
@@ -2929,6 +2944,140 @@ TEST_CASE("AS3/FR-020: a concurrent event burst drains ahead of a parameter burs
         }
     }
     CHECK(params_after_drain > 0u);
+}
+
+// --- #1511: a newly occupied slot against a parameter backlog -----------------------------------
+
+namespace {
+
+// Two backplanes of four Discovered modules each, which the backlog is for, and a third, enrolled,
+// whose one slot is empty until plug_in() fills it.
+constexpr uint8_t kSpareBackplane = omgp::ADDR_backplane_min + 2u;
+
+void bring_up_with_spare_slot(Rig& rig) {
+    rig.install(omgp::ADDR_backplane_min, 4, 0x0Fu);
+    rig.install(omgp::ADDR_backplane_min + 1u, 4, 0x0Fu);
+    rig.install(kSpareBackplane, 1, 0x00u);
+    rig.run_until(
+        [&] {
+            return rig.discovered_count() == 8u && rig.engine().backplane_enrolled(kSpareBackplane);
+        },
+        200u);
+    // Every target of the backlog timed on a parameter operation, so none of them is costed at
+    // R-11's worst-case seed or at the price of a descriptor chunk.
+    for (const uint8_t id : rig.discovered_ids()) {
+        REQUIRE(rig.engine().set_param(id, 0, 0, 0) == CoreStatus::Ok);
+    }
+    rig.run_until([&] { return Bk::param_queued(rig.engine()) == 0u; }, 40u);
+    rig.run_superframes(2u);
+}
+
+// Occupies the empty slot with a module serving `d`, exactly as the backplane's next BP_SLOT_MAP
+// answer would report it, and returns the node id the engine gave it.
+uint8_t plug_in(Rig& rig, const Descriptor& d) {
+    rig.install(kSpareBackplane, 1, 0x01u, d);
+    const uint8_t bits = 0x01u;
+    const omgp::l3::BpSlotMapResp map{1, omgp::l3::Bytes{&bits, 1}, omgp::l3::Bytes{&bits, 1}};
+    rig.engine().reconcile_slot_map(kSpareBackplane, map, rig.now_us());
+    for (unsigned n = omgp::ADDR_module_min; n <= omgp::ADDR_module_max; ++n) {
+        const uint8_t id = static_cast<uint8_t>(n);
+        if (rig.engine().node_in_use(id) &&
+            Bk::node(rig.engine(), id).backplane_addr == kSpareBackplane) {
+            return id;
+        }
+    }
+    FAIL("the newly occupied slot was given no node id");
+    return 0;
+}
+
+// `depth` SET_PARAMs, round the eight modules of the loaded backplanes.
+void queue_backlog(Rig& rig, size_t depth) {
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    REQUIRE(ids.size() == 8u);
+    for (size_t i = 0; i < depth; ++i) {
+        REQUIRE(rig.engine().set_param(ids[i % ids.size()], static_cast<uint8_t>(i), 0,
+                                       static_cast<uint16_t>(i)) == CoreStatus::Ok);
+    }
+    REQUIRE(Bk::param_queued(rig.engine()) == depth);
+}
+
+// The superframes, after `from`, that carried a parameter operation. `from` itself counts as 0.
+std::vector<uint32_t> param_superframes(Rig& rig, uint32_t from) {
+    std::vector<uint32_t> out;
+    for (const TranscriptEntry& e : rig.transcript().lines) {
+        if (is_param_op(e.opcode) && e.superframe >= from) {
+            out.push_back(e.superframe - from);
+        }
+    }
+    return out;
+}
+
+// What one plug-in against one backlog cost each side, in SUPERFRAMES. The first two are counted
+// from the superframe it happened in.
+struct Delays {
+    uint32_t discovered; // when the module reached Discovered
+    uint32_t backlog;    // when the last queued operation went out; 0 for an empty backlog
+    uint32_t stall;      // the longest the backlog went from one operation to the next
+};
+
+Delays plug_in_against(size_t depth, const Descriptor& d) {
+    Rig rig;
+    bring_up_with_spare_slot(rig);
+    // Both at a superframe's first status poll, so neither has had a demand slot of it yet.
+    const uint32_t from = open_next_superframe(rig);
+    queue_backlog(rig, depth);
+    const uint8_t id = plug_in(rig, d);
+    rig.run_until([&] { return rig.engine().discovery_state(id) == DiscoveryState::Discovered; },
+                  400u);
+    Delays out{rig.transcript().last_superframe() - from, 0, 0};
+    if (depth > 0u) {
+        rig.run_until([&] { return Bk::param_queued(rig.engine()) == 0u; }, 400u);
+        for (const uint32_t at : param_superframes(rig, from)) {
+            out.stall = at - out.backlog > out.stall ? at - out.backlog : out.stall;
+            out.backlog = at;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("US1 AS3/FR-004/FR-020: how long a newly occupied slot waits for its discovery while a "
+          "parameter backlog is queued, and the backlog for it [scheduler][us2]") {
+    // #1511. WHAT IS COUNTED: superframes, read off the transcript. The issue's first figures (195,
+    // 3197 and 4000) are 10 us steps of test_core_params.cpp's run_until() and not superframes: a
+    // step there is one byte time, a superframe's period is TRUNK_T_poll_us, 2000 us.
+    //
+    // The order is BY CONSTRUCTION of CoreEngine::issue_non_event_demand(): drain_params() is
+    // called ahead of the recovery sweep, the stalled-read retry and the IDENTIFY scan, and an
+    // operation it issues, or the budget refuses, ends the call. So no IDENTIFY goes out while one
+    // is queued. The figures are MEASURED on this rig.
+    //
+    // Two descriptors: §4.1's minimum, two chunks, and LIMIT_max_descriptor_bytes, 37 chunks at the
+    // chunk size the host asks for (R-09). MockL3Node always serves a whole chunk; a module that
+    // answers with module_bus_chunk bytes needs 74, which nothing here measures.
+    struct Row {
+        size_t bytes;
+        size_t depth;
+        Delays want;
+    };
+    const size_t largest = omgp::LIMIT_max_descriptor_bytes;
+    const size_t full = omgp::LIMIT_max_nodes; // the parameter ring's capacity
+    // Two operations fit a superframe, so the backlog adds half its depth to the discovery.
+    const Row rows[] = {
+        {0, 0, {1, 0, 0}},          {0, 1, {2, 0, 0}},
+        {0, 8, {5, 3, 1}},          {0, 40, {21, 19, 1}},
+        {0, full, {65, 63, 1}},     {largest, 0, {36, 0, 0}},
+        {largest, 1, {37, 0, 0}},   {largest, 8, {40, 3, 1}},
+        {largest, 40, {56, 19, 1}}, {largest, full, {100, 63, 1}},
+    };
+    for (const Row& row : rows) {
+        const Delays got = plug_in_against(row.depth, make_descriptor(0x5151, row.bytes));
+        INFO("descriptor padded to " << row.bytes << " bytes, backlog of " << row.depth);
+        CHECK(got.discovered == row.want.discovered);
+        CHECK(got.backlog == row.want.backlog);
+        CHECK(got.stall == row.want.stall);
+    }
 }
 
 // --- T031: all three demand kinds pay into ONE budget, on the same terms ------------------------
