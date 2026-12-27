@@ -192,12 +192,14 @@ struct CoreEngineTestSeam {
         }
         return n;
     }
-    static size_t fill_lifecycle(CoreEngine& engine) {
+    // `leave_free` slots stay open (#1461).
+    static size_t fill_lifecycle(CoreEngine& engine, size_t leave_free = 0) {
+        const size_t target = engine.pending_lifecycle_.capacity() - leave_free;
         size_t pushed = 0;
         LifecycleEvent filler{};
         filler.kind = LifecycleKind::NodeRemoved;
         filler.node_id = kFillerNodeId;
-        while (!engine.pending_lifecycle_.full()) {
+        while (engine.pending_lifecycle_.size() < target) {
             REQUIRE(engine.enqueue_lifecycle(filler));
             ++pushed;
         }
@@ -2323,6 +2325,233 @@ TEST_CASE("#1113: a module whose NodeSuspect was DELIVERED and whose NodeOffline
     rig.run_superframes(3);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+}
+
+// =================================================================================================
+// #1461: a presence event the full §8a ring refuses is owed, and the module's health reports wait
+// for it (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open
+// design choices", item 6; spec US5 AS1/AS4, FR-017, FR-022; data-model.md §7 "Presence precedes
+// health", §8a)
+// =================================================================================================
+
+namespace {
+
+// Where `kind` first appears for `node_id` in the delivered stream, or the stream's length.
+size_t index_for(Rig& rig, LifecycleKind kind, uint8_t node_id) {
+    const std::vector<Delivery>& stream = rig.recorder().deliveries;
+    for (size_t i = 0; i < stream.size(); ++i) {
+        if (stream[i].ev.kind == kind && stream[i].ev.node_id == node_id) {
+            return i;
+        }
+    }
+    return stream.size();
+}
+
+// The precondition of every case below: `bp`'s module completes discovery while the application is
+// not draining and the ring is full, so its presence event is refused. The ring is filled through
+// the seam; the discovery, and the refusal, are the production path's.
+uint8_t discover_into_full_ring(Rig& rig, uint8_t bp, size_t& filler) {
+    rig.set_drain_each_step(false);
+    filler = Bk::fill_lifecycle(rig.engine());
+    return rig.bring_up(bp);
+}
+
+} // namespace
+
+TEST_CASE("#1461: a presence event the full §8a ring refuses is re-offered until it lands, once, "
+          "and counted once") {
+    Rig rig;
+    size_t filler = 0;
+    const uint32_t d0 = rig.engine().dropped_lifecycle_deliveries();
+    const uint8_t node = discover_into_full_ring(rig, omgp::ADDR_backplane_min, filler);
+
+    // The refusal is counted once, when it happens. The ring then stays full for several
+    // superframes, so the re-offer runs several times; it is not a new loss each time.
+    const uint32_t d1 = rig.engine().dropped_lifecycle_deliveries();
+    CHECK((d1 - d0) == 1u);
+    rig.run_superframes(4);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d1);
+
+    drain_filler(rig, filler); // asserts that only filler was queued: the event was refused
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 1u);
+    // An edge still: once told, the application is not told again.
+    rig.run_superframes(4);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRediscovered, node) == 0u);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d1);
+    CHECK(rig.engine().dropped_deliveries() == d1);
+}
+
+TEST_CASE("#1461: a module that fails while its presence event is owed is reported discovered, "
+          "then suspect, then offline") {
+    // The reproducer #1451 recorded as not built. Every transition is the production path's: the
+    // module's own GET_EVENTs are answered ERR_UNKNOWN_TARGET (trunk §8) until its own count
+    // crosses TRUNK_suspect_after_failures, and the dwell runs out by itself.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    size_t filler = 0;
+    const uint8_t node = discover_into_full_ring(rig, bp, filler);
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    rig.run_until([&] { return Bk::node(rig.engine(), node).suspect_or_worse; }, 400u);
+    drain_filler(rig, filler);
+
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 1u);
+    CHECK(index_for(rig, LifecycleKind::NodeDiscovered, node) <
+          index_for(rig, LifecycleKind::NodeSuspect, node));
+
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 1u);
+    CHECK(index_for(rig, LifecycleKind::NodeSuspect, node) <
+          index_for(rig, LifecycleKind::NodeOffline, node));
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+}
+
+TEST_CASE("#1461: no health report is delivered for a module whose presence event is still owed, "
+          "even into a ring with room") {
+    // The hold itself, apart from the order of the two re-offers: the application drains, and the
+    // module degrades before the next superframe opens. The ring has room, so only the hold stops
+    // the NodeSuspect from going first. The notices are injected, as in the #1066/#1061 counting
+    // case above, to place them exactly between a drain and the next superframe.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    size_t filler = 0;
+    const uint8_t node = discover_into_full_ring(rig, bp, filler);
+    drain_filler(rig, filler);
+
+    SECTION("suspect and offline are held, and follow the presence event") {
+        rig.engine().on_notice(Notice::SUSPECT, bp);
+        rig.engine().on_notice(Notice::OFFLINE, bp);
+        REQUIRE(Bk::node(rig.engine(), node).offline);
+        rig.engine().drain_callbacks();
+        // The ring took what it was offered, so an absent NodeSuspect was held and not refused.
+        REQUIRE(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp) == 1u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, node) == 0u);
+
+        rig.recorder().clear();
+        rig.set_drain_each_step(true);
+        rig.run_superframes(2);
+        const std::vector<LifecycleKind> expected = {
+            LifecycleKind::NodeDiscovered, LifecycleKind::NodeSuspect, LifecycleKind::NodeOffline};
+        CHECK(rig.recorder().kinds() == expected);
+    }
+
+    SECTION("an episode that closes before the presence event lands is reported nothing") {
+        // The convergence the #1066 cases pin: a report the state has moved past is not owed.
+        rig.engine().on_notice(Notice::SUSPECT, bp);
+        rig.engine().on_notice(Notice::RECOVERED, bp);
+        REQUIRE_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 0u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 0u);
+
+        rig.recorder().clear();
+        rig.set_drain_each_step(true);
+        rig.run_superframes(3);
+        const std::vector<LifecycleKind> expected = {LifecycleKind::NodeDiscovered};
+        CHECK(rig.recorder().kinds() == expected);
+    }
+}
+
+TEST_CASE("#1461: the first presence event the application receives for a node id is "
+          "NodeDiscovered, whatever was refused before it") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+
+    SECTION("the presence event of a module that has left is not re-offered, and the id's next "
+            "arrival is NodeDiscovered") {
+        size_t filler = 0;
+        const uint8_t node = discover_into_full_ring(rig, bp, filler);
+        // The module leaves while the ring is still full, so its NodeRemoved is refused as well.
+        rig.install_live(bp, 0x00u);
+        rig.run_until([&] { return !rig.engine().node_in_use(node); }, 60u);
+        drain_filler(rig, filler);
+        rig.set_drain_each_step(true);
+        rig.run_superframes(4);
+        CHECK(rig.recorder().deliveries.empty()); // nothing about a module that is not there
+
+        REQUIRE(rig.bring_up(bp) == node);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 1u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRediscovered, node) == 0u);
+    }
+
+    SECTION("a module that leaves with its presence event owed and the ring drained is reported "
+            "NodeRemoved, as ruled, and nothing after it") {
+        // Regression guard, NOT red evidence (it passes before the fix too). NodeRemoved is
+        // reported whether or not the module's presence was (data-model.md §7); what the fix must
+        // not add is a presence event AFTER it, for a module that is gone.
+        size_t filler = 0;
+        const uint8_t node = discover_into_full_ring(rig, bp, filler);
+        drain_filler(rig, filler);
+        const uint8_t empty[1] = {0x00u};
+        omgp::l3::BpSlotMapResp vacated{};
+        vacated.slot_count = 1;
+        vacated.occupied.data = empty;
+        vacated.occupied.len = 1;
+        vacated.changed = vacated.occupied;
+        rig.engine().reconcile_slot_map(bp, vacated, rig.now_us());
+        rig.install_live(bp, 0x00u);
+
+        rig.set_drain_each_step(true);
+        rig.run_superframes(4);
+        REQUIRE_FALSE(rig.engine().node_in_use(node));
+        const std::vector<LifecycleKind> expected = {LifecycleKind::NodeRemoved};
+        CHECK(rig.recorder().kinds() == expected);
+    }
+
+    SECTION("a refused NodeRediscovered is delivered as NodeRediscovered") {
+        const uint8_t node = rig.bring_up(bp);
+        REQUIRE(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 1u);
+        rig.install_live(bp, 0x00u);
+        rig.run_until([&] { return !rig.engine().node_in_use(node); }, 60u);
+        size_t filler = 0;
+        REQUIRE(discover_into_full_ring(rig, bp, filler) == node);
+        drain_filler(rig, filler);
+
+        rig.set_drain_each_step(true);
+        rig.run_superframes(2);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRediscovered, node) == 1u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, node) == 0u);
+    }
+}
+
+TEST_CASE("#1461: presence events owed at the first and the last module address land one at a "
+          "time as room appears, and the one still waiting is not counted again") {
+    // Two owed events, one free slot. The re-offer walks the whole module address range, and asks
+    // for room before each event rather than once per walk.
+    Rig rig;
+    const uint8_t bp1 = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp1 + 1u);
+    size_t filler = 0;
+    const uint8_t first = discover_into_full_ring(rig, bp1, filler);
+    for (unsigned id = omgp::ADDR_module_min + 1u; id < omgp::ADDR_module_max; ++id) {
+        Bk::reserve_id(rig.engine(), static_cast<uint8_t>(id));
+    }
+    const uint8_t last = rig.bring_up(bp2);
+    REQUIRE(first == omgp::ADDR_module_min);
+    REQUIRE(last == omgp::ADDR_module_max);
+    drain_filler(rig, filler);
+
+    const size_t refilled = Bk::fill_lifecycle(rig.engine(), 1u);
+    const uint32_t d0 = rig.engine().dropped_lifecycle_deliveries();
+    rig.run_superframes(3);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d0);
+    rig.engine().drain_callbacks();
+    CHECK(rig.recorder().deliveries.size() == refilled + 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, first) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, last) == 0u);
+
+    rig.set_drain_each_step(true);
+    rig.run_superframes(2);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, first) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeDiscovered, last) == 1u);
+    CHECK(rig.engine().dropped_lifecycle_deliveries() == d0);
 }
 
 TEST_CASE("R-03: every link::Notice reaches exactly one bounded core-side outcome") {
