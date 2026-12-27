@@ -174,6 +174,10 @@ struct CoreEngineTestSeam {
         engine.nodes_[CoreEngine::node_index(node_id)].event_drain_pending = true;
         return engine.event_queue_.push(item);
     }
+    // #1352: superframes counted towards the next turn; at kUnreachableTurnSuperframes, due.
+    static uint8_t& turn_wait(CoreEngine& engine) {
+        return engine.turn_wait_;
+    }
     static size_t events_queued_for(CoreEngine& engine, uint8_t node_id) {
         size_t n = 0;
         for (size_t i = 0; i < engine.event_queue_.size(); ++i) {
@@ -1418,6 +1422,10 @@ TEST_CASE("#1352/FR-023: an operation whose report has nowhere to go does not ke
     REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
     Bk::node(rig.engine(), gone).discovery = DiscoveryState::DescriptorUnreadable;
     REQUIRE(Bk::fill_lifecycle(rig.engine()) > 0u);
+    // The fallback and not the turn (ruling 2026-12-27), which would serve the item either way: the
+    // turn is further off than this runs.
+    Bk::turn_wait(rig.engine()) = 0;
+    static_assert(kUnreachableTurnSuperframes > 7u, "the run below must end before a turn is due");
     rig.run_until([&] { return rig.transcript().count_for(omgp::OP_SET_PARAM, down) == 1u; }, 6u);
     CHECK(Bk::params_queued_for(rig.engine(), gone) == 1u); // still waiting for room
     CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, gone) == 0u);

@@ -479,7 +479,11 @@ unit_sources_plain() {
 # finish; an earlier head of that branch therefore carried a higher value, which main never did.
 # Falsifier, demonstrated there: at 18864120, one above the total, `./pipeline.sh unit` printed
 # "executed check count (18864119) below floor (18864120)".
-UNIT_TEST_FLOOR=18864114
+# Raised again 2026-12-27 by #1352's mutation follow-up (cases in test_core_scheduler and
+# test_core_discovery), on the tree that merges main at 639d64e (#1431): total 19104477 over 36
+# binaries, floor total-5 = 19104472. Falsifier, demonstrated there: at 19104478, one above the
+# total, `./pipeline.sh unit` printed "executed check count (19104477) below floor (19104478)".
+UNIT_TEST_FLOOR=19104472
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
