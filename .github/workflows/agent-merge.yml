@@ -51,6 +51,7 @@ jobs:
       issues: write          # comments on the PR
       checks: read           # every check run at the head must be green
       statuses: read
+      actions: read          # which workflow run each check belongs to (superseded runs, below)
     steps:
       - uses: actions/checkout@v7   # issue_comment/schedule: this is the DEFAULT branch — never PR content
       - name: Merge every agent PR that is complete at its current head
@@ -252,7 +253,19 @@ jobs:
               // reason to wait for the next sweep, never to merge.
               const pending = checks.filter(c => c.status !== 'completed').map(c => c.name);
               if (pending.length) { skip(number, `checks still running: ${pending.join(', ')}`); continue; }
-              const bad = checks.filter(c => !['success', 'neutral', 'skipped'].includes(c.conclusion)).map(c => `${c.name}=${c.conclusion}`);
+              let red = checks.filter(c => !['success', 'neutral', 'skipped'].includes(c.conclusion));
+              // Every run is its own check suite, so when one push starts a workflow twice the
+              // cancelled run's checks stay listed beside the green ones for ever (PR #1526). A
+              // run's checks are ignored only if the RUN was cancelled and a later run of the same
+              // workflow, for the same event, branch and head, succeeded. A failed run always counts.
+              if (red.length) {
+                const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {owner, repo, head_sha: head, per_page: 100});
+                const superseded = new Set(runs.filter(r => r.conclusion === 'cancelled' && runs.some(n =>
+                  n.conclusion === 'success' && n.run_number > r.run_number && n.workflow_id === r.workflow_id &&
+                  n.event === r.event && n.head_branch === r.head_branch)).map(r => r.check_suite_id));
+                red = red.filter(c => !(c.check_suite && superseded.has(c.check_suite.id)));
+              }
+              const bad = red.map(c => `${c.name}=${c.conclusion}`);
               if (bad.length) { skip(number, `checks not green: ${bad.join(', ')}`); continue; }
               const status = (await github.rest.repos.getCombinedStatusForRef({owner, repo, ref: head})).data;
               if (status.total_count > 0 && status.state !== 'success') { skip(number, `commit status ${status.state}`); continue; }

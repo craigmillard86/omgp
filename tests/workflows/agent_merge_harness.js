@@ -421,7 +421,7 @@ const said = (w, re) => w.log.some(l => re.test(l));
   for (const [name, runs] of [
     ['a cancelled run with no newer run', [wfRun(1, 10, 'cancelled')]],
     ['a cancelled run that is NEWER than the green one', [wfRun(1, 12, 'cancelled'), wfRun(2, 11, 'success')]],
-    ['a FAILED run, though a newer one is green', [wfRun(1, 10, 'failure'), wfRun(2, 11, 'success')]],
+    ['a run that failed, though a newer one is green', [wfRun(1, 10, 'failure'), wfRun(2, 11, 'success')]],
     ['a newer run that also was cancelled', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'cancelled')]],
     ['a newer run still in progress', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, null)]],
     ['a newer green run of ANOTHER workflow', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success', {workflow_id: 2})]],
