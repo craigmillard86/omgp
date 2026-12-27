@@ -1203,27 +1203,53 @@ TEST_CASE("#1341: a descriptor of unknown MODULE_TYPE carrying a PARAM of unknow
                   100u);
 }
 
-TEST_CASE("#1341: a PARAM_ENUM labelling a PARAM of unknown kind is rejected ParamEnumNotEnum — "
-          "the param is declared, and is not an ENUM") {
-    // An unknown kind is not "possibly enum-like": it gets no kind-specific behaviour (§4.2), and
-    // #1259's rule stands. Before #1341 the PARAM did not decode, so nothing declared it.
+TEST_CASE("#1341: a PARAM_ENUM labelling a PARAM of unknown kind is admitted — the label carries "
+          "no meaning to this build, and #1259 still rejects a label on a KNOWN non-ENUM kind") {
+    // protocol-l3 §4.2: a parameter of unknown kind "is exposed to the application with its raw
+    // `kind` code and given no kind-specific behaviour", and "the descriptor is admitted".
+    // Refusing on `kind != KIND_ENUM` when the code is one this build has never heard of reads
+    // "unknown" as "known not-enum" — kind-specific behaviour taken from an unallocated code, and
+    // the refusal §4.2 exists to prevent (CLAUDE.md rule 7). #1259's rule is unchanged for the
+    // kinds it speaks about. Recorded in docs/OPEN-QUESTIONS.md, 2026-12-27 (#1341, #1259).
     for (uint8_t kind : {uint8_t{6}, kFutureKind, uint8_t{0xFF}}) {
-        INFO("kind " << static_cast<int>(kind));
+        INFO("unknown kind " << static_cast<int>(kind));
+        for (uint8_t code : omgp::PARAM_KIND_CODES) {
+            REQUIRE(code != kind); // premise: none of the three is a code this build knows
+        }
         const std::vector<uint8_t> after =
             future_blob({channel(0), param(1, 0, kind), param_enum(1, 0)});
         CHECK(validate(after) == omgp::l3::Status::Ok);
-        CHECK(admit(after) == AdmissionStatus::ParamEnumNotEnum);
+        CHECK(admit(after) == AdmissionStatus::Ok);
+        // The label before its PARAM: the second pass reaches the same verdict.
         CHECK(admit(future_blob({channel(0), param_enum(1, 0), param(1, 0, kind)})) ==
+              AdmissionStatus::Ok);
+    }
+    // #1259 is untouched where the kind IS one this build knows — every non-ENUM code of it, with
+    // the unknown MODULE_TYPE present, and ENUM itself as the control.
+    for (uint8_t kind : {omgp::KIND_CONTINUOUS, omgp::KIND_TOGGLE, omgp::KIND_MOMENTARY,
+                         omgp::KIND_TRIGGER, omgp::KIND_READONLY}) {
+        INFO("known kind " << static_cast<int>(kind));
+        CHECK(admit(future_blob({channel(0), param(1, 0, kind), param_enum(1, 0)})) ==
               AdmissionStatus::ParamEnumNotEnum);
     }
+    CHECK(admit(future_blob({channel(0), param(1, 0, omgp::KIND_ENUM), param_enum(1, 0)})) ==
+          AdmissionStatus::Ok);
+    // ...and a label naming no declared PARAM at all is still dangling, unknown kinds or not.
+    CHECK(admit(future_blob({channel(0), param(1, 0, kFutureKind), param_enum(2, 0)})) ==
+          AdmissionStatus::DanglingParamEnum);
+
+    // At rig level: the module is discovered, nothing is reported rejected, and the labelled
+    // parameter of unknown kind is usable like any other.
     const Served d = served(future_blob({channel(0), param(1, 0, kFutureKind), param_enum(1, 0)}));
     Rig rig;
     rig.install(kBp, slot_script(0x01u, d, kFutureModuleType));
-    run_to_rejection(rig);
-    CHECK(rejected(rig, kNode));
-    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
-          AdmissionStatus::ParamEnumNotEnum);
-    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+    rig.run_until([&] { return rig.engine().discovery_state(kNode) == DiscoveryState::Discovered; },
+                  400u);
+    rig.run_superframes(20u);
+    CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::Discovered);
+    CHECK(rejections(rig) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+    CHECK(rig.engine().set_param(kNode, 1, 0, 1) == CoreStatus::Ok);
 }
 
 TEST_CASE("#1341: every other admission check still rejects a descriptor carrying unknown codes") {
