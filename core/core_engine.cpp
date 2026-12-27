@@ -1865,10 +1865,35 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         // 2026-12-20). An answer that never gets here — a timeout, a CRC failure, one
         // screen_response() discarded — leaves the run as it was, by construction.
         if (s == nullptr) {
-            // No record to count a run in, so no change to how it was scored before #1240. Not a
-            // state begin_request() leaves today: it names the trunk address or an in-use module,
-            // and nothing releases a module while its request is outstanding (a control on the
-            // current call sites, not a guarantee).
+            // No record to count a run in. Untracked, NOT Undecodable, so this answer's EFFECT is
+            // the one it had before #1240 — but the mechanism differs on each leg, and red team
+            // round 2 (BLOCKING-01) read the old wording here as claiming more than it should.
+            // Stated per rule 11:
+            //
+            // BRIDGED (tx_node_ != tx_addr_): unchanged by construction. Before and after, the
+            // verdict is one complete_request()'s `undecodable` test does not cover, so the
+            // backplane is credited `answered`. `complete_request: an answer enrols the trunk
+            // address with the health tracker and a timeout does not` (test_core_discovery.cpp)
+            // pins exactly that for a bodyless OP_ERROR with node id 0; returning Undecodable here
+            // would break it, which is why this arm exists at all. That the bridge is credited for
+            // a frame it garbled on this one leg is a weakness INHERITED from main, not introduced
+            // here; red team round 2 records it as MEDIUM-01 and it is #1521's territory.
+            //
+            // OWN-BEHALF (tx_node_ == tx_addr_): unchanged in EFFECT only. complete_request() now
+            // reaches health_.on_result(tx_addr_, true, ...) where before #1240 it reached nothing
+            // — and that call moves no record, because link::HealthTracker keeps one for exactly
+            // ADDR_backplane_min..ADDR_backplane_max (link/health.cpp is_node_addr(): `addr !=
+            // ADDR_host && addr < kAddrCount`, with kAddrCount == ADDR_backplane_max - ADDR_host +
+            // 1, held by the static_asserts in link/link_types.hpp) and busy_state() is non-null
+            // for every one of those. So an own-behalf id that gets here is an id on_result()
+            // discards on entry. That is a correspondence between two headers, not a local
+            // property: demonstrated over the whole 8-bit address space by `#1240 (red team round
+            // 2, BLOCKING-01): undecodable answers for ids with NO busy record ...`, which fails
+            // if it ever breaks.
+            //
+            // Reachability, separately: not a state begin_request() leaves today — it names the
+            // trunk address or an in-use module, and nothing releases a module while its request
+            // is outstanding (a control on the current call sites, not a guarantee).
             return BusyVerdict::Untracked;
         }
         if (++s->undecodable_run < TRUNK_suspect_after_failures) {

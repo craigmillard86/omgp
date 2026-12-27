@@ -1618,6 +1618,59 @@ TEST_CASE("#1240 (trunk §6): an undecodable answer enrols nobody, however many 
     CHECK(Bk::health(b.rig.engine()).state(stranger) == omgp::link::HealthState::UNENROLLED);
 }
 
+TEST_CASE("#1240 (red team round 2, BLOCKING-01): undecodable answers for ids with NO busy record "
+          "move no health record and do not reset the run of the address that has one") {
+    // The finding: account_busy()'s `s == nullptr` arm returns Untracked, which
+    // complete_request()'s `undecodable` test does not cover, so health_.on_result(tx_addr_,
+    // /*ok=*/true, ...) is reached and scores an answer no reader can read a SUCCESS — resetting
+    // the tracker's consecutive-failure run, the evasion #1228 and #1240 exist to close.
+    //
+    // The oracle is the DAMAGE, not the call. Asserting state(addr) == UNENROLLED for these ids
+    // would be vacuous: HealthTracker::state() returns UNENROLLED for a non-node address through
+    // the same is_node_addr() guard that makes the hint a no-op, so the assertion reads the same
+    // either way and would be evidence of nothing (CLAUDE.md "state what the output would have
+    // been if the claim were false"). So kBp is left one failed transaction short of SUSPECT
+    // first, every record the tracker keeps is snapshotted, and the storm must leave both alone —
+    // which fails if such a hint lands on any record, kBp's included, and (under ASan) if it
+    // lands outside the table.
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kRun; ++i) {
+        poll_times_out(b.rig, t++);
+    }
+    REQUIRE(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    omgp::link::HealthState before[omgp::link::kAddrCount];
+    for (size_t a = 0; a < omgp::link::kAddrCount; ++a) {
+        before[a] = Bk::health(b.rig.engine()).state(static_cast<uint8_t>(a));
+    }
+
+    for (unsigned id = 0; id <= 0xFFu; ++id) {
+        const uint8_t addr = static_cast<uint8_t>(id);
+        const bool backplane = addr >= omgp::ADDR_backplane_min && addr <= omgp::ADDR_backplane_max;
+        const bool module_in_use = addr >= omgp::ADDR_module_min && addr <= omgp::ADDR_module_max &&
+                                   Bk::node(b.rig.engine(), addr).in_use;
+        if (backplane || module_in_use) {
+            continue; // busy_state() has a record for it: not the arm under test
+        }
+        CAPTURE(id);
+        const Msg garbage = undecodable_from(addr);
+        // Own-behalf (tx_addr_ == tx_node_ == addr), the leg the finding is about, and enough
+        // answers to complete several runs if they were being counted for it.
+        for (uint32_t i = 0; i < kAnswersToSuspect; ++i) {
+            Bk::transact(b.rig.engine(), Kind::StatusPoll, addr, addr, omgp::OP_GET_STATUS, nullptr,
+                         0, garbage.bytes, garbage.len, t++);
+        }
+    }
+
+    for (size_t a = 0; a < omgp::link::kAddrCount; ++a) {
+        CAPTURE(a);
+        CHECK(Bk::health(b.rig.engine()).state(static_cast<uint8_t>(a)) == before[a]);
+    }
+    // kBp's own run survived the storm intact: kRun - 1 failed transactions still held, so one
+    // more timeout declares. A success credited to it would have reset the run to 0.
+    CHECK(failures_held(b.rig, t) == kRun - 1u);
+}
+
 TEST_CASE("#1240 CONTROL: the same OP_ERROR in the same position with a one-byte allocated code "
           "(ERR_INTERNAL) leaves the node ENROLLED — the body is what makes it readable") {
     BusyRig b;
