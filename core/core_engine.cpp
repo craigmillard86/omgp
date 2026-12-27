@@ -1103,27 +1103,27 @@ bool CoreEngine::held_as_unreachable(uint8_t node_id) const {
 
 template <typename Ring_>
 void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window, size_t first) {
-    const size_t end = first + window;
     if (turn_node_ != kBusNodeId) {
         // The turn's own FIRST item, so that its writes keep their order; every other item keeps
-        // its place and is held (held_as_unreachable()).
-        for (size_t i = first; i < end; ++i) {
+        // its place and is held (held_as_unreachable()). `first` is not asked: it is past 0 only
+        // once the turn's own switch has given way, and then every other switch is held.
+        for (size_t i = 0; i < window; ++i) {
             if (ring.at(i).node_id == turn_node_) {
-                ring.bring_to_front(i, first);
+                ring.bring_to_front(i);
                 return;
             }
         }
         return;
     }
-    const size_t none = end;
+    const size_t none = window;
     size_t demoted = none; // the first item whose target is demoted but reachable
-    for (size_t i = first; i < end; ++i) {
-        const uint8_t node_id = ring.at(i).node_id;
+    for (size_t i = 0; i < window; ++i) {
+        const uint8_t node_id = ring.at(first + i).node_id;
         if (target_unreachable(node_id)) {
             continue;
         }
         if (!target_demoted(node_id)) {
-            ring.bring_to_front(i, first);
+            ring.bring_to_front(first + i, first);
             return;
         }
         if (demoted == none) {
@@ -1131,7 +1131,7 @@ void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window, size_t first) 
         }
     }
     if (demoted != none) {
-        ring.bring_to_front(demoted, first);
+        ring.bring_to_front(first + demoted, first);
     }
     // Otherwise every target in the window is unreachable and the original head is served anyway,
     // once no demand traffic of ANY ring wants this superframe (held_as_unreachable(), and

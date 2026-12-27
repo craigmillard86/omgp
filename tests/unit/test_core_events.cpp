@@ -3830,6 +3830,7 @@ TEST_CASE("#1431/#1352: behind retries that give way, the ring still serves the 
     Bk::queue_drain(m.e(), Mixed::kEvent);
     refuse_and_retry(m.b, Mixed::kRefused);
     SECTION("an unreachable module's switch stands before a reachable one's") {
+        m.node(Mixed::kOther).demoted = GENERATE(false, true);
         m.ask(Mixed::kDown);
         m.ask(Mixed::kOther);
         REQUIRE(m.phase());
@@ -4055,10 +4056,13 @@ TEST_CASE(
     }
 
     SECTION("an empty ring that has been full names no event, whatever it held before") {
-        for (uint8_t id = kRefused; id <= kLast; ++id) {
-            Bk::queue_drain(e, id);
+        for (int round = 0; round < 2; ++round) { // every slot written, whatever the ring's size
+            for (uint8_t id = kRefused; id <= kLast; ++id) {
+                Bk::node(e, id).event_drain_pending = false;
+                Bk::queue_drain(e, id);
+            }
+            Bk::empty_event_ring(e);
         }
-        Bk::empty_event_ring(e);
         refuse_and_retry(b, kRefused);
         REQUIRE(Bk::issue_demand(e, b.now_us()));
         CHECK(Bk::node(e, kRefused).switch_issued);
