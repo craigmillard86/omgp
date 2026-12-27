@@ -10378,7 +10378,10 @@ retry's wait is **by construction**, argued at `drain_channel_switches()` in `co
 rig-level scenario was added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.
 
 **Ruling:** human, 2026-12-26 ("Maintainer rulings on eight open design choices", item 5) and
-2026-12-27 ("Maintainer rulings on five design choices", item 4); this entry applies both.
+2026-12-27 ("Maintainer rulings on five design choices", item 4); this entry applies both. And human,
+2026-12-27, on the turns of #1352: in its module's turn a retry still gives way to that module's older
+event, so for N unreachable modules it may need 6N turns, where #1352's entry gives 3N for each kind of
+demand. Accepted, because it follows item 5: waiting events go first.
 **Amends:** the third claim label of the 2026-12-22 "#1112, gap 3 applied" entry, as
 stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
 #1123, FR-010, FR-011, FR-020, SC-002, R-07.
