@@ -3798,6 +3798,32 @@ constexpr size_t kLongHorizon = 4u * omgp::LIMIT_max_nodes;
 
 } // namespace
 
+TEST_CASE("#1431: Ring::bring_to_front to a place behind the front leaves the items before it "
+          "[events][us4]") {
+    // Here and not beside its older cases in test_core_types: that binary links no engine code, and
+    // the mutation gate stops at the first of a diff's own binaries that leaves no survivor.
+    omgp::core::Ring<uint8_t, 4> ring;
+    uint8_t out = 0;
+    REQUIRE(ring.push(0u)); // wrapped, so an index from the buffer's base shows
+    REQUIRE(ring.pop(out));
+    for (uint8_t i = 10; i < 14u; ++i) {
+        REQUIRE(ring.push(i));
+    }
+    const auto holds = [&](const std::vector<uint8_t>& want) {
+        std::vector<uint8_t> have;
+        for (size_t i = 0; i < ring.size(); ++i) {
+            have.push_back(ring.at(i));
+        }
+        return have == want;
+    };
+    ring.bring_to_front(3, 1);
+    CHECK(holds({10u, 13u, 11u, 12u}));
+    ring.bring_to_front(0, 2); // nearer the front than the place asked for: left alone
+    CHECK(holds({10u, 13u, 11u, 12u}));
+    ring.bring_to_front(4, 1); // past the end: left alone
+    CHECK(holds({10u, 13u, 11u, 12u}));
+}
+
 TEST_CASE("#1431/#1352: behind retries that give way, the ring still serves the best switch first, "
           "and moves nothing else [events][us4]") {
     Mixed m;
