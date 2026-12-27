@@ -3480,6 +3480,27 @@ TEST_CASE("issue_demand: a chunk HELD for an unreachable target does not withhol
     }
 }
 
+TEST_CASE("issue_demand: a reachable module's chunk is found behind any number of held ones "
+          "[discovery][mutation]") {
+    // #1352: the rotation looks at the whole chunk ring. The recovery sweep would read from `up`
+    // too, without its queued item, so it is the ring that shows which of them did.
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    const uint8_t down = omgp::ADDR_module_min;
+    const uint8_t up = static_cast<uint8_t>(omgp::ADDR_module_min + 1u);
+    reading(engine, down, 0x05, 100, 0x1111).received = 7;
+    Bk::node(engine, down).suspect_or_worse = true;
+    reading(engine, up, 0x06, 100, 0x2222).received = 7;
+    for (size_t i = 0; i + 1u < omgp::LIMIT_max_nodes; ++i) {
+        REQUIRE(Bk::push_desc(engine, down, 7));
+    }
+    REQUIRE(Bk::push_desc(engine, up, 7));
+    REQUIRE(Bk::issue_demand(engine, kT0));
+    CHECK(Bk::tx_node(engine) == up);
+    CHECK(Bk::read_desc_outstanding(engine));
+    CHECK(Bk::desc_queue_size(engine) == omgp::LIMIT_max_nodes - 1u);
+}
+
 TEST_CASE("issue_demand: a turn goes to the unreachable module's own demand, the interrupted read "
           "the recovery sweep serves included, and to nobody else's [discovery][mutation]") {
     // #1352, maintainer ruling 2026-12-27. `down` unreachable on its own account, `up` owed an
