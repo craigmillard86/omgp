@@ -799,7 +799,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // counting it would defer events for work that is not competing with them.
     Resume drain_channel_switches(uint64_t now_us);
     // Brings to the head of `ring` the first of its `window` leading items whose target is neither
-    // demoted (FR-028) nor unreachable (R-07's 2026-12-22 amendment); failing that, the first whose
+    // demoted (FR-028) nor unreachable (R-07's #1352 amendment); failing that, the first whose
     // target is only demoted; failing that, leaves the head where it is. One pass over the window,
     // so it terminates whatever the ring holds (by construction). Both are PRIORITY, not
     // exclusion: an item passed over keeps its turn and its order among the others passed over,

@@ -557,7 +557,7 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // nothing is already held — an item at the head mid-carry-over keeps the place FR-005 gave
     // it, which is what "carry-over, not truncation" means. That place is not kept for a target
     // that has become unreachable since: its item goes back to the head of the ring, to be rotated
-    // past like any other (R-07's 2026-12-22 amendment).
+    // past like any other (R-07's #1352 amendment).
     if (desc_held_ && target_unreachable(desc_hold_.node_id) && desc_queue_.push(desc_hold_)) {
         desc_queue_.bring_to_front(desc_queue_.size() - 1u);
         // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
@@ -943,7 +943,7 @@ bool CoreEngine::target_demoted(uint8_t node_id) const {
 }
 
 bool CoreEngine::target_unreachable(uint8_t node_id) const {
-    // research.md R-07's 2026-12-22 amendment, over R-03's two signals. Kept apart from
+    // research.md R-07's #1352 amendment, over R-03's two signals. Kept apart from
     // target_demoted(): demotion is about what a target COSTS (FR-028) and is reported as such.
     const size_t idx = node_index(node_id);
     if (idx == kNoNodeIndex || !nodes_[idx].in_use) {
