@@ -212,6 +212,11 @@ struct CoreEngineTestSeam {
     static void tick_switch_timeouts(CoreEngine& engine, uint64_t now_us) {
         engine.tick_switch_timeouts(now_us);
     }
+    // What is left of this superframe for a second or later demand item (FR-005).
+    static void spend_budget(CoreEngine& engine, uint64_t left_us) {
+        engine.demand_issued_ = true;
+        engine.budget_.remaining_us = left_us;
+    }
     static size_t switches_queued(CoreEngine& engine) {
         return engine.channel_queue_.size();
     }
@@ -3526,6 +3531,127 @@ TEST_CASE(
         Bk::node(b.engine(), kOld).event_faulted = false;
         REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
         next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+    }
+}
+
+TEST_CASE("#1431: another module's switches, one after another, go past a waiting retry only once "
+          "[events][us4]") {
+    // Red team on PR #1529 at df77d8a: a phase in which another module's switch went out sent no
+    // event, so it brought the retry no nearer, and a module whose switches settle could supply one
+    // for every phase: 512 of them, with neither the retry nor the event sent.
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kAccepting = 0x22;
+    constexpr uint8_t kAnother = 0x23;
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(kAccepting, kBp);
+    b.module(kAnother, kBp);
+    uint32_t sf = 1;
+    Bk::set_floor_anchor(b.engine(), 0u, sf);
+    Bk::queue_drain(b.engine(), kEvent);
+    refuse_and_retry(b, kRefused);
+    // The module's last switch settled and the application asks for the next at once.
+    const auto ask = [&](uint8_t id) {
+        omgp::core::NodeRecord& n = Bk::node(b.engine(), id);
+        if (n.switch_issued) {
+            n.switch_outstanding = false;
+            n.switch_issued = false;
+        }
+        if (!n.switch_outstanding) {
+            REQUIRE(b.engine().select_channel(id, 0u) == CoreStatus::Ok);
+        }
+    };
+    // Runs demand phases until the retry is on the wire; answers which phase sent what.
+    size_t retry_phase = 0;
+    size_t event_phase = 0;
+    const auto run = [&](const std::vector<uint8_t>& others) {
+        for (size_t phase = 1; phase <= 4u * omgp::LIMIT_max_nodes && retry_phase == 0u; ++phase) {
+            for (const uint8_t id : others) {
+                ask(id);
+            }
+            REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+            if (event_phase == 0u && Bk::event_queued(b.engine()) == 0u) {
+                event_phase = phase;
+            }
+            if (Bk::node(b.engine(), kRefused).switch_issued) {
+                retry_phase = phase;
+            }
+            b.finish_transaction();
+            Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        }
+    };
+
+    SECTION("control: no other module's switch") {
+        run({});
+        CHECK(event_phase == 1u);
+        CHECK(retry_phase == 2u);
+    }
+    SECTION("one other module") {
+        run({kAccepting});
+        CHECK(event_phase == 2u); // after that module's first switch, before its second
+        CHECK(retry_phase == 3u);
+    }
+    SECTION("two other modules: each has its one turn first (the 2026-12-22 burst order)") {
+        run({kAccepting, kAnother});
+        CHECK(event_phase == 3u);
+        CHECK(retry_phase == 4u);
+    }
+    SECTION("a switch another module sent BEFORE the retry was queued is not that turn") {
+        ask(kAccepting);
+        REQUIRE(Bk::issue_demand(b.engine(), b.now_us())); // past the FIRST retry
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        Bk::node(b.engine(), kRefused).switch_outstanding = false;
+        refuse_and_retry(b, kRefused); // a new refusal, and so a new wait
+        run({kAccepting});
+        CHECK(event_phase == 2u);
+        CHECK(retry_phase == 3u);
+    }
+}
+
+TEST_CASE("#1431/FR-005: a waiting retry and the superframe budget — nothing is lost, and each "
+          "superframe still sends one item [events][us4]") {
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint64_t kCostUs = 1000;
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(0x22, kBp);
+    Bk::set_floor_anchor(b.engine(), 0u, 1u);
+
+    SECTION("the event does not fit although the switch would: the next superframe sends it") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kEvent).last_measured_duration_us = kCostUs;
+        Bk::node(b.engine(), kRefused).last_measured_duration_us = 1u;
+        Bk::spend_budget(b.engine(), kCostUs - 1u);
+        CHECK_FALSE(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        b.finish_transaction(); // the next superframe's budget: its first item always fits
+        Bk::set_floor_anchor(b.engine(), 0u, 2u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, 3u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the retry itself does not fit: it keeps its place and goes before a later event") {
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kRefused).last_measured_duration_us = kCostUs;
+        Bk::spend_budget(b.engine(), kCostUs - 1u);
+        Bk::queue_drain(b.engine(), kEvent);
+        CHECK_FALSE(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, 2u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
         CHECK(Bk::switches_queued(b.engine()) == 0u);
         CHECK(Bk::event_queued(b.engine()) == 1u);
     }
