@@ -365,6 +365,10 @@ Status parse_payload(uint8_t opcode, Dir dir, Tokens& t, std::vector<uint8_t>& o
               t.take_named("mt", names::MODULE_TYPE_TABLE, c) && t.take_uint("desc_len", d) &&
               t.take_uint("desc_crc", e)))
             return Status::Ok;
+        // #1341: the codec takes any u8 module_type, so a token wider than u8 is refused here
+        // rather than narrowed to a different code. The same for MODULE_TYPE and PARAM below.
+        if (c > 0xFF)
+            return Status::OutOfRange;
         st = encode_identify_resp(IdentifyResp{static_cast<uint8_t>(a), static_cast<uint8_t>(b),
                                                static_cast<uint8_t>(c), static_cast<uint16_t>(d),
                                                static_cast<uint16_t>(e)},
@@ -926,6 +930,8 @@ Status add_record(DescriptorWriter& w, const std::string& chunk, Tokens& t) {
     } else if (name == "MODULE_TYPE") {
         if (!t.take_named("mt", names::MODULE_TYPE_TABLE, a))
             return Status::Ok;
+        if (a > 0xFF)
+            return Status::OutOfRange;
         st = w.add_module_type(ModuleTypeRec{static_cast<uint8_t>(a)});
     } else if (name == "NAME" || name == "MANUFACTURER" || name == "SERIAL") {
         if (!take_str(t, "s", s1))
@@ -953,7 +959,7 @@ Status add_record(DescriptorWriter& w, const std::string& chunk, Tokens& t) {
               t.take_named("kind", names::PARAM_KIND_TABLE, c) && t.take_uint("default", d) &&
               take_str(t, "s", s1)))
             return Status::Ok;
-        if (d > 0xFFFF)
+        if (c > 0xFF || d > 0xFFFF)
             return Status::OutOfRange;
         st = w.add_param(ParamRec{static_cast<uint8_t>(a), static_cast<uint8_t>(b),
                                   static_cast<uint8_t>(c), static_cast<uint16_t>(d),

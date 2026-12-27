@@ -45,14 +45,28 @@ class KeySet {
     uint32_t bits_[kU8Keys / kWordBits] = {};
 };
 
+// Is `kind` a PARAM.kind code THIS build knows? protocol-l3 §4.2 "Unallocated enum codes" (#1341)
+// withholds every kind-specific decision from a code that is not, so the #1259 check below has to
+// know the difference. The table is the generated one (CLAUDE.md rule 1), so a newly allocated
+// kind moves out of this set by codegen alone.
+inline bool known_kind(uint8_t kind) {
+    for (uint8_t code : PARAM_KIND_CODES) {
+        if (code == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 AdmissionStatus admit_descriptor(const uint8_t* blob, size_t len) {
     // protocol-l3 §4: a SECOND pass, so a reference may precede what it names. Walk one collects
     // every declaration; walk two checks every reference against the complete sets.
-    KeySet channels;    // declared CHANNEL.index values
-    KeySet params;      // declared PARAM.param_id values
-    KeySet enum_params; // the subset of `params` whose PARAM.kind is ENUM (#1259)
+    KeySet channels;        // declared CHANNEL.index values
+    KeySet params;          // declared PARAM.param_id values
+    KeySet enum_params;     // the subset of `params` whose PARAM.kind is ENUM (#1259)
+    KeySet raw_kind_params; // the subset whose kind is a code this build does not know (§4.2)
     l3::RecordView view{};
 
     // Walk one: declarations. A record that overruns the blob ends the walk (RecordCursor returns
@@ -70,6 +84,8 @@ AdmissionStatus admit_descriptor(const uint8_t* blob, size_t len) {
                 params.set(p.param_id);
                 if (p.kind == KIND_ENUM) {
                     enum_params.set(p.param_id);
+                } else if (!known_kind(p.kind)) {
+                    raw_kind_params.set(p.param_id);
                 }
             }
         }
@@ -93,9 +109,14 @@ AdmissionStatus admit_descriptor(const uint8_t* blob, size_t len) {
                 return AdmissionStatus::DanglingParamEnum;
             }
             // protocol-l3 §4.1 record 0x21 is "for enum params"; #1259 (maintainer ruling
-            // 2026-12-21) rejects a label on a declared PARAM of any other kind. param_id is unique
-            // in a validate_descriptor-accepted blob, so the declared kind is unambiguous there.
-            if (!enum_params.has(e.param_id)) {
+            // 2026-12-21) rejects a label on a declared PARAM of any other KNOWN kind. param_id is
+            // unique in a validate_descriptor-accepted blob, so the declared kind is unambiguous
+            // there. §4.2 "Unallocated enum codes" (#1341) exempts a kind this build does not
+            // know: deciding `not ENUM` from an unallocated code is the kind-specific behaviour
+            // §4.2 withholds, and would refuse a whole descriptor from a newer build. The label
+            // then carries no meaning here, as an unknown TLV type does (CLAUDE.md rule 7).
+            // Which reading of #1259 ∩ §4.2 stands is PENDING: docs/OPEN-QUESTIONS.md 2026-12-27.
+            if (!enum_params.has(e.param_id) && !raw_kind_params.has(e.param_id)) {
                 return AdmissionStatus::ParamEnumNotEnum;
             }
         }

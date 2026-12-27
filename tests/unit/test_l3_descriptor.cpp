@@ -194,11 +194,14 @@ TEST_CASE("malformed fixed-length records and out-of-range values", "[rules]") {
             Status::MalformedRecord);
     REQUIRE(validate(replace_once(MIN, SWITCHING, tlv(omgp::TLV_SWITCHING, {1, 0x78, 0, 0}))) ==
             Status::MalformedRecord);
+    // INVERTED by #1341 (these two asserted OutOfRange): protocol-l3 §4.2 "Unallocated enum codes"
+    // — a MODULE_TYPE or PARAM.kind this build does not know is not a fault. Maintainer ruling
+    // 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 16.
     REQUIRE(validate(replace_once(MIN, MODULE_TYPE, tlv(omgp::TLV_MODULE_TYPE, {0x63}))) ==
-            Status::OutOfRange);
+            Status::Ok);
     REQUIRE(validate(replace_once(MIN, PARAM1,
                                   tlv(omgp::TLV_PARAM, with({1, 0xFF, 6, 0, 8}, str("G"))))) ==
-            Status::OutOfRange);
+            Status::Ok);
     REQUIRE(validate(replace_once(MIN, PARAM1,
                                   tlv(omgp::TLV_PARAM, with({1, 0xFF, 0, 0, 0x10}, str("G"))))) ==
             Status::OutOfRange);
@@ -208,6 +211,86 @@ TEST_CASE("malformed fixed-length records and out-of-range values", "[rules]") {
                                                           20}))) == Status::OutOfRange);
     REQUIRE(validate(with(MIN, tlv(omgp::TLV_POWER_TUBE, {5, 2, 4, 0x58, 2, 0xBC, 2, 0xFA, 0, 12,
                                                           20}))) == Status::OutOfRange);
+}
+
+TEST_CASE("#1341: every MODULE_TYPE code is accepted; the record's length is still checked",
+          "[rules]") {
+    // protocol-l3 §4.2 "Unallocated enum codes". All 256 values, so no window of codes is left out.
+    for (unsigned code = 0; code <= 0xFF; ++code) {
+        INFO("module type " << code);
+        const auto rec = tlv(omgp::TLV_MODULE_TYPE, {static_cast<uint8_t>(code)});
+        REQUIRE(validate(replace_once(MIN, MODULE_TYPE, rec)) == Status::Ok);
+        ModuleTypeRec out{};
+        const RecordView v{omgp::TLV_MODULE_TYPE, 1, rec.data() + 2, 0};
+        REQUIRE(decode_module_type(v, out) == Status::Ok);
+        REQUIRE(out.type == code); // handed on verbatim, not mapped to a known class
+        uint8_t buf[3];
+        DescriptorWriter w(buf, sizeof buf);
+        REQUIRE(w.add_module_type(ModuleTypeRec{static_cast<uint8_t>(code)}) == Status::Ok);
+        REQUIRE(std::vector<uint8_t>(buf, buf + w.size()) == rec);
+    }
+    REQUIRE(validate(replace_once(MIN, MODULE_TYPE, tlv(omgp::TLV_MODULE_TYPE, {}))) ==
+            Status::MalformedRecord);
+    REQUIRE(validate(replace_once(MIN, MODULE_TYPE, tlv(omgp::TLV_MODULE_TYPE, {0x7F, 0}))) ==
+            Status::MalformedRecord);
+}
+
+TEST_CASE("#1341: every PARAM.kind code is accepted and read back raw; PARAM's other checks still "
+          "reject",
+          "[rules]") {
+    for (unsigned kind = 0; kind <= 0xFF; ++kind) {
+        INFO("kind " << kind);
+        const uint8_t k = static_cast<uint8_t>(kind);
+        const auto rec = tlv(omgp::TLV_PARAM, with({1, 0xFF, k, 0xFF, 0x0F}, str("G")));
+        REQUIRE(validate(replace_once(MIN, PARAM1, rec)) == Status::Ok);
+        ParamRec out{};
+        const RecordView v{omgp::TLV_PARAM, rec[1], rec.data() + 2, 0};
+        REQUIRE(decode_param(v, out) == Status::Ok);
+        REQUIRE((out.kind == k && out.param_id == 1 && out.default_value == 4095));
+        uint8_t buf[16];
+        DescriptorWriter w(buf, sizeof buf);
+        REQUIRE(w.add_param(out) == Status::Ok);
+        REQUIRE(std::vector<uint8_t>(buf, buf + w.size()) == rec);
+    }
+    // §4.2: "Every other admission check still applies" — each with the unknown kind present.
+    REQUIRE(validate(replace_once(MIN, PARAM1, tlv(omgp::TLV_PARAM, {1, 0xFF, 0x40, 0}))) ==
+            Status::MalformedRecord);
+    REQUIRE(validate(replace_once(MIN, PARAM1,
+                                  tlv(omgp::TLV_PARAM, {1, 0xFF, 0x40, 0, 0, 0xFF, 0xFE}))) ==
+            Status::InvalidUtf8);
+    const auto over = tlv(omgp::TLV_PARAM, with({1, 0xFF, 0x40}, u16le(4096)));
+    REQUIRE(validate(replace_once(MIN, PARAM1, over)) == Status::OutOfRange);
+    REQUIRE(validate(with(MIN, tlv(omgp::TLV_PARAM, {1, 0xFF, 0x40, 0, 0}))) ==
+            Status::DuplicateKey);
+}
+
+TEST_CASE("#1341: canonical text names an unknown code in hex and refuses one wider than the field",
+          "[writer]") {
+    // The host-only text codec (contracts/canonical-text.md) narrows to u8 before the codec sees
+    // the value. With no code-set check behind it, 300 would silently encode as 0x2C, where the
+    // Python reference reports OutOfRange.
+    std::vector<uint8_t> out;
+    std::string err;
+    const auto blob =
+        replace_once(replace_once(MIN, MODULE_TYPE, tlv(omgp::TLV_MODULE_TYPE, {0x7F})), PARAM1,
+                     tlv(omgp::TLV_PARAM, with({1, 0xFF, 0x40, 0, 8}, str("Gain"))));
+    const std::string line = omgp::canon::render_descriptor(blob.data(), blob.size());
+    REQUIRE(line.find("MODULE_TYPE mt=0x7F |") != std::string::npos);
+    REQUIRE(line.find("kind=0x40 ") != std::string::npos);
+    REQUIRE(omgp::canon::encode_descriptor(line, out, err));
+    REQUIRE(out == blob);
+    for (const char* wide : {"256", "259", "300"}) {
+        INFO(wide);
+        auto widen = [&](const char* token, const char* key) {
+            std::string s = line;
+            s.replace(s.find(token), std::strlen(token), std::string(key) + wide);
+            return s;
+        };
+        REQUIRE_FALSE(omgp::canon::encode_descriptor(widen("mt=0x7F", "mt="), out, err));
+        REQUIRE(err == "ERR OutOfRange");
+        REQUIRE_FALSE(omgp::canon::encode_descriptor(widen("kind=0x40", "kind="), out, err));
+        REQUIRE(err == "ERR OutOfRange");
+    }
 }
 
 // F7 (#110/#154) descriptor field ranges: an "at the limit" (Ok) and "one over" (OutOfRange)

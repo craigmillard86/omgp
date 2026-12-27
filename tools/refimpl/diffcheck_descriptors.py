@@ -39,9 +39,17 @@ def _bounded(rng: random.Random, hi: int) -> int:
     return rng.choice([0, hi, rng.randint(0, hi)])
 
 
+def _enum_code(rng: random.Random, known) -> int:
+    """A code from an enum field whose UNALLOCATED values are legal too: protocol-l3 §4.2
+    "Unallocated enum codes" (#1341) admits any u8 for MODULE_TYPE and PARAM.kind, so the space the
+    two implementations are compared over has to be the whole u8 — biased to the allocated codes,
+    the way EVENT_NAMES is mixed with the user-defined range in tools/diffcheck.py."""
+    return rng.choice(list(known) + [rng.randrange(256), rng.randrange(256)])
+
+
 def random_records(rng: random.Random) -> list:
     recs = [D.ProtocolRec(rng.randint(0, 255), rng.randint(0, 255)),
-            D.ModuleTypeRec(rng.choice(list(G.MODULE_TYPE_NAMES))),
+            D.ModuleTypeRec(_enum_code(rng, G.MODULE_TYPE_NAMES)),
             D.NameRec(_string(rng, 24)), D.ManufacturerRec(_string(rng, 24)),
             D.ModelIdRec(rng.randint(0, 65535), rng.randint(0, 65535), rng.randint(0, 65535))]
     if rng.random() < 0.5:
@@ -50,7 +58,7 @@ def random_records(rng: random.Random) -> list:
         recs.append(D.ChannelRec(i, _string(rng, 30)))
     recs.append(D.SwitchingRec(rng.randint(0, 255), _bounded(rng, G.LIMIT_switching_settle_ms_max)))
     for i in range(rng.randint(1, 12)):
-        recs.append(D.ParamRec(i, rng.choice([0xFF, rng.randint(0, 255)]), rng.choice(list(G.KIND_NAMES)),
+        recs.append(D.ParamRec(i, rng.choice([0xFF, rng.randint(0, 255)]), _enum_code(rng, G.KIND_NAMES),
                                rng.choice([0, G.LIMIT_param_value_max, rng.randint(0, G.LIMIT_param_value_max)]),
                                _string(rng, 30)))
         if rng.random() < 0.3:
