@@ -1888,6 +1888,79 @@ TEST_CASE("#1352: the unreachable fallback is one item per superframe across the
     CHECK(Bk::param_queued(rig.engine()) == 1u);
 }
 
+TEST_CASE("#1352/FR-004: a ring whose every target is unreachable does not take the demand slot a "
+          "LATER ring's reachable item wants [scheduler][us2]") {
+    // Red team PR #1527 round 2, finding 1. The fallback is bounded at one item per SUPERFRAME,
+    // so the question it answers is not "is anything in THIS ring reachable" but "could this
+    // superframe serve anything reachable at all" — and R-07's ring order is fixed, so a per-ring
+    // answer hands the slot to whichever all-unreachable ring is consulted first and leaves a
+    // reachable module's work in a later ring unserved. The FR-004 case above puts an item for
+    // both modules in BOTH rings and so never reaches the fallback; these put one per ring.
+    Rig rig;
+    const Outage o = bring_up_outage(rig, HealthState::OFFLINE);
+    const uint8_t down = o.down[0], up = o.up[0];
+
+    SECTION("the event ring, ahead of the parameter ring") {
+        const uint32_t sf = open_next_superframe(rig);
+        REQUIRE(Bk::push_event(rig.engine(), down));
+        REQUIRE(rig.engine().set_param(up, 22, 0, 2) == CoreStatus::Ok);
+        REQUIRE(Bk::event_at(rig.engine(), 0).node_id == down);
+        REQUIRE(Bk::param_at(rig.engine(), 0).node_id == up);
+
+        finish_superframe(rig, sf);
+        CHECK(issued_to(rig, sf, up, omgp::OP_SET_PARAM) == 1u);
+        CHECK(issued_to(rig, sf, down) == 0u);
+        // Deferred, not dropped: still in the ring, still owed.
+        CHECK(Bk::event_queued(rig.engine()) == 1u);
+    }
+
+    SECTION("the channel ring, ahead of all three") {
+        const uint32_t sf = open_next_superframe(rig);
+        REQUIRE(rig.engine().select_channel(down, 1) == CoreStatus::Ok);
+        REQUIRE(rig.engine().set_param(up, 22, 0, 2) == CoreStatus::Ok);
+
+        finish_superframe(rig, sf);
+        CHECK(issued_to(rig, sf, up, omgp::OP_SET_PARAM) == 1u);
+        CHECK(issued_to(rig, sf, down) == 0u);
+    }
+
+    SECTION("and not once in an outage that lasts, with fresh reachable work each superframe") {
+        // Not a one-off: the ring order does not change, so a per-ring fallback takes the slot in
+        // EVERY superframe of the outage and the reachable module is never served at all.
+        size_t served_down = 0, served_up = 0;
+        for (uint8_t k = 0; k < 8u; ++k) {
+            const uint32_t sf = open_next_superframe(rig);
+            (void)Bk::push_event(rig.engine(), down);
+            REQUIRE(rig.engine().set_param(up, static_cast<uint8_t>(30u + k), 0, 2) ==
+                    CoreStatus::Ok);
+            finish_superframe(rig, sf);
+            served_down += issued_to(rig, sf, down);
+            served_up += issued_to(rig, sf, up, omgp::OP_SET_PARAM);
+        }
+        CHECK(served_down == 0u);
+        CHECK(served_up == 8u);
+    }
+
+    SECTION("and the held item IS served once no ring has reachable work left") {
+        // The fallback is deferred by this, never removed: a module unreachable on its own account
+        // still needs a module-addressed answer to recover (note_module_outcome()), and the one
+        // superframe's slot is still spent on it as soon as nothing reachable wants it.
+        const uint32_t sf = open_next_superframe(rig);
+        REQUIRE(Bk::push_event(rig.engine(), down));
+        REQUIRE(rig.engine().set_param(up, 22, 0, 2) == CoreStatus::Ok);
+        finish_superframe(rig, sf);
+        REQUIRE(issued_to(rig, sf, down) == 0u);
+
+        rig.run_until(
+            [&] {
+                const TranscriptEntry& e = rig.transcript().lines.back();
+                return e.opcode == omgp::OP_GET_EVENT && e.node_id == down;
+            },
+            6u);
+        CHECK(Bk::event_queued(rig.engine()) == 0u);
+    }
+}
+
 TEST_CASE("#1352/FR-026/FR-010: an item the drain steps over or drops does not let an unreachable "
           "one behind it onto the wire ahead of a reachable one [scheduler][us2]") {
     // Neither head is itself unreachable, so a rotation done only once, before the drain loop,
