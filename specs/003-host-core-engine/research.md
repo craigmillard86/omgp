@@ -247,6 +247,11 @@ A full ring on enqueue refuses the newest item (mirrors R-07's `CoreStatus::Queu
 philosophy: fail closed and count it, never silently reorder or evict an older, possibly
 more urgent, notice) and increments a `dropped_deliveries` counter `drain_callbacks` cannot
 see or un-drop — a real, stated loss under sustained application-side neglect, not hidden.
+*(Amended 2026-12-27, #1461: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on eight open design choices", item 6.)* Two groups of kinds are not simply lost on a
+refusal. A module's health reports (R-03, #1066) and its presence events (#1461) are owed and offered
+again once per superframe, and the health reports wait for the presence event. `data-model.md` §7 and
+§8a state both rules and what each counts.
 
 **Alternatives considered (this correction)**: (a) drain automatically at the end of
 `run_superframe()` — rejected: still puts an unbounded number of application callbacks on

@@ -1,0 +1,49 @@
+# Scenario: a module discovered, and then lost, while the application does not drain (#1461;
+# maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open design
+# choices", item 6; spec FR-017, FR-021, FR-022, User Story 5 AS1/AS4; data-model.md §7/§8a).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only and asserts nothing about
+# the host-core today. What pins the outcome now is `#1461: a module that fails while its presence
+# event is owed is reported discovered, then suspect, then offline` and the other `#1461: ...` cases
+# in tests/unit/test_core_lifecycle.cpp. (CLAUDE.md names tests/scenarios/SCHEMA.md as the scenario
+# schema; that file does not exist, so this follows the shape of the committed scenarios.)
+#
+# Verifies (once the runner exists): the application stops draining until the §8a lifecycle ring is
+# full; a module is then plugged in and completes discovery, so its NodeDiscovered is refused,
+# counted once and owed. The module goes quiet while its slot stays occupied. Once the application
+# drains again it is told NODE_DISCOVERED first, and NODE_SUSPECT and NODE_OFFLINE after it.
+name: f3-presence-report-owed
+requirement: "spec-003 FR-017, FR-021, FR-022, US5 AS1/AS4 (data-model.md §7/§8a; #1461, #1066)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules: []
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment settles on an empty backplane
+  # The application stops draining and falls a whole ring behind.
+  - app: {drain: false}
+  - fill_lifecycle_ring: {}
+  # A module arrives and completes discovery; its presence event meets the full ring.
+  - insert: {backplane: bp1, slot: 0, module: virtual-modules/ts808.json}
+  - advance_ms: 200
+  - expect: {node: bp1/slot0, state: READY}
+  - expect_counter: {name: dropped_lifecycle_deliveries, equals: 1}
+  # The module stops answering; its slot stays occupied and bp1 answers for it (trunk §8).
+  - override: {source: bp1/slot0, answer: error, error_code: 0x03, event_pending: 1} # UNKNOWN_TARGET
+  - advance_ms: 100
+  - expect: {node: bp1/slot0, state: SUSPECT}
+  - expect_counter: {name: dropped_lifecycle_deliveries, equals: 1}     # owed, not lost again
+  # The application drains again: presence first, then the health report that waited for it.
+  - app: {drain: true}
+  - advance_ms: 50
+  - expect_event_count: {source: bp1/slot0, type: NODE_DISCOVERED, count: 1}
+  - expect_event_order: {source: bp1/slot0, types: [NODE_DISCOVERED, NODE_SUSPECT]}
+  - advance_ms: 1100
+  - expect_event_order: {source: bp1/slot0, types: [NODE_DISCOVERED, NODE_SUSPECT, NODE_OFFLINE]}
