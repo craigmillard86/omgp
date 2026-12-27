@@ -3798,7 +3798,7 @@ void check_every_retry_is_bounded(EventNode kind) {
                 bool accepted = true; // every switch the case asked for
                 bool one_sent = true; // one event or switch per phase, nothing behind them
                 bool kept = true;     // a phase with no budget loses nothing
-                for (size_t phase = 0; phase < 24u && within; ++phase) {
+                for (size_t phase = 0; phase < 40u && within; ++phase) {
                     for (size_t i = 0; i < kOthers; ++i) {
                         const uint8_t id = static_cast<uint8_t>(kAccepting + i);
                         omgp::core::NodeRecord& n = Bk::node(e, id);
