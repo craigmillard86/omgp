@@ -2107,8 +2107,9 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
             // Half a bracket. The other half is the backplane's next own-behalf outcome.
             // Not for an answer the addressee rule refused (#1356): that is no silence. The
             // backplane did produce something for its slot, under the wrong id, and it alone was
-            // charged for it above (maintainer ruling 2026-12-27, item 3). Demonstrated by `#1356:
-            // a refused answer is no silence of the module's ...`.
+            // charged for it above. Its own polls, when answered, wipe that charge, so with them
+            // between refusals NOBODY is reported (ruled 2026-12-27; the warning is #1534's).
+            // Demonstrated by `#1356: a refused answer is no silence of the module's ...`.
             nodes_[node_idx].silence_unattributed = true;
             backplanes_[bp_idx].bridged_silence_outstanding = true;
         }

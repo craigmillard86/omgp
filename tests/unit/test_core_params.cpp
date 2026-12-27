@@ -2606,5 +2606,7 @@ TEST_CASE("#1356: a refused answer is no silence of the module's — the module 
     CHECK(rig.engine().misaddressed_answers(omgp::ADDR_backplane_min) ==
           (misaddressed ? kGets : 0u));
     CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
+    // Nor the backplane, whose own polls are answered in between: ruled 2026-12-27, until #1534.
+    CHECK(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
     CHECK_FALSE(Bk::node(rig.engine(), node).silence_unattributed);
 }
