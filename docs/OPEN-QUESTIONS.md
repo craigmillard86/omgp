@@ -9914,6 +9914,53 @@ CLAUDE.md rule 7.
 
 ---
 
+## 2026-12-27 — Maintainer rulings on five design choices (#1341, #1356, #1431, #1520, #1521)
+
+Accepted by the maintainer in session on 2026-12-27, each as the maintainer's local agent session
+recommended it there. For items 1, 2 and 5 that is also the named issue's or entry's own
+recommendation; items 3 and 4 were first proposed in the session. Claim label (CLAUDE.md rule 11):
+the facts each question rested on are as the named issue, entry or PR states them; none is
+demonstrated by a run recorded here.
+
+1. **#1521 — a module's completed run of undecodable answers is one failed transaction of that
+   module's own.** It is scored as an exhausted `ERR_BUSY` budget is (`ModuleEvidence::Unreachable`),
+   so a module that answers nothing else reaches `NodeSuspect` and then `NodeOffline`. The run is the
+   one trunk §7 "Undecodable answers" defines and #1240 counts per node id. It is never charged to
+   the backplane. Accepted cost: a noisy connection could get a good module reported as failing.
+   Not built yet: #1521 carries it, after #1240.
+2. **#1341 — a `PARAM_ENUM` that labels a `PARAM` of unallocated kind is admitted, and the label
+   carries no meaning.** The second reading of the 2026-12-27 entry above stands, as built in
+   PR #1524. #1259's rejection still applies to a label on a known kind other than ENUM, and a label
+   that names no declared `PARAM` is still `DanglingParamEnum`. Accepted cost: a badly formed
+   descriptor of this one shape is not reported.
+3. **#1356 — an answer a backplane gives on a module's behalf carries that MODULE's `node_id`.**
+   This includes the `ERR_BUSY` and `ERR_UNKNOWN_TARGET` that trunk §8 has it answer. It follows
+   protocol-l3 §3, where a response's `node_id` is its source. So the addressee check of PR #1528
+   refuses such an answer under the backplane's own address, as a failed transaction. Accepted cost:
+   a backplane built the other way is marked as failing after three such answers in a row. Trunk §8
+   does not name the field; saying so there is a separate edit for the maintainer.
+4. **#1431 — a refused module's next switch waits only for the events queued when it was refused.**
+   This is the limit item 5 of the 2026-12-26 "Maintainer rulings on eight open design choices"
+   entry did not give. It replaces the 128 event drains PR #1529 first proposed: the output is muted
+   during a switch, and the red-team pass on that PR estimated (did not measure) a wait of
+   0.2-0.4 s at that limit. Accepted cost: an event that arrives later can go after the retry. This
+   does not shorten the extreme case: PR #1529 measured, after the ruling, 0.43 s with an event
+   queued for each of 112 modules at the refusal, and 0.79 s if the other 111 also switch.
+5. **#1520 — a demotion does not age out on a node that goes quiet.** Such a node stays demoted until
+   enough honest charges clear it. Accepted cost: the application can see it as demoted for longer
+   than the overrun lasted.
+
+**Ruling:** human, 2026-12-27 (this entry is the record). **Amends:** none. **Supersedes:** the
+PENDING ruling of the 2026-12-27 "A `PARAM_ENUM` on a `PARAM` of UNALLOCATED kind" entry; the "Not
+covered" paragraph of the #1240 entry that PR #1523 adds, as far as it leaves a module's run without
+a ruling. Item 5 answers the question about a quiet node in the #1520 entry that PR #1526 adds,
+and rules out the aging rule in option (b) of the 2026-10-08 "T028 (#699): a node's demotion
+counter counts charged TRANSACTIONS" entry.
+**Related:** #699, #1240, #1259, PRs #1523, #1524, #1526, #1528 and #1529,
+`docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3 and §4.2.
+
+---
+
 ## 2026-12-27 — #1431: the yield after a refused channel switch, as applied
 
 **Context:** item 5 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry says
