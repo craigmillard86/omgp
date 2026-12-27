@@ -490,8 +490,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // FailsValidation arm and a default-constructed one ("no detail") on every other (#1331).
     void reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
                            const l3::DescriptorReport& detail);
-    // Records the outstanding request's identity for the ERR_BUSY budget (#157).
+    // Records the outstanding request's identity for the ERR_BUSY budget (#157), and its opcode for
+    // reads_as_answer() (#1367).
     void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
+    // protocol-l3 §3.1 "Response and error flags" (amended 2026-12-22, ruling item 11; #1367):
+    // whether a decoded message may be read as an answer to a request of `request_opcode`. False
+    // for a message with bit0 clear, which "is not a response", and for one carrying the request's
+    // own opcode with bit1 set, which is malformed and whose payload is not interpreted. An ERROR
+    // is never refused for LACKING bit1, and the reserved bits are ignored (§3).
+    static bool reads_as_answer(const l3::Header& hdr, uint8_t request_opcode);
     // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:
     // NotBusy (not an ERR_BUSY answer), Untracked (no record for that node id), WithinBudget,
     // Exhausted (this busy completed a budget: one failed transaction), AfterExhaustion (a busy
@@ -511,6 +518,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         // this node with no readable answer between: ONE failed transaction (trunk §7 "Undecodable
         // answers", amended 2026-12-22, #1240).
         UndecodableRun,
+        // A message that DECODES but that protocol-l3 §3.1 does not let the host read as an answer
+        // (reads_as_answer(), #1367). No "valid response" either, so it resets nothing and is
+        // scored as neither. Its own value because trunk §7's undecodable run counts only answers
+        // "from which no L3 message can be read", and one can be read from this.
+        NotAnAnswer,
         Untracked,
         WithinBudget,
         Exhausted,
@@ -750,6 +762,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // The consequence this leaves open — a bridge answering ERR_BUSY for ever keeps a module's
     // count wherever it stood — is docs/OPEN-QUESTIONS.md's unbounded-busy question (2026-09-06
     // "#110 F1b", trunk §10.5, #157) and is not decided here.
+    //
+    // Reads tx_opcode_ for reads_as_answer() (#1367), so it is called only while the transaction it
+    // judges is the one complete_request() is concluding.
     //
     // TOTAL for any bytes (CLAUDE.md rule 7): nothing here indexes a payload by hand, so an
     // arbitrary message decodes to Inconclusive rather than over-reading.

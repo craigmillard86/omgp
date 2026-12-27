@@ -10254,3 +10254,55 @@ transactions ...`.
 **Amends:** the "Accepted cost" sentence of item 3 of the 2026-12-27 "Maintainer rulings on five design
 choices" entry. The rest of item 3 stands. **Supersedes:** none. **Related:** #1356, #1534, #1240,
 #1074, PR #1528, `docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3.
+
+---
+
+## 2026-12-27 — #1367: nothing bounds a node that sends only messages that are not answers
+
+**Context.** `docs/protocol-l3.md` §3.1 (amended 2026-12-22, ruling item 11) says that a message with
+flags bit0 clear "is not a response and is not read as an answer", and that a response carrying the
+request's own opcode with bit1 set is malformed. #1367 applies both rules wherever host-core reads an
+answer. As its acceptance criteria require, such a message resets no `ERR_BUSY` budget and is scored
+as neither a valid response nor a failed transaction. That closes the evasion the issue is about: one
+such message per budget window no longer hides a node that is otherwise always busy.
+
+**The gap.** Trunk §7 does not name this class. Its "Undecodable answers" bullet covers an answer
+"from which no L3 message can be read", and one can be read from these. So a backplane that is
+ENROLLED and from then on sends **nothing but** such messages stays ENROLLED for ever, and no report
+is made. For most shapes this is not new: before #1367 each one was scored a success. It is new for
+one: an `ERR_BUSY` with bit0 clear used to count against the budget, so a node sending only those was
+backed off and went OFFLINE, and now it is not.
+
+**Options:** (a) leave it unbounded. (b) Count these messages in §7's undecodable run, so that
+`link_trunk.suspect_after_failures` of them in a row are one failed transaction. (c) Make each one a
+failed transaction.
+
+**Recommendation:** (b). The host learns as little from such a message as from bytes it cannot read,
+and #1240 already bounds those. (c) would be stricter on a node that did send something than §7 is on
+garbage. (b) amends §7 and reverses #1367's criterion that the two classes stay apart, so it is a
+human's to make. In code it is one arm of `account_busy()`.
+
+**Default taken:** (a), because #1367 asks for it.
+
+**Readings made where the text is silent**, each open to correction in review:
+
+1. A malformed answer is not a "valid response" for §7 either. §3.1 calls it "a failed request". That
+   is not read as one of §7's failed *transactions*, whose list does not include it.
+2. It is no "readable answer" that would end a run of undecodable ones.
+3. An `OP_ERROR` with no body stays in the undecodable class whatever its flags say. Judging the flags
+   first would have let a node leave §7's bound by clearing one bit.
+4. Bit1 on an opcode that is neither the request's own nor `ERROR` is still an answer. §3.1 does not
+   speak of it.
+5. The transaction still *happened* at L2. Its duration is still measured and charged to the budget
+   (spec FR-027), and a backplane's own such message still closes the bracket round a module's
+   silence, exactly as an undecodable one does. `settle_bridged_silence()` is unchanged.
+
+**Claim labels (CLAUDE.md rule 11).** That such a message changes no busy field, charges the tracker
+neither way, recovers nobody and is not the undecodable verdict is **demonstrated by** the `#1367`
+cases in `tests/unit/test_core_busy_budget.cpp`; so is reading 3. That the class is unbounded is **by
+construction** of `account_busy()`, which counts nothing for it; the cases run 9 in a row. Readings 4
+and 5 are **by construction** of the diff and have no case of their own.
+
+**Ruling:** PENDING (human). **Amends:** none. **Supersedes:** none. **Related:** #1367, #1240, #1521,
+#1534, #999, #992, PR #1365, `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1,
+`specs/003-host-core-engine/data-model.md` §3.
