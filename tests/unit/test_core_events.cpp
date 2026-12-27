@@ -3174,3 +3174,58 @@ TEST_CASE("#1431: the yield is bounded — a retry gives way to at most LIMIT_ma
     CHECK(Bk::switches_queued(b.engine()) == 0u);
     CHECK(yielded == static_cast<size_t>(omgp::LIMIT_max_nodes));
 }
+
+TEST_CASE("#1431/FR-020: a retry is not passed over in a floor superframe — non-event work never "
+          "goes ahead of a refused module's switch [events][us4]") {
+    // The yield gives way to an EVENT (ruling 2026-12-26, item 5) and to nothing else. In a
+    // superframe where the FR-020 floor defers the event ring, the event is not going out, so
+    // passing the switch over would hand the slot to an IDENTIFY, a descriptor chunk or a
+    // parameter operation — work no ruling puts ahead of it and FR-011 puts behind it.
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kNeverAnswers = 0x22; // keeps non_event_demand_pending() true for ever
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(kNeverAnswers, kBp, DiscoveryState::Undiscovered);
+    refuse_and_retry(b, kRefused);
+    Bk::queue_drain(b.engine(), kEvent);
+
+    SECTION("the switch goes out and the IDENTIFY does not") {
+        Bk::set_floor_anchor(b.engine(), 5u, 6u);
+        REQUIRE(Bk::floor_defers(b.engine()));
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u); // the retry reached the wire
+        CHECK(Bk::event_queued(b.engine()) == 1u);    // deferred by the floor, keeps its place
+        CHECK(Bk::node(b.engine(), kNeverAnswers).discovery == DiscoveryState::Undiscovered);
+    }
+    SECTION("so the wait is bounded in SUPERFRAMES too, with the floor engaged") {
+        // A steady honest event source — one fresh event per superframe — plus a module that never
+        // answers IDENTIFY, which is the worst case for the retry: every second superframe is a
+        // floor superframe. Each superframe either drains the event (the yield) or, being a floor
+        // superframe, issues the retry, so the retry waits for the one drain and no more.
+        uint32_t anchor = 0; // the superframe an event was last drained in, as the engine tracks it
+        uint32_t sf = 1;
+        size_t waited = 0;
+        for (; sf <= 2u * omgp::LIMIT_max_nodes; ++sf) {
+            Bk::node(b.engine(), kEvent).event_drain_pending = false;
+            if (Bk::event_queued(b.engine()) == 0u) {
+                Bk::queue_drain(b.engine(), kEvent);
+            }
+            Bk::set_floor_anchor(b.engine(), anchor, sf);
+            const size_t events_before = Bk::event_queued(b.engine());
+            REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+            if (Bk::switches_queued(b.engine()) == 0u) {
+                break; // the retry reached the wire
+            }
+            if (Bk::event_queued(b.engine()) < events_before) {
+                anchor = sf; // an event went out: the next superframe is a floor superframe
+            }
+            ++waited;
+            b.finish_transaction();
+        }
+        INFO("the retry waited " << waited << " superframes");
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(waited <= 2u);
+    }
+}
