@@ -10067,8 +10067,8 @@ queued at the refusal, and one for each other module. Each interaction, and what
 | another module is released and enrolled again | it may go past once more each time, so the count grows with the enrolments | by construction (the record is reset); no test |
 | several retries queued at once | yes, for each of them | the combinations case, up to 3; by construction beyond that |
 
-"The combinations case" is `#1431: the bound on every retry's wait ...`: 2304 combinations of the rows
-above except the two on enrolment. A bus fault stops all demand items, so it stops the retry too.
+"The combinations case" is `#1431: the bound on every retry's wait ...`, three cases that together walk
+2304 combinations of the rows above except the two on enrolment. A bus fault stops all demand items, so it stops the retry too.
 
 **The refill stays bounded.** Before the change, two modules that answer every switch `ERR_BUSY`, each
 retried at once, left a pending event with no GET_EVENT in 64 superframes. An event that arrives
