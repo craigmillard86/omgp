@@ -1429,14 +1429,14 @@ TEST_CASE("FR-028/SC-007: a backplane that answers honestly just before each run
         over_polls += over ? 1u : 0u;
         over_after_demotion += over && first_demoted_at != 0u ? 1u : 0u;
 
-        // Poll by poll, against the test's own model: demoted exactly when this charge is over
-        // share and is at least the threshold-th such in the window. It pins three things at once:
-        // the window (the old consecutive rule demotes nowhere here); that the history SURVIVES a
-        // clear (zeroing it there delays each re-demotion from the next overrun to the third); and
-        // the clear as built, one honest answer, so a later ruling that makes the clear windowed
-        // too fails here rather than passing silently.
+        // Poll by poll, against the test's own model: demoted exactly while the window holds at
+        // least the threshold's overruns, whichever way this charge went. It pins three things at
+        // once: the window (the old consecutive rule demotes nowhere here); that an honest charge
+        // does not zero the history (the window would never collect the threshold); and the clear,
+        // windowed too as ruled 2026-12-26 (OPEN-QUESTIONS, "Maintainer rulings on eight open
+        // design choices", item 3), so an honest answer inside a dense window clears nothing.
         INFO("charge " << charges.size() << (over ? " over" : " inside") << " share, run " << run);
-        CHECK(b.demoted == (over && over_in_last(charges, kWindow) >= kThreshold));
+        CHECK(b.demoted == (over_in_last(charges, kWindow) >= kThreshold));
         CHECK(b.consecutive_overrun_superframes == run);
         if (b.demoted && first_demoted_at == 0u) {
             first_demoted_at = rig.transcript().last_superframe();
@@ -1458,7 +1458,8 @@ TEST_CASE("FR-028/SC-007: a backplane that answers honestly just before each run
                   << " of " << rig.transcript().last_superframe() - from << ", max consecutive "
                   << max_run << ", Demoted " << demotions << ", DemotionCleared " << clears
                   << ", oscillating after superframe " << from << ", first demoted in "
-                  << first_demoted_at << " (0 = never)");
+                  << first_demoted_at << " (0 = never), still demoted at the end: "
+                  << Bk::backplane(rig.engine(), bp).demoted);
     // Genuinely oscillating, and genuinely expensive: the old rule would never have fired.
     CHECK(max_run < kThreshold);
     CHECK(worst > share);
@@ -1466,13 +1467,14 @@ TEST_CASE("FR-028/SC-007: a backplane that answers honestly just before each run
     // SC-007's bounded number: the fourth poll, on alternate superframes (trunk §6).
     REQUIRE(first_demoted_at != 0u);
     CHECK(first_demoted_at - from <= 8u);
-    REQUIRE(demotions >= 1u);
+    REQUIRE(demotions == 1u); // reported once, not once per oscillation
     const LifecycleEvent* reported = rig.recorder().first(LifecycleKind::Demoted);
     CHECK(reported->node_id == bp);
     CHECK(reported->demoted_is_backplane == true);
-    // What remains under the one-sample clear: it is demoted repeatedly rather than kept demoted,
-    // and it goes on overrunning. Present behaviour, asserted so a ruling that changes it is seen.
-    CHECK(clears >= 1u);
+    // It goes on overrunning, so the demotion stands: this density never leaves fewer than the
+    // threshold in the window, and nothing is reported as recovered (item 3, as above).
+    CHECK(clears == 0u);
+    CHECK(Bk::backplane(rig.engine(), bp).demoted == true);
     CHECK(over_after_demotion > 0u);
 }
 
@@ -1541,6 +1543,98 @@ TEST_CASE("FR-028: a standing overrun stays demoted, and is reported once, past 
     rig.engine().drain_callbacks(256);
     CHECK(backplane_demotions(rig.recorder()) == 1u);
     CHECK(rig.recorder().count(LifecycleKind::DemotionCleared) == 0u);
+}
+
+TEST_CASE("FR-028: a target recovering from a standing overrun is held for three honest charges, "
+          "and only charges count [scheduler][us2]") {
+    // The accepted cost of the windowed clear (OPEN-QUESTIONS 2026-12-26, "Maintainer rulings on
+    // eight open design choices", item 3): fewer than three of the last five charges must be over
+    // share, so a window full of overruns needs three honest answers and not one.
+    Rig rig;
+    bring_up_rig(rig);
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    REQUIRE_FALSE(next_status_charge(rig, bp));
+    rig.engine().drain_callbacks(256);
+    rig.recorder().lifecycle.clear();
+
+    rig.make_expensive(bp);
+    for (int k = 0; k < 5; ++k) { // the whole window, so the overrun is a standing one
+        REQUIRE(next_status_charge(rig, bp));
+    }
+    REQUIRE(Bk::backplane(rig.engine(), bp).demoted == true);
+
+    rig.make_honest(bp);
+    const uint32_t from = rig.transcript().last_superframe();
+    for (unsigned honest = 1; honest <= 3u; ++honest) {
+        REQUIRE_FALSE(next_status_charge(rig, bp));
+        INFO("honest charge " << honest << ", " << rig.transcript().last_superframe() - from
+                              << " superframes after the overrun ended");
+        CHECK(Bk::backplane(rig.engine(), bp).demoted == (honest < 3u));
+        CHECK(Bk::backplane(rig.engine(), bp).consecutive_overrun_superframes == 0u);
+
+        // Charges, not time: this backplane's next poll is a BP_SLOT_MAP (trunk §6), which is not
+        // charged, so that superframe moves neither the window nor the demotion.
+        const uint8_t history = Bk::backplane(rig.engine(), bp).overrun_history;
+        const std::vector<TranscriptEntry>& lines = rig.transcript().lines;
+        size_t i = lines.size();
+        rig.run_until(
+            [&] {
+                while (i < lines.size() && !(is_status_poll(lines[i].opcode) &&
+                                             lines[i].dst == bp && lines[i].node_id == bp)) {
+                    ++i;
+                }
+                return i + 1u < lines.size(); // answered: the transaction after it is out
+            },
+            6u);
+        REQUIRE(lines[i].opcode == omgp::OP_BP_SLOT_MAP);
+        CHECK(Bk::backplane(rig.engine(), bp).overrun_history == history);
+        CHECK(Bk::backplane(rig.engine(), bp).demoted == (honest < 3u));
+    }
+
+    rig.engine().drain_callbacks(256);
+    CHECK(backplane_demotions(rig.recorder()) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::DemotionCleared) == 1u);
+    const LifecycleEvent* cleared = rig.recorder().first(LifecycleKind::DemotionCleared);
+    REQUIRE(cleared != nullptr);
+    CHECK(cleared->node_id == bp);
+    CHECK(cleared->demoted_is_backplane == true);
+}
+
+TEST_CASE("FR-028: a clear leaves the window as it was, so the next overrun can demote again "
+          "[scheduler][us2]") {
+    // The clear reads the history and never resets it (data-model.md §9). Seen only when the
+    // charge after a clear is over share while two older overruns are still in the window: with a
+    // reset that charge would be the first of three instead of the third.
+    Rig rig;
+    bring_up_rig(rig);
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    for (int k = 0; k < 5; ++k) {
+        REQUIRE_FALSE(next_status_charge(rig, bp));
+    }
+    rig.engine().drain_callbacks(256);
+    rig.recorder().lifecycle.clear();
+
+    struct Charge {
+        bool over;
+        bool demoted; // after it
+    };
+    const Charge charges[] = {{true, false}, {true, false},  {true, true},
+                              {false, true}, {false, true},  {true, true},
+                              {true, true},  {false, false}, {true, true}};
+    size_t n = 0;
+    for (const Charge& c : charges) {
+        if (c.over) {
+            rig.make_expensive(bp);
+        } else {
+            rig.make_honest(bp);
+        }
+        REQUIRE(next_status_charge(rig, bp) == c.over);
+        INFO("charge " << ++n);
+        CHECK(Bk::backplane(rig.engine(), bp).demoted == c.demoted);
+    }
+    rig.engine().drain_callbacks(256);
+    CHECK(backplane_demotions(rig.recorder()) == 2u);
+    CHECK(rig.recorder().count(LifecycleKind::DemotionCleared) == 1u);
 }
 
 TEST_CASE("FR-028: the descriptor-chunk ring is deprioritised the same way as the other two "
@@ -1894,14 +1988,27 @@ TEST_CASE("FR-028: a node's overrun counter advances once per CHARGED TRANSACTIO
         CHECK(Bk::node(rig.engine(), victim).demoted == true);
     }
 
-    SECTION("one charged transaction back inside the share clears it") {
-        // The counterpart: the clear is driven by a charged transaction too, not by time.
+    SECTION("three charged transactions back inside the share clear it, and not one or two") {
+        // The counterpart: the clear is driven by charged transactions too, not by time, and it is
+        // windowed (OPEN-QUESTIONS 2026-12-26, "Maintainer rulings on eight open design choices",
+        // item 3, which names this section): fewer than three of the last five over share.
         rig.make_honest(victim_bp);
         rig.engine().drain_callbacks(256);
         rig.recorder().lifecycle.clear();
-        REQUIRE(rig.engine().set_param(victim, 1, 0, 7) == CoreStatus::Ok);
-        rig.run_until([&] { return !Bk::node(rig.engine(), victim).demoted; }, 40u);
-        CHECK(Bk::node(rig.engine(), victim).consecutive_overrun_superframes == 0u);
+        for (unsigned honest = 1; honest <= 3u; ++honest) {
+            const uint32_t last_charge = Bk::node(rig.engine(), victim).overrun_charged_superframe;
+            REQUIRE(rig.engine().set_param(victim, 1, 0, static_cast<uint16_t>(6u + honest)) ==
+                    CoreStatus::Ok);
+            rig.run_until(
+                [&] {
+                    return Bk::node(rig.engine(), victim).overrun_charged_superframe != last_charge;
+                },
+                20u);
+            rig.run_superframes(4u); // nothing queued for it: time alone changes nothing
+            INFO("after honest charge " << honest);
+            CHECK(Bk::node(rig.engine(), victim).demoted == (honest < 3u));
+            CHECK(Bk::node(rig.engine(), victim).consecutive_overrun_superframes == 0u);
+        }
     }
 }
 
