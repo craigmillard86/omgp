@@ -1742,17 +1742,18 @@ TEST_CASE("#1352/FR-027: a superframe's demand budget is debited the reachable i
 }
 
 TEST_CASE("#1352/R-03: a descriptor chunk for a node still in ReadingDescriptor behind a SUSPECT "
-          "backplane is held too, though the node carries no flag of its own "
+          "or OFFLINE backplane is held too, though the node carries no flag of its own "
           "[scheduler][us2]") {
     // The backplane arm of target_unreachable(): degrade_nodes_behind() marks Discovered modules
     // only, so for a node whose descriptor is still being read the tracker is the only signal. The
     // state is written through the seam because the fixture's modules are already discovered; what
     // it writes is what the cascade leaves for such a node.
+    const HealthState state = GENERATE(HealthState::SUSPECT, HealthState::OFFLINE);
     Rig rig;
-    const Outage o = bring_up_outage(rig, HealthState::SUSPECT);
+    const Outage o = bring_up_outage(rig, state);
     const uint8_t down = o.down[0], up = o.up[0];
     const uint32_t sf = open_next_superframe(rig);
-    REQUIRE(Bk::health(rig.engine()).state(o.bp) == HealthState::SUSPECT);
+    REQUIRE(Bk::health(rig.engine()).state(o.bp) == state);
     Bk::node(rig.engine(), down).discovery = DiscoveryState::ReadingDescriptor;
     Bk::node(rig.engine(), down).suspect_or_worse = false;
     Bk::node(rig.engine(), up).discovery = DiscoveryState::ReadingDescriptor;
