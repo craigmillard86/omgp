@@ -27,6 +27,8 @@
 #include "catch_amalgamated.hpp"
 #include "heap_guard.hpp"
 
+#include <vector>
+
 using omgp::core::ParamRequestId;
 using omgp::core::ParamResult;
 using omgp::core::ParamResultDelivery;
@@ -213,7 +215,7 @@ TEST_CASE("Ring<ParamResultDelivery, LIMIT_max_nodes> is drop-newest at the §8a
 TEST_CASE("Ring::at reads the i-th item from the front, and clamps an out-of-range index "
           "[core][types]") {
     // Added with T029, whose demand drain peeks a ring's head without popping it (FR-005's
-    // carry-over by identity) — the real callers are CoreEngine::rotate_past_demoted(),
+    // carry-over by identity) — the real callers are CoreEngine::rotate_past_deferred(),
     // drain_events() and drain_params(), none of which counts anything. Three things matter
     // and each is asserted: the index is from the FRONT and not from the buffer's base, so a
     // wrapped ring reads correctly; it is read-only, so it cannot reorder a FIFO; and an
@@ -268,5 +270,49 @@ TEST_CASE("Ring::at reads the i-th item from the front, and clamps an out-of-ran
         uint8_t out = 0;
         REQUIRE(ring.pop(out));
         CHECK(out == 10u);
+    }
+}
+
+TEST_CASE("Ring::bring_to_front moves one item to the front and keeps every other in order "
+          "[core][types]") {
+    // #1352: what CoreEngine::rotate_past_deferred() is made of. The items it passes keep their
+    // own relative order, which is what stops an outage reordering one module's writes.
+    omgp::core::Ring<uint8_t, 4> ring;
+    // Wrapped, so an index read from the buffer's base rather than from the front shows.
+    uint8_t out = 0;
+    REQUIRE(ring.push(1u));
+    REQUIRE(ring.push(2u));
+    REQUIRE(ring.push(3u));
+    REQUIRE(ring.pop(out));
+    REQUIRE(ring.pop(out));
+    REQUIRE(ring.pop(out));
+    for (uint8_t i = 0; i < 4u; ++i) {
+        REQUIRE(ring.push(static_cast<uint8_t>(10u + i)));
+    }
+    const auto contents = [&] {
+        std::vector<uint8_t> v;
+        for (size_t i = 0; i < ring.size(); ++i) {
+            v.push_back(ring.at(i));
+        }
+        return v;
+    };
+
+    SECTION("from the middle") {
+        ring.bring_to_front(2);
+        CHECK(contents() == std::vector<uint8_t>{12u, 10u, 11u, 13u});
+    }
+    SECTION("from the back") {
+        ring.bring_to_front(3);
+        CHECK(contents() == std::vector<uint8_t>{13u, 10u, 11u, 12u});
+    }
+    SECTION("the front itself is already there") {
+        ring.bring_to_front(0);
+        CHECK(contents() == std::vector<uint8_t>{10u, 11u, 12u, 13u});
+    }
+    SECTION("an index at or past size() changes nothing") {
+        REQUIRE(ring.pop(out)); // partly filled, so index 3 is out of range but inside storage
+        ring.bring_to_front(3);
+        ring.bring_to_front(400);
+        CHECK(contents() == std::vector<uint8_t>{11u, 12u, 13u});
     }
 }

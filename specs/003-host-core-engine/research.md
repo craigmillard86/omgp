@@ -387,6 +387,55 @@ that arrives after the refusal can go after the retry (**measured**: 1 superfram
 modules, 56 behind 111, with no floor and no demotion). With no retry queued, a module whose switches
 keep settling still goes ahead of every event, as before.
 
+**Amendment (2026-12-27, #1352): demand for an unreachable target is held and rotated past.**
+Maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core
+backlog", item 4. In every one of the four rings, an item whose target is unreachable loses its
+PLACE, exactly as a demoted target's does (FR-028) — never its turn, and it is never dropped. Every
+item for a reachable target goes ahead of it, a demoted one included, and it is served once
+`NodeRecovered` closes the episode. A target is unreachable while either of R-03's two signals says
+so:
+
+- the module's own `suspect_or_worse`, whichever of its own polling or its backplane's cascade set
+  it; or
+- its backplane's `link::HealthTracker` state being SUSPECT or OFFLINE. The cascade marks
+  Discovered modules only, so this is the one signal for a node whose descriptor is still being read.
+
+A ring whose every target is unreachable makes one pass and serves its original head, as FR-028's
+all-demoted ring does. That and the turn below are the only routes back for a module unreachable on
+its own account, which recovers only by answering a module-addressed request (R-03). It is served
+only as a superframe's first demand item, so all four rings together spend at most one trunk §7
+retry window per superframe on unreachable targets. Items passed over keep their order among
+themselves, so two writes to one parameter are never swapped. FR-002's status poll and FR-003's
+enrolment probe are not demand items and are untouched, and FR-010 remains the only drop.
+
+That fallback is asked once per SUPERFRAME and not once per ring (amended 2026-12-27 by the same
+issue, red team PR #1527 round 2, finding 1). The rings are consulted in a fixed order, so a ring
+that answered for itself handed the superframe's slot to whichever all-unreachable ring came first
+and left a reachable module's item in a later ring unserved for the whole outage.
+`CoreEngine::issue_demand()` therefore makes TWO passes over the demand sequence in a superframe
+that has issued nothing: the first holds every unreachable target, so all four rings and the
+recovery sweep are offered the slot for a reachable target; the second runs only if the first
+neither issued nor refused, with the hold released, and the ring order then decides which single
+unreachable item takes the slot. A pass the BUDGET refused is not a superframe with nothing
+reachable to do, so it ends the phase as before. The two discovery passes are not re-run on the
+fallback pass: neither consults the hold, and the recovery sweep changes the node state they read.
+
+The hold does not last for ever for a module unreachable on its own account (maintainer ruling
+2026-12-27, "Let one held-back request through every 10 rounds"; red team PR #1527 round 3, finding
+1). While reachable work never ends the fallback is never reached, and nothing else addresses such a
+module. So once 10 superframes have been counted since the last such turn — trunk §7's own SUSPECT
+cadence — one of its held items takes the superframe's first demand slot, ahead of reachable work
+(`CoreEngine::issue_unreachable_turn()`). Turns go round the modules in node id order and round each
+module's kinds of demand, so with N such modules each has one within 10 x N superframes. A module
+behind a SUSPECT or OFFLINE backplane gets none: the backplane's own polls bring it back. The
+accepted cost is the retry window of a turn whose module is still dead.
+
+The descriptor recovery sweep — which is not a ring, and serves a node left in `ReadingDescriptor`
+with nothing queued at all — holds the same way, per node: it passes over a node whose demand is
+held and serves every other one regardless (red team PR #1527, finding 1). Holding is never applied
+by withholding a pass, because a pass withheld strands the nodes it was the only route for, which is
+User Story 1 AS3's "does not block the discovery of any other slot or backplane".
+
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
 **Context**: the roadmap (`speckit-prompts.md`, F3's own plan line) says "unit tests with

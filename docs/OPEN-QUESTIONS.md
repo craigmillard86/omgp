@@ -10008,6 +10008,165 @@ Question 1 of the 2026-12-26 "#1322: the demotion window's numbers" entry, as de
 
 ---
 
+## 2026-12-27 — #1352: when an all-unreachable ring may serve its head, and what the hold leaves open
+
+**Context:** item 4 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry holds
+demand for an unreachable module and rotates past it "as FR-028 demotion rotates past". #1352's
+enrichment, released by the maintainer, reads that as including FR-028's fallback: a ring whose
+every target is unreachable serves its original head anyway. The policy is recorded at
+`specs/003-host-core-engine/research.md` R-07. Two choices the ruling does not state were needed to
+build it, and one consequence of the fallback is worth a decision.
+
+**Choice 1: the fallback is spent only as a superframe's FIRST demand item.** Applied literally, the
+fallback undoes the hold inside one superframe. The ring `[down, up]` serves `up`, is then `[down]`,
+is then a ring whose every target is unreachable, and serves `down` in the same superframe whenever
+the module's last healthy measurement still fits. #1352's own criteria forbid that. The rule bounds
+unreachable targets to one transaction per superframe across all four rings (by construction:
+`CoreEngine::held_as_unreachable()` is asked in each drain, and `demand_issued_` is one flag).
+
+**Choice 2: items passed over keep their order, which `rotate_past_demoted()` did not ensure.** It
+sent each leading item to the back, so `[down:a, up, down:b]` became `[up, down:b, down:a]`, and two
+writes to one parameter went out in the wrong order. A SET is absolute (CLAUDE.md rule 2), so the
+module kept the older value. FR-028 had this for a demoted target since T029. The function is now
+`rotate_past_deferred()`, which moves the chosen item forward instead, for both reasons. No existing
+case changed.
+
+**Question: should an unreachable module's fallback wait while a DIFFERENT ring holds reachable
+work?** It does not today. The fallback is per ring, as the ruling and #1352 word it, and each drain
+runs in turn, so an event ring holding only an unreachable module's item spends that superframe's
+first demand item before the parameter ring is reached. The case that recurs is a module unreachable
+on its own account behind a healthy backplane that keeps reporting `event_pending`: each poll that
+reports a count queues one more such item. Behind a down backplane it does not recur, because
+nothing reports a count. Each costs up to one retry window, at most one per superframe.
+**Recommendation:** leave it until the module-addressed liveness re-probe deferred on 2026-12-20 is
+ruled on. Deferring the fallback to every other ring would let a steady parameter stream keep such a
+module from ever proving itself live again, and the re-probe is what would remove that cost.
+
+A second effect of the same fallback, stated so that it is not read as a defect: "never dropped"
+means never discarded by the engine. A held operation that reaches the fallback while its module is
+still down is a real transaction, so it fails and is reported as one (`ParamSetFailed`, or a
+`ParamResult` that is not ok).
+
+**Claim labels:** both choices are **demonstrated by** `tests/unit/test_core_scheduler.cpp`,
+`#1352: the unreachable fallback is one item per superframe across the rings ...` and `#1352:
+rotating past an unreachable target reorders neither ...`. The recurring case in the question is
+read from `on_status_block()` and `drain_events()`, not demonstrated by a run.
+
+**Ruling:** PENDING — human, on the question. The two choices are what is built meanwhile.
+**Amends:** none by itself; the R-07 amendment rides with this entry's PR. **Supersedes:** none.
+**Related:** #1352, #1067, #1114, item 4 of the 2026-12-22 f3-core rulings, spec FR-004, FR-005,
+FR-010, FR-028, `research.md` R-03 and R-07.
+
+---
+
+## 2026-12-27 — #1352: the unreachable fallback is asked once per SUPERFRAME, not once per ring
+
+**Context:** the entry immediately above left a question open — "should an unreachable module's
+fallback wait while a DIFFERENT ring holds reachable work?" — recommending that it be left until
+the deferred liveness re-probe is ruled on. Red team on PR #1527 (round 2, finding 1) showed what
+leaving it costs, which that recommendation understated: with the four rings consulted in R-07's
+fixed order and each ring answering the fallback for itself, the FIRST all-unreachable ring takes
+the superframe's demand slot outright, and a reachable module's item in a later ring is not served
+at all — not merely delayed. Measured over 8 consecutive superframes on the benchmark rig: 8
+transactions to a module behind an OFFLINE backplane, 0 to the reachable module beside it.
+
+**Resolution, built in the same PR:** the fallback is now asked once per superframe.
+`CoreEngine::issue_demand()` runs the whole demand sequence TWICE in a superframe that has issued
+nothing. The first pass holds every unreachable target, so all four rings and the descriptor
+recovery sweep are offered the slot for a reachable target first; the second pass runs only if the
+first neither issued nor refused, with the hold released, and R-07's ring order then picks the one
+unreachable item that takes the slot nothing reachable wanted. The bound the entry above states is
+unchanged (at most one unreachable transaction per superframe, from the rings and the sweep alike),
+and the fallback itself is NOT removed: a module unreachable on its own account still has its own
+held item as its only route back (`note_module_outcome()`); it is simply no longer taken ahead of
+another module's reachable work.
+
+The recommendation above — that deferring the fallback to every other ring would let a steady
+parameter stream keep such a module from ever proving itself live again — stands as a RISK, and is
+why the fallback was not instead gated on the module's own arm of `target_unreachable()`. It is
+bounded, not removed: the fallback is deferred only while some ring holds work the engine can
+actually issue, so the module recovers on the first superframe with nothing reachable to serve.
+Whether that bound is tight enough on a busy rig is what the deferred liveness re-probe
+(2026-12-20) decides, and this entry does not pre-empt it.
+
+**Claim labels:** the per-superframe behaviour is **demonstrated by**
+`tests/unit/test_core_scheduler.cpp`, `#1352/FR-004: a ring whose every target is unreachable does
+not take the demand slot a LATER ring's reachable item wants` — four sections (the event ring ahead
+of the parameter ring, the channel ring ahead of all three, eight consecutive superframes, and the
+fallback still being spent once nothing reachable is left), red at `cd2e4a9` and green at
+`512b619`. That the sweep still reaches the fallback per node is **demonstrated by** `issue_demand:
+a chunk HELD for an unreachable target does not withhold the recovery sweep ...` (CONTROL 2). The
+risk above is **assumed**, not measured.
+
+**Ruling:** PENDING — human, as above. This entry records what was built in answer to the red
+team's measurement, which is a defect fix and not a ruling on the question.
+**Amends:** `research.md` R-07's 2026-12-27 amendment, in the same PR. **Supersedes:** the
+"Question: should an unreachable module's fallback wait while a DIFFERENT ring holds reachable
+work?" paragraph of the entry above — the answer built is now "yes, while any ring holds reachable
+work the engine can issue". **Related:** #1352, #1067, PR #1527, spec FR-004, FR-005, FR-020,
+FR-028, `research.md` R-03 and R-07, CLAUDE.md rule 11.
+
+---
+
+## 2026-12-27 — #1352: one held-back request is let through every 10 rounds, whatever else is waiting
+
+**Context:** the two entries above hold demand for an unreachable module until a superframe has
+nothing reachable to send, and leave the resulting wait open as a risk they call "bounded" and
+"assumed". Red team on PR #1527 (round 3, finding 1) measured it: with one endless, honest event
+backlog on another module, a module whose bridge answered every request had 0 transactions in 200
+superframes and `NodeRecovered` was never reported. The wait had no bound. The same rig without the
+backlog recovered the module.
+
+**Ruling:** human, 2026-12-27 (accepted by the maintainer in session, in the wording of the
+maintainer's local agent session): "Let one held-back request through every 10 rounds. The spec
+already polls failing backplanes at that rate (trunk §7: a SUSPECT node is polled once per 10
+superframes). Accepted cost: if the module is still dead, that round loses some time waiting for it."
+
+**What was built:** `CoreEngine::issue_unreachable_turn()`, asked before the two passes. When 10
+superframes have been counted since the last such turn, one held item takes the superframe's first
+demand slot though reachable work is waiting. The two passes, and the fallback when nothing
+reachable has work, are unchanged. The number is `link::kSuspectPollPeriod_us / TRUNK_T_poll_us`,
+link/'s own symbol for trunk §7's cadence; no protocol value was added.
+
+Choices the ruling does not state, each the smallest found:
+
+1. **Only a module unreachable on its OWN account gets turns.** One behind a SUSPECT or OFFLINE
+   backplane does not: that backplane's own polls bring it back (R-03), and a turn would be a retry
+   window spent for nothing.
+2. **Turns go round the modules in node id order, then round each module's kinds of demand** (channel
+   switch; event; descriptor read or parameter operation), so neither a module nor a ring keeps them.
+   A module's own items in one ring keep their order.
+3. **A fallback transaction does not postpone the next turn.** The fallback serves the first ring's
+   head, so counting it would let one module's recurring events use up another module's turns.
+4. **The count runs while such a module exists, with or without demand queued.** Demand that arrives
+   after a long wait may therefore be served at once. Turns are never closer than 10 superframes.
+5. **In a turn, a descriptor read whose last chunk failed is resumed too.** Otherwise one failed turn
+   would end that module's turns.
+
+**Claim labels:** that turns are at least 10 superframes apart, that a turn not taken stays due, that
+a wrap of the superframe counter cannot reach the count, and that at most one unreachable target is
+served per superframe are **by construction** (one saturating counter, restarted only by an issued
+turn, taken only as a superframe's first demand item). That such a module is served and recovers
+under an endless event backlog is **demonstrated by** `#1352: an endless honest event backlog on
+another module does not hold an unreachable module off the trunk for ever`. The bound for N such
+modules with demand queued, a turn each within 10 x N superframes and each kind within 30 x N, is
+**demonstrated by** `#1352: several unreachable modules take turns ...` for N = 3; for other N it is
+argued from the two cursors, not measured. It counts superframes that open while the module's
+backplane is up, and no turn is taken during a bus fault (trunk §7). That a turn delays reachable
+events or parameter writes by at most one more superframe under FR-020's floor is **demonstrated by**
+`#1352/FR-020: turns leave the event floor its alternation ...` for one mix of traffic.
+
+**Not covered:** a module still owed IDENTIFY has no held demand and gets no turn; its place behind
+the rings is unchanged. The time one failed turn costs was not measured.
+
+**Amends:** `research.md` R-07's 2026-12-27 amendment, in the same PR. **Supersedes:** the open
+question of the two 2026-12-27 #1352 entries above, whose PENDING rulings this answers, and the
+second one's statement that the wait is bounded. **Related:** #1352, #1067, PR #1527, the liveness
+re-probe deferred on 2026-12-20 (still deferred; this does not decide it), spec FR-004, FR-005,
+FR-020, `research.md` R-03 and R-07, trunk §7.
+
+---
+
 ## 2026-12-27 — #1431: the yield after a refused channel switch, as applied
 
 **Context:** item 5 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry says
