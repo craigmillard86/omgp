@@ -2124,16 +2124,45 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
     }
     if (!reads_as_answer(hdr, tx_opcode_)) {
         // protocol-l3 §3.1 (ruling item 11, #1367): not an answer, so not the "valid response"
-        // trunk §7 keys every recovery on. No busy field is touched: one such message per budget
-        // window would otherwise reset the count, the interval and `exhausted`, and make §7's
+        // trunk §7 keys every recovery on. No count, interval, back-off or `exhausted` flag is
+        // touched: one such message per budget window would otherwise reset them and make §7's
         // persistent-busy bound unreachable — the evasion closed above for unreadable frames, one
         // flag bit lower. Demonstrated by `#1367 ...: budget-1 busies and one ERROR without the
         // response flag, repeated, still reach SUSPECT ...`.
         //
-        // `undecodable_run` is left alone too: this message is not in that class, and is no
-        // "readable answer" that would end a run of it. Tested AFTER the undecodable arm, so an
-        // OP_ERROR with no body stays in §7's bounded class whatever its flags say.
-        return BusyVerdict::NotAnAnswer;
+        // It IS counted in §7's run, with the undecodable class (red team BLOCKING-01/02 on PR
+        // #1538). §3.1 forbids reading this message as an answer, so the host learns from it
+        // exactly what it learns from bytes no message can be read from — and §7 "Undecodable
+        // answers" (amended 2026-12-22, #1240) already rules what that is worth:
+        // TRUNK_suspect_after_failures in a row are ONE failed transaction, any valid answer
+        // restarts the run. Without this nothing bounded a node that sends nothing else, and an
+        // ERR_BUSY with bit0 clear — counted against the budget before #1367 — would have lost the
+        // bound it had. §3.1's malformed rule ("the host treats it as a failed request") is
+        // honoured here in the only currency these eight sites have; the parameter path keeps its
+        // own, application-visible one (param_failure(kParamFailureNoErrorCode)).
+        //
+        // §7 names a narrower class than this one, so the extension is recorded for ruling in
+        // docs/OPEN-QUESTIONS.md (2026-12-27, #1367). It can only ever charge a node that broke
+        // §3.1: every conforming answer carries bit0.
+        //
+        // ONE run for both classes, deliberately: two counters would let a node alternate the two
+        // shapes and complete neither. Demonstrated by `#1367 ...: alternating an undecodable
+        // answer with one that is not an answer is bounded ...`.
+        //
+        // Tested AFTER the undecodable arm, so an OP_ERROR with no body stays in that class
+        // whatever its flags say.
+        if (s == nullptr) {
+            // No record to count a run in. Still charged neither way — NOT the undecodable arm's
+            // Untracked, which complete_request() credits as an answer: a message that is not a
+            // response must not ENROL an address. Demonstrated by `#1367 ...: it recovers neither
+            // a SUSPECT nor an OFFLINE node and enrols nobody`.
+            return BusyVerdict::NotAnAnswer;
+        }
+        if (++s->undecodable_run < TRUNK_suspect_after_failures) {
+            return BusyVerdict::NotAnAnswer;
+        }
+        s->undecodable_run = 0;
+        return BusyVerdict::NotAnAnswerRun;
     }
     if (s == nullptr) {
         return is_busy ? BusyVerdict::Untracked : BusyVerdict::NotBusy;
@@ -2297,16 +2326,23 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // fails if `undecodable` below is conditioned on own_behalf. A healthy bridge in front of a
     // garbling module loses nothing: its own polls are readable and score it.
     //
-    // A message protocol-l3 §3.1 does not let the host read as an answer (#1367) is reported as
-    // neither, bridged or not, for the same reason. Nothing bounds a node that sends nothing else:
-    // §7 does not name the class (docs/OPEN-QUESTIONS.md 2026-12-27, #1367, ruling pending).
+    // A message protocol-l3 §3.1 does not let the host read as an answer (#1367) is reported the
+    // same way, bridged or not, and counts in the same run: the host read no answer out of it, so
+    // it is no more evidence than bytes it could not read at all, and a node that sends nothing
+    // else reaches SUSPECT and OFFLINE like a garbling or a silent one (red team BLOCKING-01/02 on
+    // PR #1538; the extension of §7's class is recorded in docs/OPEN-QUESTIONS.md 2026-12-27,
+    // #1367, ruling pending).
     const bool own_behalf = tx_node_ == tx_addr_;
-    const bool undecodable =
-        busy == BusyVerdict::Undecodable || busy == BusyVerdict::UndecodableRun;
-    if (own_behalf && (busy == BusyVerdict::Exhausted || busy == BusyVerdict::UndecodableRun)) {
+    // Neither a valid response nor, by itself, a failed transaction (§7).
+    const bool no_answer_read =
+        busy == BusyVerdict::Undecodable || busy == BusyVerdict::UndecodableRun ||
+        busy == BusyVerdict::NotAnAnswer || busy == BusyVerdict::NotAnAnswerRun;
+    // The answer that completed a run of them: ONE failed transaction (§7).
+    const bool completed_run =
+        busy == BusyVerdict::UndecodableRun || busy == BusyVerdict::NotAnAnswerRun;
+    if (own_behalf && (busy == BusyVerdict::Exhausted || completed_run)) {
         health_.on_result(tx_addr_, false, now_us);
-    } else if (!undecodable && busy != BusyVerdict::NotAnAnswer &&
-               !(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
+    } else if (!no_answer_read && !(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
         health_.on_result(tx_addr_, answered, now_us);
     }
 

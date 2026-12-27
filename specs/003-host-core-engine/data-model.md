@@ -165,12 +165,16 @@ says about the module is unchanged (`Inconclusive`).
 
 A message that decodes but **is not an answer** (amended 2026-12-27, #1367; protocol-l3 §3.1
 "Response and error flags", ruling 2026-12-22 item 11) is a third class: one with flags bit0 clear,
-or one carrying the request's own opcode with bit1 set. It is not a valid answer, so it changes no
-field of `BusyState`, `undecodable_run` included, and it is scored as neither a valid response nor a
-failed transaction, bridged or not. `account_busy()` gives it its own verdict (`NotAnAnswer`), since
-§7's run counts only answers no L3 message can be read from. An `OP_ERROR` with no body is
-undecodable whatever its flags say. Nothing bounds a node that sends nothing else
-(docs/OPEN-QUESTIONS.md 2026-12-27, #1367).
+or one carrying the request's own opcode with bit1 set. It is not a valid answer, so it resets no
+busy count, ends no back-off and clears no exhaustion, and by itself it is scored as neither a valid
+response nor a failed transaction, bridged or not. `account_busy()` gives it its own verdict
+(`NotAnAnswer`), since §7's run counts only answers no L3 message can be read from — but it advances
+that same run (`undecodable_run`), because no answer was read out of either class:
+`TRUNK_suspect_after_failures` of them in a row, of either class and in any order, are **one** failed
+transaction (`NotAnAnswerRun`), so a node that sends nothing but these reaches SUSPECT and then
+OFFLINE like a garbling one. One run for both, since two could be alternated for ever. An `OP_ERROR`
+with no body is undecodable whatever its flags say. §7 names the narrower class, so the extension
+awaits a ruling (docs/OPEN-QUESTIONS.md 2026-12-27, #1367).
 
 Narrower than "the codecs accept it", deliberately (red team round 2; the second 2026-12-21 entry).
 `l3::decode_error_resp()` is closed over the generated `ERROR_CODES` table and caps the detail at

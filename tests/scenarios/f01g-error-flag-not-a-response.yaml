@@ -12,10 +12,14 @@
 # everything except every 8th answer (one per link_trunk.busy_budget window), which is a well-formed
 # OP_ERROR with flags = 0x02: error set, response clear. §3.1 says that message "is not a response
 # and is not read as an answer", so it is no trunk §7 "valid response": the busy counts, the back-off
-# and the exhausted flag survive it, and it is scored as neither a valid response nor a failed
-# transaction. bp1 is therefore backed off and reported once, reaches SUSPECT at its third
-# exhaustion, and OFFLINE TRUNK_offline_after_suspect_ms (1 s) later. Before #1367 each such message
-# wiped the whole budget: no back-off, no report, ENROLLED for ever.
+# and the exhausted flag survive it. One alone is no failed transaction either, and the ERR_BUSY
+# answers either side of it restart §7's run, so here the busy budget is what bounds bp1: it is backed
+# off and reported once, reaches SUSPECT at its third exhaustion, and goes OFFLINE
+# TRUNK_offline_after_suspect_ms (1 s) later. Before #1367 each such message wiped the whole budget:
+# no back-off, no report, ENROLLED for ever. A node that sends NOTHING BUT these is bounded instead by
+# §7's run of answers no answer could be read from, which they join — not exercised by this scenario;
+# `#1367 ...: a node answering nothing but messages that are not answers reaches SUSPECT on its 9th
+# ...` in tests/unit/test_core_busy_budget.cpp is what pins that.
 name: f01g-error-flag-not-a-response
 requirement: "#1367 (protocol-l3 §3.1 response and error flags; trunk §7 ERR_BUSY budget)"
 
