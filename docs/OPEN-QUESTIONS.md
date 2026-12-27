@@ -9954,6 +9954,7 @@ demonstrated by a run recorded here.
 PENDING ruling of the 2026-12-27 "A `PARAM_ENUM` on a `PARAM` of UNALLOCATED kind" entry; the "Not
 covered" paragraph of the #1240 entry that PR #1523 adds, as far as it leaves a module's run without
 a ruling. Item 5 answers the question about a quiet node in the #1520 entry that PR #1526 adds,
-and rules out option (b), an aging rule, of the 2026-10-08 "T028 (#699)" entry.
+and rules out the aging rule in option (b) of the 2026-10-08 "T028 (#699): a node's demotion
+counter counts charged TRANSACTIONS" entry.
 **Related:** #699, #1240, #1259, PRs #1523, #1524, #1526, #1528 and #1529,
 `docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3 and §4.2.
