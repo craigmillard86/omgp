@@ -1117,6 +1117,65 @@ TEST_CASE("AS3: a backplane that goes silent at the trunk level holds up no othe
     REQUIRE(!rig.engine().backplane_enrolled(0x03));
 }
 
+// --- #1341: an unknown module type is an ANSWER, not a silence ----------------------------------
+
+TEST_CASE("#1341: a node whose IDENTIFY answer carries a module_type this build does not know "
+          "leaves Identifying on that answer and is discovered [discovery][us1]") {
+    // protocol-l3 §4.2 "Unallocated enum codes" (maintainer ruling 2026-12-22,
+    // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 16): "The IDENTIFY
+    // response stays readable". An answer that does not decode leaves the node Identifying,
+    // retried for ever (AS3 above) — right for a module that says nothing, wrong for this one.
+    constexpr uint8_t kFutureType = 0x7F;
+    for (uint8_t code : omgp::MODULE_TYPE_CODES) {
+        REQUIRE(code != kFutureType);
+    }
+    const Descriptor desc = make_descriptor(0x7F01, 1, 1, kFutureType, 2u * kDescChunkMax);
+    Rig rig;
+    rig.install(BackplaneScript{0x01, 1, 0b1u, kFutureType, &desc, false, false});
+    rig.run_to_superframe(kConvergeSuperframes, byte_us());
+
+    const uint8_t id = omgp::ADDR_module_min;
+    REQUIRE(rig.engine().discovery_state(id) == DiscoveryState::Discovered);
+    // Recorded verbatim, not mapped to a known class.
+    REQUIRE(omgp::core::CoreEngineTestSeam::node(rig.engine(), id).module_type == kFutureType);
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, id) == 1u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_READ_DESC, id) == 2u);
+
+    // Not re-IDENTIFYed on later superframes, and reported once.
+    rig.run_to_superframe(rig.transcript().last_superframe() + kSettleSuperframes, byte_us());
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, id) == 1u);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 0u);
+}
+
+TEST_CASE("#1341: an unknown module_type is still a component of the descriptor cache key "
+          "[discovery][us1]") {
+    // spec FR-008. Two modules serving the SAME bytes (so the same desc_len and desc_crc), whose
+    // IDENTIFY answers differ in module_type alone, do not share an entry: each reads its own.
+    constexpr uint8_t kFutureType = 0x7F;
+    const Descriptor desc = make_descriptor(0x7F02, 1, 1, kFutureType, 2u * kDescChunkMax);
+    const uint16_t len = static_cast<uint16_t>(desc.bytes.size());
+    for (uint8_t other : {omgp::MODULE_TYPE_CODES[0], uint8_t{0x80}, kFutureType}) {
+        INFO("the other module's type " << static_cast<int>(other));
+        Rig rig;
+        rig.install(BackplaneScript{0x01, 1, 0b1u, kFutureType, &desc, false, false});
+        rig.install(BackplaneScript{0x02, 1, 0b1u, other, &desc, false, false});
+        rig.run_to_superframe(kConvergeSuperframes, byte_us());
+        REQUIRE(rig.discovered_count() == 2u);
+
+        using Seam = omgp::core::CoreEngineTestSeam;
+        const auto* a = Seam::find(rig.engine(), kFutureType, len, desc.crc);
+        const auto* b = Seam::find(rig.engine(), other, len, desc.crc);
+        REQUIRE(a != nullptr);
+        REQUIRE(b != nullptr);
+        // The third value is the control: with the types equal, one entry and one read serve both.
+        const bool same_key = other == kFutureType;
+        REQUIRE((a == b) == same_key);
+        REQUIRE(rig.transcript().count(omgp::OP_READ_DESC) == (same_key ? 2u : 4u));
+    }
+}
+
 // --- AS4: a backplane attached after cold boot --------------------------------------------------
 
 TEST_CASE("AS4: a backplane attached after cold boot is enrolled within 15 superframes and its "

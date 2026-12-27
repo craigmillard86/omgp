@@ -177,10 +177,13 @@ def test_malformed_fixed_length_records():
 
 
 def test_value_ranges():
-    with raises("OutOfRange"):
-        D.parse_descriptor(MIN.replace(MODULE_TYPE, tlv(G.TLV_MODULE_TYPE, b"\x63"), 1))
-    with raises("OutOfRange"):
-        D.parse_descriptor(MIN.replace(PARAM1, tlv(G.TLV_PARAM, bytes([1, 0xFF, 6]) + b"\x00\x08G"), 1))
+    # INVERTED by #1341 (these two asserted OutOfRange): protocol-l3 §4.2 "Unallocated enum codes".
+    # Maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core
+    # backlog", item 16.
+    recs = D.parse_descriptor(MIN.replace(MODULE_TYPE, tlv(G.TLV_MODULE_TYPE, b"\x63"), 1))
+    assert recs[1] == D.ModuleTypeRec(0x63)
+    recs = D.parse_descriptor(MIN.replace(PARAM1, tlv(G.TLV_PARAM, bytes([1, 0xFF, 6]) + b"\x00\x08G"), 1))
+    assert recs[7] == D.ParamRec(1, 0xFF, 6, 2048, "G")
     with raises("OutOfRange"):
         D.parse_descriptor(MIN.replace(PARAM1, tlv(G.TLV_PARAM, bytes([1, 0xFF, 0]) + b"\x00\x10G"), 1))  # 4096
     with raises("OutOfRange"):
@@ -189,8 +192,38 @@ def test_value_ranges():
         D.parse_descriptor(MIN + tlv(G.TLV_POWER_TUBE, bytes.fromhex("00 02 04 5802 BC02 FA00 0C 14")))
     with raises("OutOfRange"):
         D.parse_descriptor(MIN + tlv(G.TLV_POWER_TUBE, bytes.fromhex("05 02 04 5802 BC02 FA00 0C 14")))
-    with raises("OutOfRange"):
+    # Re-pointed by #1341 (this asserted OutOfRange): the unknown type encodes, so what is wrong
+    # with this list is now the records it lacks.
+    with raises("MissingRequired"):
         D.build_descriptor([D.ProtocolRec(1, 0), D.ModuleTypeRec(0x63)])
+
+
+def test_unallocated_enum_codes_round_trip_and_other_checks_still_apply():
+    """#1341, protocol-l3 §4.2 "Unallocated enum codes" -- mirrors test_l3_descriptor.cpp's
+    #1341 cases, on both the parse and the build side."""
+    recs = D.parse_descriptor(MIN)
+    built = D.build_descriptor([recs[0], D.ModuleTypeRec(0x63)] + recs[2:])
+    assert D.parse_descriptor(built)[1] == D.ModuleTypeRec(0x63)
+    for code in range(256):
+        mt, param = D.ModuleTypeRec(code), D.ParamRec(1, 0xFF, code, 4095, "G")
+        blob = (MIN.replace(MODULE_TYPE, tlv(G.TLV_MODULE_TYPE, bytes([code])), 1)
+                .replace(PARAM1, tlv(G.TLV_PARAM, bytes([1, 0xFF, code]) + b"\xff\x0fG"), 1))
+        got = D.parse_descriptor(blob)
+        assert got[1] == mt and got[7] == param
+        assert D.build_descriptor(recs[:1] + [mt] + recs[2:7] + [param] + recs[8:]) == blob
+    for rec in (D.ModuleTypeRec(256), D.ParamRec(1, 0xFF, 256, 0, "G")):  # wider than the field
+        with raises("OutOfRange"):
+            D.encode_value(rec)
+    with raises("MalformedRecord"):
+        D.decode_value(G.TLV_MODULE_TYPE, b"\x7f\x00")
+    with raises("MalformedRecord"):
+        D.decode_value(G.TLV_PARAM, b"\x01\xff\x40\x00")
+    with raises("InvalidUtf8"):
+        D.decode_value(G.TLV_PARAM, b"\x01\xff\x40\x00\x00\xff\xfe")
+    with raises("OutOfRange"):
+        D.decode_value(G.TLV_PARAM, b"\x01\xff\x40\x00\x10")  # default 4096
+    with raises("OutOfRange"):
+        D.encode_value(D.ParamRec(1, 0xFF, 0x40, 4096, "G"))
 
 
 @pytest.mark.parametrize("limit_name,at_max,over_max", [

@@ -636,11 +636,12 @@ omgp::l3::StatusBlock ready() {
 
 // One backplane, one slot, occupied (or not), answering IDENTIFY for `d`, every READ_DESC from
 // `d`, and parameter operations successfully (so an honest module's SET_PARAM completes).
-std::vector<L3Step> slot_script(uint32_t occupied, const Served& d) {
+std::vector<L3Step> slot_script(uint32_t occupied, const Served& d,
+                                uint8_t module_type = omgp::MODULE_TYPE_CODES[0]) {
     omgp::l3::IdentifyResp r{};
     r.major = 1;
     r.minor = 0;
-    r.module_type = omgp::MODULE_TYPE_CODES[0];
+    r.module_type = module_type;
     r.desc_len = static_cast<uint16_t>(d.bytes.size());
     r.desc_crc = d.crc;
     std::vector<L3Step> s;
@@ -1121,6 +1122,133 @@ TEST_CASE("#1259: a module whose PARAM_ENUM labels a non-ENUM param is rejected 
     CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
           AdmissionStatus::ParamEnumNotEnum);
     CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+}
+
+// =================================================================================================
+// #1341 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core
+// backlog", item 16; protocol-l3 §4.2 "Unallocated enum codes"): a MODULE_TYPE or PARAM.kind this
+// build does not know is not a fault. Every other admission check still applies.
+// =================================================================================================
+
+namespace {
+
+constexpr uint8_t kFutureModuleType = 0x7F; // in neither MODULE_TYPE_CODES...
+constexpr uint8_t kFutureKind = 0x40;       // ...nor PARAM_KIND_CODES (asserted below)
+
+// required_base() with MODULE_TYPE = kFutureModuleType, then `tail`. serialise(), not blob_of(), so
+// that the validator's verdict is an assertion of the case rather than a premise of the helper.
+std::vector<uint8_t> future_blob(const std::vector<Rec>& tail) {
+    std::vector<Rec> all = required_base();
+    for (Rec& r : all) {
+        if (r.type == omgp::TLV_MODULE_TYPE) {
+            r.value = {kFutureModuleType};
+        }
+    }
+    all.insert(all.end(), tail.begin(), tail.end());
+    return serialise(all);
+}
+
+omgp::l3::Status validate(const std::vector<uint8_t>& b) {
+    omgp::l3::DescriptorReport report{};
+    return omgp::l3::validate_descriptor(b.data(), b.size(), report);
+}
+
+} // namespace
+
+TEST_CASE("#1341: a descriptor of unknown MODULE_TYPE carrying a PARAM of unknown kind is "
+          "admitted, cached and Discovered, with no rejection reported") {
+    // Premise: neither code is one this build knows. If the YAML ever allocates one, this case
+    // stops testing what it says, and says so here.
+    for (uint8_t code : omgp::MODULE_TYPE_CODES) {
+        REQUIRE(code != kFutureModuleType);
+    }
+    for (uint8_t code : omgp::PARAM_KIND_CODES) {
+        REQUIRE(code != kFutureKind);
+    }
+    const std::vector<uint8_t> blob = future_blob({channel(0), param(1, 0, kFutureKind)});
+    REQUIRE(validate(blob) == omgp::l3::Status::Ok);
+    REQUIRE(admit(blob) == AdmissionStatus::Ok);
+
+    const Served d = served(blob);
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d, kFutureModuleType));
+    rig.run_until([&] { return rig.engine().discovery_state(kNode) == DiscoveryState::Discovered; },
+                  400u);
+    rig.run_superframes(20u);
+    CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::Discovered);
+    CHECK(rejections(rig) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, kNode) == chunks_for(d));
+
+    // Cached, and what the cached blob reads back as is the raw kind code.
+    const omgp::core::DescriptorCacheEntry* entry = Bk::node(rig.engine(), kNode).descriptor;
+    REQUIRE(entry != nullptr);
+    CHECK(Bk::entry_for(rig.engine(), kNode) == entry);
+    CHECK(entry->complete);
+    CHECK(entry->module_type == kFutureModuleType);
+    omgp::l3::RecordCursor cursor(entry->blob, entry->len);
+    omgp::l3::RecordView view{};
+    omgp::l3::ParamRec p{};
+    while (!cursor.at_end() && cursor.next(view) == omgp::l3::Status::Ok) {
+        if (view.type == omgp::TLV_PARAM) {
+            REQUIRE(omgp::l3::decode_param(view, p) == omgp::l3::Status::Ok);
+        }
+    }
+    CHECK(p.param_id == 1u);
+    CHECK(p.kind == kFutureKind);
+
+    // An ordinary node: a SET_PARAM on the unknown-kind parameter is accepted and sent.
+    REQUIRE(rig.engine().set_param(kNode, 1, 0, 1) == CoreStatus::Ok);
+    rig.run_until([&] { return rig.transcript().count_for(omgp::OP_SET_PARAM, kNode) >= 1u; },
+                  100u);
+}
+
+TEST_CASE("#1341: a PARAM_ENUM labelling a PARAM of unknown kind is rejected ParamEnumNotEnum — "
+          "the param is declared, and is not an ENUM") {
+    // An unknown kind is not "possibly enum-like": it gets no kind-specific behaviour (§4.2), and
+    // #1259's rule stands. Before #1341 the PARAM did not decode, so nothing declared it.
+    for (uint8_t kind : {uint8_t{6}, kFutureKind, uint8_t{0xFF}}) {
+        INFO("kind " << static_cast<int>(kind));
+        const std::vector<uint8_t> after =
+            future_blob({channel(0), param(1, 0, kind), param_enum(1, 0)});
+        CHECK(validate(after) == omgp::l3::Status::Ok);
+        CHECK(admit(after) == AdmissionStatus::ParamEnumNotEnum);
+        CHECK(admit(future_blob({channel(0), param_enum(1, 0), param(1, 0, kind)})) ==
+              AdmissionStatus::ParamEnumNotEnum);
+    }
+    const Served d = served(future_blob({channel(0), param(1, 0, kFutureKind), param_enum(1, 0)}));
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d, kFutureModuleType));
+    run_to_rejection(rig);
+    CHECK(rejected(rig, kNode));
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::ParamEnumNotEnum);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+}
+
+TEST_CASE("#1341: every other admission check still rejects a descriptor carrying unknown codes") {
+    // The referential pass.
+    const std::vector<uint8_t> dangling_enum =
+        future_blob({channel(0), param(1, 0, kFutureKind), param_enum(9, 0)});
+    CHECK(validate(dangling_enum) == omgp::l3::Status::Ok);
+    CHECK(admit(dangling_enum) == AdmissionStatus::DanglingParamEnum);
+    const std::vector<uint8_t> dangling_scope = future_blob({channel(0), param(1, 5, kFutureKind)});
+    CHECK(validate(dangling_scope) == omgp::l3::Status::Ok);
+    CHECK(admit(dangling_scope) == AdmissionStatus::DanglingParamScope);
+    // The streaming validator: a missing required record, a duplicate key, a value over its limit.
+    CHECK(validate(future_blob({channel(0)})) == omgp::l3::Status::MissingRequired);
+    CHECK(validate(future_blob({channel(0), param(1, 0, kFutureKind), param(1, 0, kFutureKind)})) ==
+          omgp::l3::Status::DuplicateKey);
+    Rec over = param(1, 0, kFutureKind);
+    over.value[4] = 0x10; // default = 0x1000, one over LIMIT_param_value_max
+    const std::vector<uint8_t> over_blob = future_blob({channel(0), over});
+    CHECK(validate(over_blob) == omgp::l3::Status::OutOfRange);
+    const Served d = served(over_blob);
+    Rig rig;
+    rig.install(kBp, slot_script(0x01u, d, kFutureModuleType));
+    run_to_rejection(rig);
+    CHECK(rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode).rejected_status ==
+          AdmissionStatus::FailsValidation);
 }
 
 // =================================================================================================
