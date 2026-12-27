@@ -9974,9 +9974,8 @@ Item 4 of the "2026-12-27 — Maintainer rulings on five design choices (#1341, 
 **What was built.** Every queued event carries a number that counts up. A refusal stores the next
 number on the module, so the events with a lower one are exactly those queued at that instant. In
 each demand phase the module's next switch is passed over if the event that would go out **in that
-phase** is one of them, and it keeps its place in the ring. Each other module's switch goes out past
-it once.
-Otherwise the switch goes out. The mark goes when that switch is issued, and when the node id is
+phase** is one of them. Otherwise it takes its turn in the ring. While it is queued, each other module
+sends at most one switch ahead of it, wherever it stands in the ring. The mark goes when that switch is issued, and when the node id is
 released (FR-010).
 
 **Why numbers and not a count of drains.** A count taken at the refusal goes wrong when one of those
@@ -9994,21 +9993,43 @@ after a drain, so the event ring still has every second demand phase at worst, w
 own guarantee. This is the review round 1 red-team finding at `7a8f4f9` (a prior head of PR #1529),
 where the yield did not read the floor; **demonstrated by** the case named below.
 
-**Another module goes past a waiting retry only once.** A red-team pass on PR #1529 (at `df77d8a`)
-showed that a phase which sends another module's switch sends no event, so it brings the retry no
-nearer. A module whose switches keep settling could fill every phase: after 512, neither the retry nor
-the event had gone out. That module's second switch now stays behind the retry. Counting each
-pass-over against the retry was considered and not taken: one other module's switch would use up the
-wait for one event, and the retry would then go before that event, against item 5 of 2026-12-26. A
-burst of switches for **different** modules keeps the 2026-12-22 order. The cost: that module's second
-switch waits for the same events, and then for the retry. While no refused module is waiting, a stream
-of settling switches still goes ahead of every event, as before this change.
+**Another module goes past a queued retry only once.** Two red-team passes on PR #1529 found the same
+hole. A phase that sends another module's switch sends no event, so it brings the retry no nearer, and
+a module whose switches keep settling could fill every phase: after 512, neither the retry nor the
+event had gone out. At `df77d8a` that took one other module. At `17a2275` it also took FR-028: demotion
+moves the retry behind the others in the ring, and the once-only rule looked only at retries it had
+already met. The rule now looks at the whole ring first, and holds for every queued retry, with an
+event to wait for or without one. Counting each pass-over against the retry was considered and not
+taken: one other module's switch would use up the wait for one event, and the retry would then go
+before that event, against item 5 of 2026-12-26. A burst of switches for **different** modules keeps
+the 2026-12-22 order. The cost: a module's second switch waits until every retry that was queued when
+it sent its first has gone.
+
+**The bound on a retry's wait**, from the moment it is accepted: at most one demand item for each event
+queued at the refusal, and one for each other module. Each interaction, and what the claim rests on:
+
+| interaction | does the bound hold? | what shows it |
+|---|---|---|
+| the refused module is demoted | yes | `#1431/FR-028: ...`; the combinations case |
+| the event's module is demoted | yes: the event is waited for only while it is the next one out | `#1431: a retry waits for the events queued ...`; the combinations case |
+| the other module is demoted | yes | the combinations case |
+| a FR-020 floor superframe | yes: the retry does not give way in it | `#1431/FR-020: ...`; the combinations case |
+| the event's module is faulted or backed off | yes: its event is not waited for | `#1431: a yielding switch gives way only ...`; the combinations case |
+| the budget refuses the event or the retry | yes: it keeps its place, and a superframe's first item always fits | `#1431/FR-005: ...`; the combinations case |
+| the refused module is released and enrolled again | the retry is gone, and the new enrolment owes no wait | `#1431/FR-010: ...` |
+| another module is released and enrolled again | it may go past once more each time, so the count grows with the enrolments | by construction (the record is reset); no test |
+| several retries queued at once | yes, for each of them | the combinations case, up to 3; by construction beyond that |
+
+"The combinations case" is `#1431: the bound on every retry's wait ...`: 2304 combinations of the rows
+above except the two on enrolment. A bus fault stops all demand items, so it stops the retry too.
 
 **The refill stays bounded.** Before the change, two modules that answer every switch `ERR_BUSY`, each
 retried at once, left a pending event with no GET_EVENT in 64 superframes. An event that arrives
 after the refusals can now go after the retries already owed, but each of those is refused with the
-event queued, so the module's next one waits for it. The event is passed by at most **one retry of
-each looping module**, which is at most that many superframes. Measured 2026-12-27 from the poll that
+event queued, so the module's next one waits for it. While the event is the next one out and can be
+sent, it is passed by at most **one switch of each looping module**. The exception is a FR-020 floor
+superframe, in which no switch gives way; the floor never holds two superframes in a row. Measured,
+with no floor and no demotion, 2026-12-27 from the poll that
 reported the event to its GET_EVENT:
 
 | looping modules | switches ahead of the event | superframes | armed to delivered |
@@ -10031,7 +10052,7 @@ at the refusal and more arriving without end, from the refused SELECT_CHANNEL to
 | longest payload, slowest legal start | 112 | 113 | 429190 us |
 | the same, and a switch asked of each of the 111 other modules | 112 | 224 | 787400 us |
 
-**A human should see this:** with every module's event queued at once, the wait is still about 0.4 s,
+**Accepted by the maintainer on 2026-12-27** (item 4 of the rulings entry quotes both figures): with every module's event queued at once, the wait is still about 0.4 s,
 the size the ruling set out to avoid, and about 0.8 s if every other module is also asked to switch
 at that instant. It is now paid only for events that were there first and for one switch of each other
 module, and a backlog that never ends no longer adds to it. Link retries were not part of the rig and
@@ -10039,10 +10060,15 @@ would lengthen it.
 
 **What it does not bound.**
 
-1. A module's switch that settled or timed out also frees the module for another switch at once,
+1. **With no retry queued, nothing changes.** A module whose switches keep settling is served ahead of
+   every event for ever, and ahead of a demoted module's ordinary, never refused, switch for ever.
+   Both were there before #1431: on `main` at `c51c124`, a scratch run of 512 demand phases sent
+   neither. #1431 neither causes nor closes them.
+2. A demoted module's event waits for the others' events (FR-028), however many come, as before.
+3. A module's switch that settled or timed out also frees the module for another switch at once,
    and earns no yield. The maintainer confirmed on #1431 that the ruling covers a refused switch
    only. Neither route was measured here.
-2. A burst of first switches for different modules still goes ahead of every event, as ruled on
+4. A burst of first switches for different modules still goes ahead of every event, as ruled on
    2026-12-22. The pins are unchanged: 3 superframes behind 12 switches, 54 behind 111.
 
 **Claim labels (CLAUDE.md rule 11).** The order, the refill bound, the per-module scope, the wait
@@ -10051,14 +10077,12 @@ non-event rings with its superframe figure (`#1431/FR-020: a retry is not passed
 superframe ...`), and the clearing on issue and on release are each **demonstrated by** a `#1431:
 ...` case in that file. That a settled or timed-out switch earns no
 yield is **by construction** (one statement sets the mark, in the refusal path) and, for the timeout,
-demonstrated by "#1431: the yield is spent when the retry is issued ...". That the wait is at most one
-demand item for each event queued at the refusal and one for each other module is **by construction**:
-the switch is passed over only when one of those events is the next one out, no later event gets a
-lower number, and each other module goes past once. A module that is enrolled again counts as another
-one, and FR-028 still moves a demoted module's switch behind the others'. No rig-level scenario was
+demonstrated by "#1431: the yield is spent when the retry is issued ...". The bound on the
+retry's wait is **by construction**, argued at `drain_channel_switches()` in `core/core_engine.hpp`, and
+**demonstrated by** the cases in its table for the combinations they list, not for all. No rig-level scenario was
 added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.
 
 **Ruling:** human, 2026-12-26 ("Maintainer rulings on eight open design choices", item 5) and
-2026-12-27 ("Maintainer rulings on five design choices", item 4); this entry applies both. **Amends:** the third claim label of the 2026-12-22 "#1112,
-gap 3 applied" entry, as stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
+2026-12-27 ("Maintainer rulings on five design choices", item 4); this entry applies both.
+**Amends:** the third claim label of the 2026-12-22 "#1112, gap 3 applied" entry, as stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
 #1123, FR-010, FR-011, FR-020, SC-002, R-07.

@@ -378,12 +378,14 @@ that module's next switch now waits for the events that were already queued at t
 later one (maintainer ruling 2026-12-27, "Maintainer rulings on five design choices", item 4;
 `data-model.md` §6). It never waits for non-event work: in a superframe where the FR-020 floor defers
 the event ring, the switch goes out. Switches for other modules keep the order above, except that a
-module sends only one switch past a waiting retry. Accepted costs: a retry after a refusal is slower,
+module sends at most one switch ahead of a queued retry. Accepted costs: a retry after a refusal is slower,
 by at most one demand item for each event queued at the refusal and one for each other module
 (**measured** at the worst, 112 events queued on a full rig: 113 superframes, 429190 us;
-224 and 787400 us if all 111 other modules are also asked to switch), and an event
+224 and 787400 us if all 111 other modules are also asked to switch; both accepted by the maintainer,
+2026-12-27), and an event
 that arrives after the refusal can go after the retry (**measured**: 1 superframe behind 2 looping
-modules, 56 behind 111).
+modules, 56 behind 111, with no floor and no demotion). With no retry queued, a module whose switches
+keep settling still goes ahead of every event, as before.
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 

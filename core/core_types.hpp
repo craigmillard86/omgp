@@ -377,7 +377,8 @@ struct NodeRecord {
     // #1431: this module's next switch gives way to the queued events OLDER than this, by
     // EventDrainItem::order. Set by CoreEngine::on_select_channel_answer() on a REFUSED switch, to
     // the order the next event will get, so it names exactly the events queued at that instant
-    // (ruling 2026-12-27, "Maintainer rulings on five design choices", item 4). 0 names none.
+    // (ruling 2026-12-27, "Maintainer rulings on five design choices", item 4). 0 means that the
+    // last switch was not refused.
     // Cleared when that next switch is issued. A settled or timed-out switch leaves it 0. Per
     // enrolment: the record reset on a slot's release and assignment clears it (FR-010).
     uint64_t switch_yields_to_before = 0;

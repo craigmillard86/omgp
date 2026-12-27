@@ -1283,6 +1283,7 @@ uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
     // From there in ring order, once round: drain_events() moves each item it passes over to the
     // back, so this is the order it looks at them in. With every item demoted `head` is `queued`,
     // and the remainder starts the walk at 0.
+    // mutant-ok(equivalent, cxx_lt_to_le): an extra pass repeats an item already passed over.
     for (size_t i = 0; i < queued; ++i) {
         const EventDrainItem& item = event_queue_.at((head + i) % queued);
         const size_t idx = node_index(item.node_id);
@@ -1294,6 +1295,23 @@ uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
         }
     }
     return UINT64_MAX;
+}
+
+uint64_t CoreEngine::oldest_queued_retry() const {
+    uint64_t oldest = UINT64_MAX;
+    // The one caller has tested the ring for empty, and at() answers an index past the end with
+    // the head, so a pass too many looks at the head twice.
+    // mutant-ok(equivalent, cxx_lt_to_le): an extra pass repeats the head; see above.
+    for (size_t i = 0; i < channel_queue_.size(); ++i) {
+        const ChannelSwitchItem& item = channel_queue_.at(i);
+        // A queued item's id is always in the module window: select_channel() is the ring's only
+        // writer. A released node's record has no mark (FR-010), so its item is not counted.
+        // mutant-ok(equivalent, cxx_lt_to_le): no two items have the same order.
+        if (nodes_[node_index(item.node_id)].switch_yields_to_before != 0u && item.order < oldest) {
+            oldest = item.order;
+        }
+    }
+    return oldest;
 }
 
 CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
@@ -1326,8 +1344,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.
     size_t yielded = 0;
-    // The lowest ChannelSwitchItem::order among the retries passed over, UINT64_MAX for none.
-    uint64_t oldest_retry = UINT64_MAX;
+    // The oldest retry in the WHOLE ring, wherever FR-028's rotation above has put it, and whether
+    // or not it has an event to wait for: a demoted retry is behind the others either way.
+    const uint64_t oldest_retry = oldest_queued_retry();
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
         // A SECOND bound, against the count above being wrong rather than against anything this
@@ -1381,13 +1400,13 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         NodeRecord& node = nodes_[idx];
         if (next_event < node.switch_yields_to_before) {
             ++yielded; // #1431: keeps its place; that event was queued before the refusal
-            oldest_retry = item.order < oldest_retry ? item.order : oldest_retry;
             continue;
         }
         if (node.switch_sent_before > oldest_retry) {
-            // #1431: this module has already sent one switch past that retry. A second would send
-            // no event and bring the retry no nearer, so a module whose switches keep settling
-            // could hold both back for ever. It waits its turn behind the retry instead.
+            // #1431: this module has sent a switch since that retry was accepted. Another would
+            // bring neither the retry nor its event any nearer, so a module whose switches keep
+            // settling could hold both back for ever. It waits until that retry has gone. The
+            // oldest retry's own module is never held here: it has sent nothing since.
             ++yielded;
             continue;
         }

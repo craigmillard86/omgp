@@ -801,19 +801,30 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // item 5): after a refusal, that module's next switch is passed over while the event that would
     // go out in this demand phase (next_event_order(), and not deferred by the FR-020 floor) was
     // already queued at the refusal. A later event does not hold it (ruling 2026-12-27,
-    // "Maintainer rulings on five design choices", item 4). It keeps its place in the ring, and
-    // with no such event it goes out at once. Another module's switch behind it goes out past it
-    // ONCE: that module's next one stays behind the retry (NodeRecord::switch_sent_before). So each
-    // phase that passes the retry over sends one of those events or one other module's one switch,
-    // or ends the superframe for want of budget, and the next superframe's first item always fits.
-    // The wait is bounded by construction: one demand item for each event queued at the refusal and
-    // one for each other module (one enrolled again counts as another). Not covered: FR-028 moves a
-    // demoted module's switch behind the others', waiting or not. The refill stays bounded: a retry
-    // that goes ahead of an event is refused with that event queued, so the module's next retry
-    // waits for it. An event is thus passed by at most one retry of each looping module (measured
-    // with 2 and with 111 of them; a demoted module's event also waits for the others', FR-028).
-    // Demonstrated by the `#1431: ...` cases in tests/unit/test_core_events.cpp. NOT bounded: a
-    // settle or a timeout also re-admits the node and earns no yield (outside the ruling).
+    // "Maintainer rulings on five design choices", item 4). With no such
+    // event it is not passed over. Any other module's switch goes out ahead of a queued retry at
+    // most ONCE: once that module has sent one, its next stays behind (switch_sent_before).
+    //
+    // THE BOUND ON A RETRY'S WAIT, from its acceptance: at most one demand item for each event
+    // queued at the refusal, and one for each other module. By construction. While it is queued, a
+    // demand phase sends another module's switch (once each), or sends the retry, or finds that the
+    // oldest retry gives way and sends the event it gives way to. If this retry is held behind that
+    // older one, its own refusal came after the older one's, so the event was queued at both. A
+    // phase that sends nothing for want of budget ends the superframe, and the next one's first
+    // item always fits. FR-028 changes the order of these and not their number. Checked by `#1431:
+    // the bound on every retry's wait ...` over the combinations it lists. A module released and
+    // enrolled again counts as another module, each time.
+    //
+    // WHAT IS NOT BOUNDED, before #1431 or by it: with no retry queued, a module whose switches
+    // keep settling (or timing out) is served ahead of every event for ever, and ahead of a demoted
+    // module's ORDINARY switch for ever. A demoted module's event also waits for the others'
+    // events (FR-028), however many come.
+    //
+    // THE REFILL. A retry that goes ahead of an event is refused with that event queued, so the
+    // module's next retry gives way to it. While the event is the next one out and can be sent,
+    // each looping module therefore sends at most one switch ahead of it, but for FR-020 floor
+    // superframes, in which no switch gives way (measured without the floor, with 2 and with 111
+    // looping modules).
     //
     // The yield is to the EVENT and to nothing else. A floor superframe defers the event ring
     // behind the non-event work, so a switch passed over there would be overtaken by a descriptor
@@ -829,6 +840,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // asks this together with event_floor_defers(), so a switch never waits for an event that is
     // not going to be sent.
     uint64_t next_event_order(uint64_t now_us) const;
+    // The ChannelSwitchItem::order of the oldest queued switch whose module had its last one
+    // refused (#1431), or UINT64_MAX when there is none. Read-only, over the whole ring.
+    uint64_t oldest_queued_retry() const;
     // Rotates `ring` until its head is an item whose target is not demoted, at most one full
     // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
     // every item is demoted makes one pass and keeps its original head, so the target is
@@ -883,7 +897,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // R-07 demand rings, drained in this fixed order once T029 lands the loop:
     Ring<EventDrainItem, LIMIT_max_nodes> event_queue_;
-    uint64_t next_event_order_ = 0; // the EventDrainItem::order the next queued event gets (#1431)
+    // The EventDrainItem::order the next queued event gets (#1431). From 1, so that the mark a
+    // refusal takes from it is never 0, which means "not refused".
+    uint64_t next_event_order_ = 1;
     Ring<DescChunkItem, LIMIT_max_nodes> desc_queue_;
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
     // The fourth demand ring (core_types.hpp's ChannelSwitchItem), drained AHEAD of those three —

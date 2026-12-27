@@ -3532,6 +3532,18 @@ TEST_CASE(
         CHECK(Bk::switches_queued(b.engine()) == 1u);
         CHECK(Bk::event_queued(b.engine()) == 0u);
     }
+    SECTION("every event demoted: they go in the order they came, so the old one is waited for") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::queue_drain(b.engine(), kLate);
+        Bk::node(b.engine(), kOld).demoted = true;
+        Bk::node(b.engine(), kLate).demoted = true;
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        CHECK(Bk::queue_head(b.engine()) == kLate);
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u); // the retry, ahead of the later one
+    }
     SECTION("two old events, the first of them demoted: the retry waits for both") {
         Bk::node(b.engine(), kOld).demoted = true;
         Bk::queue_drain(b.engine(), kOld);
