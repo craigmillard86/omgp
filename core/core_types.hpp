@@ -907,6 +907,9 @@ template <typename T, size_t N> class Ring {
         return storage_[(head_ + (i < count_ ? i : 0)) % N];
     }
 
+    // #1352: declared for the failing tests; implemented in the next commit.
+    void bring_to_front(size_t) {}
+
     size_t size() const {
         return count_;
     }

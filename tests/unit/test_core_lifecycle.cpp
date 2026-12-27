@@ -164,6 +164,29 @@ struct CoreEngineTestSeam {
         record.in_use = true;
         record.discovery = DiscoveryState::Discovered;
     }
+    // #1352: one event drain queued for `node_id`, as a status poll reporting a count would leave
+    // it (FR-015) — the flag that stops a second poll queuing another included. A seam because the
+    // backplane whose poll would do it is the one that is down.
+    static bool push_event(CoreEngine& engine, uint8_t node_id) {
+        EventDrainItem item{};
+        item.node_id = node_id;
+        engine.nodes_[CoreEngine::node_index(node_id)].event_drain_pending = true;
+        return engine.event_queue_.push(item);
+    }
+    static size_t events_queued_for(CoreEngine& engine, uint8_t node_id) {
+        size_t n = 0;
+        for (size_t i = 0; i < engine.event_queue_.size(); ++i) {
+            n += engine.event_queue_.at(i).node_id == node_id ? 1u : 0u;
+        }
+        return n;
+    }
+    static size_t params_queued_for(CoreEngine& engine, uint8_t node_id) {
+        size_t n = 0;
+        for (size_t i = 0; i < engine.param_queue_.size(); ++i) {
+            n += engine.param_queue_.at(i).node_id == node_id ? 1u : 0u;
+        }
+        return n;
+    }
     static size_t fill_lifecycle(CoreEngine& engine) {
         size_t pushed = 0;
         LifecycleEvent filler{};
@@ -1045,6 +1068,182 @@ TEST_CASE("US5 AS5: a module that went unreachable on its OWN account is NOT rec
     CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
     CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
     CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
+}
+
+// --- #1352 (#1067): demand held for an unreachable module ----------------------------------------
+//
+// Maintainer ruling 2026-12-22 (docs/OPEN-QUESTIONS.md, "Maintainer rulings on the f3-core
+// backlog", item 4): such demand is held and rotated past — never dropped, served after
+// NodeRecovered. The ring mechanics are tests/unit/test_core_scheduler.cpp's; these cases follow
+// one held item across the module's own episode.
+
+namespace {
+
+// Keeps reachable work in both rings, two items of each so that issuing one never leaves a ring to
+// the unreachable module: a ring whose every target is unreachable serves its head anyway.
+void keep_busy(Rig& rig, uint8_t up) {
+    while (Bk::params_queued_for(rig.engine(), up) < 2u) {
+        REQUIRE(rig.engine().set_param(up, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    }
+    while (Bk::events_queued_for(rig.engine(), up) < 2u) {
+        REQUIRE(Bk::push_event(rig.engine(), up));
+    }
+}
+
+void run_busy(Rig& rig, uint8_t up, uint32_t superframes) {
+    const uint32_t target = rig.transcript().last_superframe() + superframes;
+    rig.run_until(
+        [&] {
+            keep_busy(rig, up);
+            return rig.transcript().last_superframe() >= target;
+        },
+        superframes + 2u);
+}
+
+// `bp`'s module condemned by its own polling (US5 AS4) while its backplane stays healthy, then
+// left silent with no event reported, so the only demand for it is what the case queues.
+void condemn_module(Rig& rig, uint8_t bp, uint8_t node) {
+    rig.arm_bridged_error(bp, omgp::ERR_UNKNOWN_TARGET);
+    for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+        rig.module_drain_transaction(node);
+    }
+    rig.arm_bridged_silence(bp, 0);
+    rig.run_superframes(4u);
+    rig.run_until([&] { return !Bk::node(rig.engine(), node).event_drain_pending; }, 20u);
+    REQUIRE(Bk::node(rig.engine(), node).suspect_or_worse);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, node) == 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
+}
+
+size_t addressed_to(Rig& rig, uint8_t node) {
+    size_t n = 0;
+    for (const TranscriptEntry& l : rig.transcript().lines) {
+        n += l.node_id == node ? 1u : 0u;
+    }
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("#1352/US5 AS5: demand held through a backplane outage is served after NodeRecovered, as "
+          "the same operations it was queued as") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
+    const uint8_t down = rig.bring_up(bp);
+    const uint8_t up = rig.bring_up(bp2);
+    rig.arm_answering(bp2);
+    rig.recorder().clear();
+    rig.go_silent(bp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::NodeSuspect, down) == 1u);
+
+    ParamRequestId id = 0;
+    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    REQUIRE(rig.engine().get_param(down, kParamId, kParamScope, id) == CoreStatus::Ok);
+    REQUIRE(Bk::push_event(rig.engine(), down));
+    const size_t before = addressed_to(rig, down);
+    keep_busy(rig, up);
+    run_busy(rig, up, 40u);
+
+    // Held: nothing went to the module, and nothing about the items was reported — a held
+    // operation has not failed.
+    CHECK(addressed_to(rig, down) == before);
+    CHECK(Bk::params_queued_for(rig.engine(), down) == 2u);
+    CHECK(Bk::events_queued_for(rig.engine(), down) == 1u);
+    CHECK(rig.recorder().result_ids.empty());
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+
+    rig.arm_answering(bp);
+    rig.run_until(
+        [&] {
+            keep_busy(rig, up);
+            return rig.recorder().count_for(LifecycleKind::NodeRecovered, down) == 1u;
+        },
+        400u);
+    CHECK(addressed_to(rig, down) == before); // not one transaction until the episode closed
+    rig.run_until(
+        [&] {
+            keep_busy(rig, up);
+            return Bk::params_queued_for(rig.engine(), down) == 0u &&
+                   Bk::events_queued_for(rig.engine(), down) == 0u &&
+                   !rig.recorder().result_ids.empty();
+        },
+        60u);
+    run_busy(rig, up, 10u); // and no second one of anything afterwards
+
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, down) == 1u);
+    CHECK(rig.transcript().count_for(omgp::OP_GET_PARAM, down) == 1u);
+    CHECK(rig.transcript().count_for(omgp::OP_GET_EVENT, down) == 1u);
+    CHECK(rig.recorder().result_ids == std::vector<ParamRequestId>{id});
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+}
+
+TEST_CASE("#1352/US5 AS4: demand for a module unreachable on its OWN account is held though its "
+          "backplane is healthy, and is still that module's route back") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
+    const uint8_t down = rig.bring_up(bp);
+    const uint8_t up = rig.bring_up(bp2);
+    rig.arm_answering(bp2);
+    rig.recorder().clear();
+    condemn_module(rig, bp, down);
+
+    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    REQUIRE(Bk::push_event(rig.engine(), down));
+    const size_t before = addressed_to(rig, down);
+    keep_busy(rig, up);
+    run_busy(rig, up, 20u);
+    CHECK(addressed_to(rig, down) == before);
+    CHECK(Bk::params_queued_for(rig.engine(), down) == 1u);
+    CHECK(Bk::events_queued_for(rig.engine(), down) == 1u);
+
+    // Nothing but a module-addressed answer recovers this module (note_module_outcome()), and the
+    // engine issues no probe of its own — so once the rings hold nothing else, its own held items
+    // must go out. A strict hold would leave it NodeSuspect for ever.
+    rig.arm_answering(bp);
+    rig.run_until(
+        [&] { return rig.recorder().count_for(LifecycleKind::NodeRecovered, down) == 1u; }, 40u);
+    rig.run_until([&] { return Bk::params_queued_for(rig.engine(), down) == 0u; }, 40u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, down) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+}
+
+TEST_CASE("#1352/FR-010: an operation held for an unreachable module that then leaves its slot is "
+          "reported exactly once, and is never issued") {
+    // Holding adds no drop path of its own: the one there is stays FR-010's, and it still reports
+    // (FR-023/FR-024) for an item that has been rotated past any number of times.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
+    const uint8_t down = rig.bring_up(bp);
+    const uint8_t up = rig.bring_up(bp2);
+    rig.arm_answering(bp2);
+    rig.recorder().clear();
+    condemn_module(rig, bp, down);
+
+    ParamRequestId id = 0;
+    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    REQUIRE(rig.engine().get_param(down, kParamId, kParamScope, id) == CoreStatus::Ok);
+    const size_t before = addressed_to(rig, down);
+    keep_busy(rig, up);
+    run_busy(rig, up, 20u);
+    REQUIRE(Bk::params_queued_for(rig.engine(), down) == 2u);
+
+    rig.install_live(bp, 0x00u); // the slot reports empty
+    rig.run_until(
+        [&] {
+            keep_busy(rig, up);
+            return Bk::params_queued_for(rig.engine(), down) == 0u;
+        },
+        40u);
+    run_busy(rig, up, 10u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRemoved, down) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::ParamSetFailed, down) == 1u);
+    CHECK(rig.recorder().result_ids == std::vector<ParamRequestId>{id});
+    CHECK(addressed_to(rig, down) == before);
 }
 
 TEST_CASE("US5 AS5: a module that goes unreachable on its own account AFTER the cascade degraded "

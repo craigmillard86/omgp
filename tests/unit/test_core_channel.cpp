@@ -1051,6 +1051,27 @@ TEST_CASE("FR-028: a demoted node's queued switch loses its PLACE in the channel
             rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, demoted));
 }
 
+TEST_CASE("#1352: an unreachable node's queued switch is held in the channel ring while a healthy "
+          "node's goes out, and is not lost") {
+    // The fourth ring's own case (maintainer ruling 2026-12-22, item 4). Unreachable on its OWN
+    // account, its backplane healthy: the module's flag is the arm of target_unreachable() read.
+    Rig rig(20);
+    const uint8_t down = rig.bring_up(kBp, kNeverSettles);
+    const uint8_t healthy = rig.bring_up_more(kBp2, kNeverSettles);
+    Bk::node(rig.engine(), down).suspect_or_worse = true;
+    REQUIRE(rig.engine().select_channel(down, kWanted) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(healthy, kWanted) == CoreStatus::Ok);
+
+    rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 2u; }, 20u);
+    // A LATER superframe and not merely later in the same one, which is where this differs from
+    // the demotion case above: there both may share a superframe when they fit, and here the held
+    // switch may only be a superframe's first demand item.
+    REQUIRE(rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, healthy) <
+            rig.transcript().superframe_of(omgp::OP_SELECT_CHANNEL, down));
+    // The module answered it, which is its own route back (note_module_outcome()).
+    rig.run_until([&] { return !Bk::node(rig.engine(), down).suspect_or_worse; }, 20u);
+}
+
 TEST_CASE("FR-005: an item the channel drain DROPS does not cost the item behind it a superframe — "
           "one pass drops the stale request and issues the live one") {
     Rig rig(20);

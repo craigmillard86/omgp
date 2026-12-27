@@ -806,6 +806,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     template <typename Ring_> void rotate_past_demoted(Ring_& ring);
     // True while this node, or the backplane bridging for it, is demoted.
     bool target_demoted(uint8_t node_id) const;
+    // #1352: declared for the failing tests; implemented in the next commit.
+    bool target_unreachable(uint8_t) const {
+        return false;
+    }
     // spec FR-028's "fair share of the superframe budget": the superframe PERIOD divided by
     // the number of targets a superframe must serve — the status polls it carries (FR-002 as
     // amended: min(enrolled, P), #1127) plus the demand slot (FR-004). Depends on enrolment and
