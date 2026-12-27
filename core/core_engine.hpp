@@ -817,7 +817,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Whether the item rotate_past_deferred() left at the head must stay in its ring: its target
     // is unreachable — so nothing better is queued — and this superframe has already issued demand
     // traffic. An unreachable target is served only as a superframe's FIRST demand item, which
-    // bounds an outage to one such transaction per superframe across all four rings.
+    // bounds an outage to one such transaction per superframe across all four rings and the
+    // descriptor recovery sweep, each of which asks this before issuing for such a target.
+    // Holding is per TARGET and never per pass: a pass withheld on an unreachable target's account
+    // would strand every node it is the only route for (US1 AS3; red team PR #1527, finding 1).
     bool held_as_unreachable(uint8_t node_id) const;
     // spec FR-028's "fair share of the superframe budget": the superframe PERIOD divided by
     // the number of targets a superframe must serve — the status polls it carries (FR-002 as

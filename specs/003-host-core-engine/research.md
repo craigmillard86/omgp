@@ -389,6 +389,12 @@ per superframe on unreachable targets. Items passed over keep their order among 
 writes to one parameter are never swapped. FR-002's status poll and FR-003's enrolment probe are not
 demand items and are untouched, and FR-010 remains the only drop.
 
+The descriptor recovery sweep — which is not a ring, and serves a node left in `ReadingDescriptor`
+with nothing queued at all — holds the same way, per node: it passes over a node whose demand is
+held and serves every other one regardless (red team PR #1527, finding 1). Holding is never applied
+by withholding a pass, because a pass withheld strands the nodes it was the only route for, which is
+User Story 1 AS3's "does not block the discovery of any other slot or backplane".
+
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
 **Context**: the roadmap (`speckit-prompts.md`, F3's own plan line) says "unit tests with

@@ -630,25 +630,38 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     if (param_outcome == Resume::Refused) {
         return false;
     }
-    // Recovery sweep, reached only with the chunk ring EMPTY. A node in ReadingDescriptor with
-    // nothing queued for it is one whose read was interrupted: the entry it was waiting on was
-    // abandoned, or the node that was filling it had its own slot emptied (FR-010) and its
-    // chunk item was dropped with it. Without this, every node waiting on that entry — a
-    // like-for-like backplane's whole complement — would sit in ReadingDescriptor for ever.
-    // It cannot interfere with a healthy read: while one is in progress the ring is non-empty
-    // (each answered chunk queues the next), so this loop is not reached at all. Ascending node
-    // id, with no cursor of its own: every node it can serve is one whose LAST chunk made
-    // progress (a stalled one is skipped here and retried by retry_stalled_desc()), so no node
-    // can hold this sweep's head against the others the way a permanently-failing one could.
-    // The emptiness is TESTED because the loop above also ends with the ring holding chunks for
-    // unreachable targets: their nodes are not interrupted, and the sweep would address them.
-    for (uint8_t id = ADDR_module_min; desc_queue_.empty() && id <= ADDR_module_max; ++id) {
+    // Recovery sweep, reached only with NOTHING in the chunk ring servable this superframe. A node
+    // in ReadingDescriptor with nothing queued for it is one whose read was interrupted: the entry
+    // it was waiting on was abandoned, or the node that was filling it had its own slot emptied
+    // (FR-010) and its chunk item was dropped with it. Without this, every node waiting on that
+    // entry — a like-for-like backplane's whole complement — would sit in ReadingDescriptor for
+    // ever. It cannot interfere with a healthy read: a reachable item in the ring is brought to the
+    // head by rotate_past_deferred() and served by the loop above, which returns rather than
+    // reaching here (and while a healthy read is in progress the ring IS non-empty — each answered
+    // chunk queues the next). Ascending node id, with no cursor of its own: every node it can serve
+    // is one whose LAST chunk made progress (a stalled one is skipped here and retried by
+    // retry_stalled_desc()), so no node can hold this sweep's head against the others the way a
+    // permanently-failing one could.
+    //
+    // NOT gated on the ring being empty, deliberately (red team PR #1527, finding 1): the loop
+    // above also ends with the ring holding chunks for targets an outage is holding demand for, and
+    // a gate would then withhold this sweep from every other node too — the one thing User Story 1
+    // AS3 forbids a single unanswering slot or backplane to do. The hold is applied per node
+    // instead, just below, which is also where it belongs: the ring's own hold is per item.
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
         NodeRecord& node = nodes_[node_index(id)];
         if (!node.in_use || node.discovery != DiscoveryState::ReadingDescriptor) {
             continue;
         }
         if (node.desc_stalled_superframe != 0) {
             continue; // retry_stalled_desc()'s business, not this one's
+        }
+        if (held_as_unreachable(id)) {
+            // R-07's #1352 amendment, as the rings apply it: this pass would address the very
+            // target the hold is keeping off the trunk. Held and not excluded — with no demand
+            // traffic issued yet, this node has the superframe's first item, which for a module
+            // unreachable on its own account is its only route back (note_module_outcome()).
+            continue;
         }
         const Resume outcome = resume_desc_read(id, node, now_us);
         if (outcome == Resume::Issued) {
