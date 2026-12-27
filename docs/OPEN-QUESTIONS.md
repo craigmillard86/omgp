@@ -9911,3 +9911,50 @@ are brought into line with the recommendation in the PR that carries it. **Super
 does not overturn the 2026-12-21 #1259 entry or item 16 of 2026-12-22; it reads where they meet.
 **Related:** #1341, #1259, #1257, PR #1524, `docs/protocol-l3.md` §4.1 record 0x21 and §4.2,
 CLAUDE.md rule 7.
+
+---
+
+## 2026-12-27 — #1431: the yield after a refused channel switch, as applied
+
+**Context:** item 5 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry says
+that after a refused channel switch, pending events go before that module's next switch. The
+2026-12-22 "#1112, gap 3 applied" entry had called "the switch ring cannot starve the event ring
+indefinitely" true by construction. That held for what the ring contains, not for its refill.
+
+**What was built.** A refusal marks the module. Its next switch is passed over while an event can be
+issued, and keeps its place in the ring. Other modules' switches go out past it. If no event can be
+issued, the switch goes out in the same demand phase. The mark goes when that switch is issued, and
+when the node id is released (FR-010).
+
+**Measured 2026-12-27** (`tests/unit/test_core_events.cpp`, "#1431: a sustained refuse-and-retry loop
+on two modules ..."): two modules answer every switch `ERR_BUSY` and the application retries each at
+once. Before the change, a pending event got no GET_EVENT in 64 superframes. After it, the GET_EVENT
+goes out in the superframe of the poll that reported the event (0 superframes waited; the case
+allows 1), and the event is delivered 4460 us after it was armed, against SC-002's 8000 us. **One**
+looping module did not starve the event even before the change: the engine issues its next item
+before the application hears of the refusal, so the retry always arrives one item late.
+
+**The ruling gives no limit on the yield; one was needed.** With an event backlog that never ends,
+the retry would wait for ever. It therefore gives way to at most `LIMIT_max_nodes` (128) event
+drains, the event ring's capacity, and then goes first again. That figure is the implementer's
+default, not part of the ruling.
+
+**What it does not bound.**
+
+1. A module's switch that settled or timed out also frees the module for another switch at once,
+   and earns no yield. The maintainer confirmed on #1431 that the ruling covers a refused switch
+   only. Neither route was measured here.
+2. A burst of first switches for different modules still goes ahead of every event, as ruled on
+   2026-12-22. The pins are unchanged: 3 superframes behind 12 switches, 54 behind 111.
+
+**Claim labels (CLAUDE.md rule 11).** The order, the refill bound, the per-module scope, the 128
+limit, the same-phase issue with no issuable event, and the clearing on issue and on release are each
+**demonstrated by** a `#1431: ...` case in that file. That a settled or timed-out switch earns no
+yield is **by construction** (one statement sets the mark, in the refusal path) and, for the timeout,
+demonstrated by "#1431: the yield is spent when the retry is issued ...". No rig-level scenario was
+added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.
+
+**Ruling:** human, 2026-12-26 ("Maintainer rulings on eight open design choices", item 5); this entry
+applies it. The limit of 128 is not ruled. **Amends:** the third claim label of the 2026-12-22 "#1112,
+gap 3 applied" entry, as stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
+#1123, FR-010, FR-011, FR-020, SC-002, R-07.

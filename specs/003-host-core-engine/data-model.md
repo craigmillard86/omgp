@@ -102,6 +102,10 @@ struct NodeRecord {
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
     uint64_t switch_deadline_us = 0;  // set from the descriptor's SwitchingRec::settle_ms
+    uint8_t switch_yields_left = 0;   // after a REFUSED switch: how many more event drains this
+                                      // module's next switch gives way to (§6). Cleared when that
+                                      // switch is issued and by the record reset (FR-010).
+                                      // (Amended 2026-12-27, #1431: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 5.)
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     uint8_t events_drained_this_window = 0;  // count within event_rate_window_start_us
     uint64_t event_rate_window_start_us = 0;
@@ -269,6 +273,16 @@ scratch harness before #1127 — not pinned by any committed case, and not an ex
 pins). The second pin was 111 until #1127 capped the status polls of a superframe at P. Both are
 longer than SC-002's period, and SC-002 excepts exactly this case (amended 2026-12-23, #1407); the
 same amendment is recorded at `research.md` R-07.
+
+*(Amended 2026-12-27, #1431: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on eight open design choices", item 5.)* One exception to "channel switches first": after a
+module's switch is **refused** (an `ERROR` answer, #1123), its next switch is passed over while an
+event can be issued. It keeps its place in the ring, and other modules' switches still go first. If
+no event can be issued (none is queued, or its node is faulted, backed off or has had its turn), the
+switch goes out in the same demand phase. It gives way to at most `kSwitchYieldDrains`
+(`LIMIT_max_nodes`) event drains, then takes its ordinary place. A settled or timed-out switch earns
+no yield. Demonstrated by the `#1431: ...` cases in `tests/unit/test_core_events.cpp`; the pins
+above (3 and 54) are unchanged.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 

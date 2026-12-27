@@ -1569,7 +1569,9 @@ TEST_CASE("#1431: a sustained refuse-and-retry loop on two modules delays a pend
     // one module this event drained on the engine before #1431 too). With two, each one's retry is
     // queued while the other's is on the wire, and the ring is never empty.
     constexpr uint32_t kHorizon = 64;
-    // MEASURED on this rig and asserted as an upper bound, not as "no delay".
+    // The stated bound, in superframes from the poll that reports the event to its GET_EVENT.
+    // MEASURED 2026-12-27: 0 on this rig. One superframe is allowed, because whether the drain fits
+    // behind the poll in the same superframe is budget arithmetic and not what is claimed here.
     constexpr uint32_t kBound = 1;
     RefusalRig r;
     r.rig.install_switchable(kOtherBp, 1u, omgp::ERR_BUSY);

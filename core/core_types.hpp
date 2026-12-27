@@ -116,6 +116,15 @@ constexpr uint64_t kModuleOfflineAfterSuspectUs =
 // names. Conservative in the safe direction either way — a narrower margin, same conclusion.
 constexpr uint64_t kSwitchDeadlineUnarmed = UINT64_MAX;
 
+// #1431 (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open
+// design choices", item 5): after a refused switch, pending events go before that module's next
+// one. This is the most event drains that next switch gives way to, so an event backlog that never
+// ends cannot hold it back for ever. It is the event ring's own capacity: as many drains as there
+// can be events pending when the wait begins.
+// The ruling gives no figure; this one is engine policy (docs/OPEN-QUESTIONS.md 2026-12-27, #1431).
+static_assert(LIMIT_max_nodes <= UINT8_MAX, "kSwitchYieldDrains is held in a uint8_t");
+constexpr uint8_t kSwitchYieldDrains = static_cast<uint8_t>(LIMIT_max_nodes);
+
 // --- Event flood fault (spec FR-026, research.md R-07 correction) --------------------------
 // FR-026 says a node over "a configured budget" is faulted, and names neither a window nor a
 // count. Ruled 2026-11-24 (docs/OPEN-QUESTIONS.md "RATIFIED — FR-026's flood fault is a run of 256
@@ -374,6 +383,12 @@ struct NodeRecord {
     // issued AND both the channel and the `seq` byte match. Fixed storage in the record (rule 5).
     bool switch_issued = false;
     uint8_t switch_seq = 0;
+    // #1431: how many more event drains this module's next switch gives way to. Nonzero only after
+    // a REFUSED switch: CoreEngine::on_select_channel_answer() sets it to kSwitchYieldDrains, each
+    // event drain issued while the next switch is queued takes one off, and issuing that switch
+    // clears it. A settled or timed-out switch leaves it 0. Per enrolment: the record reset on a
+    // slot's release and assignment clears it (FR-010), so a new module owes nothing.
+    uint8_t switch_yields_left = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,

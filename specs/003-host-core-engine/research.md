@@ -368,6 +368,16 @@ committed case, and not an extrapolation from the pins). That is 13970 us and 16
 simulated time against SC-002's 8000 us (111 superframes and 514680 us for the second until #1127
 capped the status polls of a superframe at P). SC-002 excepts a delivery behind a queued switch burst (amended 2026-12-23, #1407).
 
+**Amendment (2026-12-27, #1431): a refused module's next switch yields to pending events.**
+Maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on eight open design
+choices", item 5. "The ring cannot hold the demand phase" above is true of what the ring holds at
+one instant, not of its refill: a refusal clears the switch at once (#1123), so an application that
+retries on every `ERR_BUSY` can keep the ring non-empty. **Demonstrated** before the change: two
+modules retried this way left a pending event with no GET_EVENT for 64 superframes. After a refusal,
+that module's next switch is now passed over while an event can be issued, for at most
+`LIMIT_max_nodes` event drains (`data-model.md` §6). Switches for other modules keep the order above.
+Accepted cost: a retry after a refusal is slightly slower.
+
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
 **Context**: the roadmap (`speckit-prompts.md`, F3's own plan line) says "unit tests with

@@ -548,12 +548,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // a blob that reached the cache anyway.
     uint16_t descriptor_settle_ms(const NodeRecord& node) const;
     // Removes every channel_queue_ item for `node_id`, keeping the FIFO order of the rest, and
-    // leaves the ring untouched when it holds none. Called by select_channel() alone, immediately
-    // before it pushes: any item still queued for a node with nothing outstanding belongs to a
-    // switch that has already been answered, so issuing it would put a SUPERSEDED channel on the
-    // wire (core_types.hpp's ChannelSwitchItem block carries the full argument). One pass over the
-    // ring's own length, popping and re-pushing — no allocation, no middle-removal in Ring itself
-    // (CLAUDE.md rule 5), and safe here because this is an API call and no drain is mid-pass.
+    // leaves the ring untouched when it holds none. Two callers. drain_channel_switches() removes
+    // the item it has issued or dropped, which is not always the head (#1431). select_channel()
+    // calls it immediately before it pushes: any item still queued for a node with nothing
+    // outstanding belongs to a switch that has already been answered, so issuing it would put a
+    // SUPERSEDED channel on the wire (core_types.hpp's ChannelSwitchItem block carries the full
+    // argument). One pass over the ring's own length, popping and re-pushing — no allocation, no
+    // middle-removal in Ring itself (CLAUDE.md rule 5).
     void forget_queued_switch(uint8_t node_id);
     // spec FR-013: the per-superframe settle-deadline check. Visits every in-use node once from
     // open_superframe() and, for each whose switch is still outstanding at or past its own
@@ -789,15 +790,27 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // argued and not derived. A switch is a direct application request whose latency a player
     // hears (docs/omgp-spec-v0.7.md §7's mute/switch/settle/un-mute sequence runs with the path
     // muted) and whose window is already being spent by FR-012's deadline — every superframe it
-    // waits is a superframe of its own settle budget gone. It cannot starve the rings behind it
-    // the way those rings can starve each other: this one holds at most one item per node, an
-    // item leaves on issue and NOTHING re-queues it (there is no re-issue policy — §3.2), so the
-    // work it can hold is bounded by the application's own calls rather than self-generated,
-    // which is exactly the property the FR-020 floor exists to supply where it is absent.
-    // Consequently the floor is left untouched: a pending switch is not counted in
-    // non_event_demand_pending(), because it is served before the event ring regardless and
-    // counting it would defer events for work that is not competing with them.
+    // waits is a superframe of its own settle budget gone.
+    //
+    // WHAT BOUNDS IT. The ring holds at most one item per node and the ENGINE never re-queues one
+    // (no re-issue policy — §3.2): both by construction. That bounds what it holds at one instant,
+    // not its REFILL. A refusal clears the switch at once (#1123), so an application that asks
+    // again on every ERR_BUSY refills the slot as fast as this drain empties it, and an earlier
+    // version of this note was wrong to conclude that the ring cannot starve those behind it.
+    // Hence the YIELD (#1431, ruling 2026-12-26, "Maintainer rulings on eight open design choices",
+    // item 5): after a refusal, that module's next switch is passed over while an event can be
+    // issued (event_drain_possible()), for at most kSwitchYieldDrains drains. It keeps its place in
+    // the ring, other modules' switches go out past it, and with no such event it goes out at once.
+    // Demonstrated by the `#1431: ...` cases in tests/unit/test_core_events.cpp. NOT bounded: a
+    // settle or a timeout also re-admits the node and earns no yield (outside the ruling).
+    //
+    // The FR-020 floor is untouched: a pending switch is not counted in non_event_demand_pending(),
+    // which would defer events for work the floor does not arbitrate.
     Resume drain_channel_switches(uint64_t now_us);
+    // Whether drain_events() would find an item it may issue now, budget aside: the same tests it
+    // makes, read-only. #1431's yield asks this, so a switch never waits for an event that is not
+    // going to be sent.
+    bool event_drain_possible(uint64_t now_us) const;
     // Rotates `ring` until its head is an item whose target is not demoted, at most one full
     // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
     // every item is demoted makes one pass and keeps its original head, so the target is
@@ -855,8 +868,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     Ring<DescChunkItem, LIMIT_max_nodes> desc_queue_;
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
     // The fourth demand ring (core_types.hpp's ChannelSwitchItem), drained AHEAD of those three —
-    // see drain_channel_switches() for why, and for why that cannot starve them. Sized like the
-    // others and for a stronger reason: the ring holds at most one item per node
+    // see drain_channel_switches() for why, and for what bounds it. Sized like the others and for a
+    // stronger reason: the ring holds at most one item per node
     // (forget_queued_switch(), called by the only writer before it pushes), and there are fewer
     // module ids than LIMIT_max_nodes entries, so QueueFull is unreachable through this engine's
     // own API — PROVED BY CONSTRUCTION from those two, not a control on the refusal. The status
