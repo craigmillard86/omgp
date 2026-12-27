@@ -1814,16 +1814,18 @@ TEST_CASE("#1352: rotating past an unreachable target reorders neither the reach
     // CLAUDE.md rule 2 makes a SET absolute, so two queued writes to one parameter mean "the
     // second one": served in the other order they leave the module at the value the application
     // has already replaced. So the held items must keep their order even with a reachable item
-    // BETWEEN them, which a rotation that sends only the leading ones to the back does not do.
+    // BETWEEN them, which a rotation that sends only the leading ones to the back does not do. No
+    // reachable item follows the last held one, deliberately: one that did would carry such a
+    // rotation all the way round and put the ring back in order by accident.
     Rig rig;
     const Outage o = bring_up_outage(rig, HealthState::OFFLINE);
     open_next_superframe(rig);
     REQUIRE(rig.engine().set_param(o.down[0], 1, 0, 100) == CoreStatus::Ok);
     REQUIRE(rig.engine().set_param(o.up[0], 2, 0, 0) == CoreStatus::Ok);
-    REQUIRE(rig.engine().set_param(o.down[0], 1, 0, 200) == CoreStatus::Ok);
-    REQUIRE(rig.engine().set_param(o.down[1], 3, 0, 300) == CoreStatus::Ok);
     REQUIRE(rig.engine().set_param(o.up[1], 4, 0, 0) == CoreStatus::Ok);
     REQUIRE(rig.engine().set_param(o.up[2], 5, 0, 0) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(o.down[0], 1, 0, 200) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(o.down[1], 3, 0, 300) == CoreStatus::Ok);
 
     const size_t from = rig.transcript().lines.size();
     rig.run_until([&] { return Bk::param_queued(rig.engine()) == 3u; }, 20u);
