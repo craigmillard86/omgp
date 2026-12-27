@@ -2395,6 +2395,34 @@ TEST_CASE("#1470: a refused Set whose report has no room is parked, and does not
     CHECK(engine.suppressed_param_reports() == 1u);
 }
 
+TEST_CASE("#1470: a parked Set is never issued, even to the SAME enrolment once it is Discovered "
+          "again [params][us2]") {
+    // What ParamOpItem::retired still decides on its own. Where the id changed hands, the
+    // generation refuses the parked item too, so the AS3 case above no longer tells the two apart.
+    // The state is set through the seam; whether a rig path reaches it is not shown here.
+    Rig rig;
+    bring_up_quiet(rig);
+    CoreEngine& engine = rig.engine();
+    IssueLog log;
+    Bk::set_transcript(engine, &IssueLog::record, &log);
+    const uint8_t id = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 0, 0});
+    REQUIRE(engine.set_param(id, 9, 1, 300) == CoreStatus::Ok);
+    Bk::fill_lifecycle(engine);
+    // DescriptorRejected: not Discovered, and no pass moves a node out of it by itself.
+    Bk::node(engine, id).discovery = DiscoveryState::DescriptorRejected;
+    for (int i = 0; i < 400; ++i) {
+        rig.step(byte_us());
+    }
+    REQUIRE(Bk::param_queued(engine) == 1u); // given up, and parked for its report
+    Bk::node(engine, id).discovery = DiscoveryState::Discovered;
+    for (int i = 0; i < 400; ++i) {
+        rig.step(byte_us());
+    }
+    CHECK(log.count(omgp::OP_SET_PARAM, id) == 0u);
+    CHECK(Bk::param_queued(engine) == 1u);
+}
+
 TEST_CASE("#1470: a queued Set and Get whose id is held by the SAME enrolment are both issued "
           "[params][us2]") {
     // The control, passing before the change too. The hand-over happens BEFORE the calls, so the
