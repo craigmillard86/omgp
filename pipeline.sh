@@ -487,18 +487,20 @@ unit_sources_plain() {
 # `./pipeline.sh unit` printed "executed check count (12922844) below floor (12922845)" and did not
 # reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
 # reverted to total-5 before commit).
-# RE-MEASURED 2026-12-27 on this branch at caf2f75, with main at eff42e2 (#1520) merged in and #1431's
-# two slowest cases reworked so that the mutation run can finish. test_core_events is 3301302 checks.
-# Total 14194584 over 36 binaries, floor total-5 = 14194579 -- demonstrated by `./pipeline.sh codegen
-# quality build unit diffcheck scenarios` there, "100% tests passed, 0 tests failed out of 36",
-# "unit: executed 14194584 check(s) (ctest path)". The 36 EXECUTED lines of that run sum to it, the
-# smallest being test_link_interfaces at 6, so AT THAT TREE dropping any whole binary reds the gate. A
-# later main commit that adds checks widens the margin again (gate weaker, never falsely red).
+# RE-MEASURED 2026-12-27 on the tree of the commit that set this value, with main at eff42e2 (#1520)
+# merged in. #1431's two slowest cases were reworked so that the mutation run can finish: the same
+# combinations, answer shapes and 40 phases, with one flag per run where the inner loop asserted.
+# test_core_events is 3534702 checks. An earlier head of this branch carried 20663474; main never did,
+# and its own 12718009 is raised here, not lowered.
+# Total 14427984 over 36 binaries, floor total-5 = 14427979: "100% tests passed, 0 tests failed out of
+# 36", "unit: executed 14427984 check(s) (ctest path)". The smallest binary, test_link_interfaces, is 6
+# checks, so ON THAT TREE dropping any whole binary reds the gate. A later main commit that adds checks
+# widens the margin again (gate weaker, never falsely red).
 # The #1523 collision recorded above still stands: whichever of #1523/#1529 lands second re-measures.
-# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=14194585, one above that total,
-# `./pipeline.sh unit` printed "executed check count (14194584) below floor (14194585)" and exited
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=14427985, one above that total,
+# `./pipeline.sh unit` printed "executed check count (14427984) below floor (14427985)" and exited
 # non-zero while all 36 binaries passed (constant set to total-5 before commit).
-UNIT_TEST_FLOOR=14194579
+UNIT_TEST_FLOOR=14427979
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
