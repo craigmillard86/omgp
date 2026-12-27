@@ -1502,9 +1502,10 @@ uint64_t CoreEngine::oldest_queued_retry() const {
         // writer. A released node's record has no mark (FR-010), so its item is not counted. Nor is
         // a retry held back with its unreachable module (#1352): it goes out neither now nor after
         // whatever waited for it, so it must hold nobody else back.
+        const bool retry = nodes_[node_index(item.node_id)].switch_yields_to_before != 0u &&
+                           !held_as_unreachable(item.node_id);
         // mutant-ok(equivalent, cxx_lt_to_le): no two items have the same order.
-        if (nodes_[node_index(item.node_id)].switch_yields_to_before != 0u &&
-            !held_as_unreachable(item.node_id) && item.order < oldest) {
+        if (retry && item.order < oldest) {
             oldest = item.order;
         }
     }
