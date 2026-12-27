@@ -1,0 +1,57 @@
+# Scenario: a queued Set is never issued to the module that inherited its target's node id; it is
+# refused at issue, and its report is suppressed and counted (#1470).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The outcome is pinned today
+# by tests/unit/test_core_params.cpp, "#1470: a queued Set whose id now belongs to another enrolment
+# is not issued, and its report is suppressed and counted". The `hold_callbacks:`/
+# `drain_callbacks:` steps, `expect_request_count` and the `source: host` counters below name runner
+# capabilities F4 does not have yet.
+#
+# WHICH GATE CONDITION THIS DRIVES. The Set is dropped here either because the id's record is not
+# Discovered yet (the older condition) or because its enrolment differs (#1470's). On the demand
+# order as it stands the older one is expected to fire first, since the parameter ring is drained
+# before a new module is identified; #1511 changes that order. The outcome asserted is the same.
+#
+# Verifies (once the runner exists): FR-009/FR-010/FR-023 with the 2026-12-26 ruling
+# (docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open design choices", item 7).
+name: f09-param-set-issued-after-reassign
+requirement: "#1470 (FR-009, FR-010 id reuse, FR-023; data-model.md §3/§6 enrol_generation)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 5                                      # slot 4 left spare for the hand-over
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/ts808.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  - drain_callbacks: {}                             # discovery's own events, delivered and forgotten
+  - expect_counter: {name: suppressed_param_reports, source: host, value: 0}
+
+  # A Set is queued, and slot 0's id changes hands before it is issued (FR-010: slot 4's module
+  # takes the lowest free id).
+  - hold_callbacks: {}
+  - set_param: {node: bp1/slot0, param: 9, scope: 1, value: 300}
+  - remove: {backplane: bp1, slot: 0}
+  - insert: {backplane: bp1, slot: 4, module: virtual-modules/dual-drive.json}
+  - advance_ms: 500
+  - expect: {node: bp1/slot4, state: READY}
+
+  # Never sent to the module that inherited the id; the host counts the report it withheld.
+  - expect_request_count: {target: bp1/slot4, opcode: SET_PARAM, count: 0}
+  - drain_callbacks: {}
+  - expect_event_count: {source: bp1/slot4, type: PARAM_SET_FAILED, count: 0}
+  - expect_counter: {name: suppressed_param_reports, source: host, value: 1}
+  - expect_counter: {name: dropped_deliveries, source: host, value: 0}
