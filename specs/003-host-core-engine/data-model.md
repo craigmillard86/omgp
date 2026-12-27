@@ -73,6 +73,13 @@ rejected `FailsValidation` there, since zero bytes carry none of protocol-l3 §4
 records: the ruling is "every descriptor", so there is no empty-descriptor exception (#1257,
 `docs/OPEN-QUESTIONS.md` 2026-12-22).
 
+*(Amended 2026-12-27, #1341.)* Cause (2) reads a `kind` code, so `protocol-l3` §4.2 "Unallocated
+enum codes" bounds it: a `PARAM` whose `kind` is a code this build does not know is exempt, and its
+`PARAM_ENUM` labels are ignored rather than rejected — refusing them would be kind-specific
+behaviour taken from an unallocated code. A label on a **known** non-ENUM kind is still
+`ParamEnumNotEnum`, and one naming no declared `PARAM` is still `DanglingParamEnum`. Which reading
+of #1259 ∩ §4.2 stands is PENDING (`docs/OPEN-QUESTIONS.md` 2026-12-27).
+
 ## 3. Node record (module)
 
 Fixed table, `LIMIT_max_nodes` entries, indexed by `node_id - ADDR_module_min` (R-05):

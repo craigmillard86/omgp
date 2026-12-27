@@ -87,10 +87,23 @@ def test_identify_response_layout():
     r = l3.IdentifyResp(1, 0, G.MT_TUBE_PREAMP, 612, 0x4A3F)
     assert l3.encode_identify_resp(r) == hx("01 00 03 64 02 3F 4A")
     assert l3.decode_identify_resp(hx("01 00 03 64 02 3F 4A")) == r
-    with raises("OutOfRange"):
-        l3.decode_identify_resp(hx("01 00 63 64 02 3F 4A"))  # module type 0x63 undefined
+    # INVERTED by #1341 (this asserted OutOfRange): protocol-l3 §4.2 "Unallocated enum codes" --
+    # module type 0x63 is undefined, and the response stays readable. Maintainer ruling 2026-12-22,
+    # docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 16.
+    assert l3.decode_identify_resp(hx("01 00 63 64 02 3F 4A")) == l3.IdentifyResp(1, 0, 0x63, 612, 0x4A3F)
+    for code in range(256):  # both directions, every code, byte for byte
+        wire = bytes([1, 0, code]) + hx("64 02 3F 4A")
+        decoded = l3.decode_identify_resp(wire)
+        assert decoded.module_type == code
+        assert l3.encode_identify_resp(decoded) == wire
+    with raises("OutOfRange"):  # wider than the field
+        l3.encode_identify_resp(l3.IdentifyResp(1, 0, 256, 612, 0))
     with raises("OutOfRange"):
         l3.encode_identify_resp(l3.IdentifyResp(1, 0, G.MT_TUBE_PREAMP, 2049, 0))
+    with raises("OutOfRange"):  # desc_len is still bounded when the type is unknown
+        l3.encode_identify_resp(l3.IdentifyResp(1, 0, 0x7F, 2049, 0))
+    with raises("OutOfRange"):
+        l3.decode_identify_resp(hx("01 00 7F 01 08 3F 4A"))
 
 
 def test_read_desc_request_and_response():

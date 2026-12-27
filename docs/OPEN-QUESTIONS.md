@@ -9850,3 +9850,64 @@ answer used to erase them (read from `account_overrun()`, not demonstrated by a 
 `data-model.md` §9 amendments item 14 authorises ride with this entry's PR. **Supersedes:** none.
 **Related:** #1322, #699, PR #1297, item 14 of the 2026-12-22 f3-core rulings, the 2026-10-08
 entries named above, spec FR-028, SC-007, R-11.
+
+---
+
+## 2026-12-27 — A `PARAM_ENUM` on a `PARAM` of UNALLOCATED kind: #1259's rejection and §4.2's admission are in tension (#1341, #1259)
+
+**Context.** Two maintainer rulings one day apart point opposite ways for one input: a descriptor
+whose `PARAM` carries a `kind` code this build does not know, labelled by a `PARAM_ENUM`.
+
+- **#1259 (ruling 2026-12-21, the entry above):** "A `PARAM_ENUM` must name a `PARAM` whose `kind`
+  is ENUM; a label on a param of any other kind is rejected like a dangling reference."
+  `admit_descriptor` returns `ParamEnumNotEnum`.
+- **#1341 (ruling 2026-12-22, item 16), as amended into `docs/protocol-l3.md` §4.2 "Unallocated
+  enum codes":** "a `PARAM.kind` value this host does not know is **not** a fault … the descriptor
+  is admitted … a parameter of unknown kind is exposed to the application with its raw `kind` code
+  and given no kind-specific behaviour. Every other admission check still applies."
+
+On `main` the question did not arise: the `PARAM` failed the code-set check, did not decode, and so
+declared nothing — the verdict was `DanglingParamEnum`. #1341 makes the `PARAM` decode, so the
+label now resolves, and the two rulings meet. Raised by the red-team pass on PR #1524 (finding 1,
+@`7510b79`); that PR's first head answered it the other way, in a test comment, which CLAUDE.md's
+working agreements do not allow — hence this entry.
+
+**The two readings.**
+
+- *Reject (`ParamEnumNotEnum`).* "Every other admission check still applies", and #1259's check is
+  one of them. An unknown kind is not ENUM, so the label is wrong.
+- *Admit, label ignored.* The condition `kind != KIND_ENUM` reads an unallocated code and decides
+  from it, which is the "kind-specific behaviour" §4.2 withholds: it treats "unknown" as "known
+  not-enum". A module from a newer build that allocates an enum-like kind and labels it the way
+  §4.1 record 0x21 intends is then refused **wholesale** — the module never appears — which is the
+  one outcome §4.2 was amended to prevent, and the opposite shape to CLAUDE.md rule 7 ("unknown
+  event types are ignored", not escalated). "Every other admission check" is then read as every
+  check whose trigger is not the unallocated code itself.
+
+**Recommendation, and what is built pending the ruling: admit, the label carrying no meaning.**
+§4.2 is the later text, is the more specific one (it is about exactly this field), and is in an
+authoritative document, where #1259's wording is a *proposed* §4 amendment this repo has not made.
+CLAUDE.md's "the documents win" therefore settles it as a safe default. Concretely,
+`admit_descriptor` exempts from the #1259 check a `PARAM` whose `kind` is no code in
+`PARAM_KIND_CODES`; a label on a **known** non-ENUM kind still rejects, and a label naming no
+declared `PARAM` is still `DanglingParamEnum`.
+
+**What the recommendation costs if the maintainer rules the other way.** A descriptor this build
+admits would then be refused. Nothing is cached across the change (admission runs on every read),
+and the reverse edit is the one condition. No wire format, no opcode and no golden vector depends
+on it.
+
+**Claim labels (CLAUDE.md rule 11).** The behaviour is **demonstrated by**
+`tests/unit/test_core_descriptor_admission.cpp`, "#1341: a PARAM_ENUM labelling a PARAM of unknown
+kind is admitted …" (three unknown kinds, both record orders, at pass and at rig level) and, for
+the unchanged half, "#1259: a PARAM_ENUM labelling a declared PARAM whose kind is not ENUM is
+rejected ParamEnumNotEnum — every non-ENUM kind" and the `DanglingParamEnum` cases. That no other
+site in `core/` decides anything from `PARAM.kind` is a **control on the current contents of the
+repo** (grep at this head), not a guarantee.
+
+**Ruling:** PENDING — human, on which reading stands. **Amends:** none by itself; the
+`core/descriptor_admission.hpp` contract comment and `specs/003-host-core-engine/data-model.md` §7
+are brought into line with the recommendation in the PR that carries it. **Supersedes:** none — it
+does not overturn the 2026-12-21 #1259 entry or item 16 of 2026-12-22; it reads where they meet.
+**Related:** #1341, #1259, #1257, PR #1524, `docs/protocol-l3.md` §4.1 record 0x21 and §4.2,
+CLAUDE.md rule 7.

@@ -1,0 +1,66 @@
+# Scenario: a module of a class this host does not know, with a parameter of a kind this host does
+# not know, is discovered and used like any other, beside a module whose descriptor is refused for
+# another reason (#1341; protocol-l3 §4.2 "Unallocated enum codes"; maintainer ruling 2026-12-22,
+# docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 16).
+#
+# NOT EVIDENCE YET, as for f7-descriptor-invalid.yaml: there is no scenario runner on main, so
+# tools/scenario_lint.py checks this file's shape only. The same outcomes are pinned by
+# tests/unit/test_core_descriptor_admission.cpp, "#1341: a descriptor of unknown MODULE_TYPE carrying
+# a PARAM of unknown kind is admitted, ...", "#1341: a PARAM_ENUM labelling a PARAM of unknown kind
+# is admitted ..." and "#1341: every other admission check still rejects ...", and by
+# tests/unit/test_core_discovery.cpp, "#1341: a node whose IDENTIFY answer carries a module_type this
+# build does not know leaves Identifying ...". The `override:` keys name virtual-module behaviours
+# F4 does not have yet; they are configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): bp1/slot0 answers IDENTIFY with module_type 0x7F and serves a
+# descriptor with the same MODULE_TYPE and an extra PARAM of kind 0x40, labelled by a PARAM_ENUM.
+# The host asks it to identify itself once, reads the descriptor, discovers it, reports no rejection,
+# and sends its SET_PARAM: an unallocated kind gets no kind-specific behaviour, so the label carries
+# no meaning rather than refusing the module (§4.2; docs/OPEN-QUESTIONS.md 2026-12-27, PENDING).
+# bp1/slot1 serves the same unknown kind with a PARAM_ENUM naming a param_id no PARAM declares: every
+# other admission check still applies, so it is rejected DANGLING_PARAM_ENUM. bp2/slot0 is the
+# unmodified control.
+name: f7-descriptor-future-codes
+requirement: "#1341 (protocol-l3 §4.2: an unallocated MODULE_TYPE or PARAM.kind code is not a fault)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override:                                         # CRC recomputed over the edited descriptor
+        module_type: 0x7F                               # IDENTIFY and MODULE_TYPE alike
+        descriptor_append:
+          param: {param_id: 0xEE, scope: 0xFF, kind: 0x40, default: 0, name: "x"}
+          param_enum: {param_id: 0xEE, index: 0, label: "x"}   # labels the unknown-kind param
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+      override:
+        descriptor_append:
+          param: {param_id: 0xEE, scope: 0xFF, kind: 0x40, default: 0, name: "x"}
+          param_enum: {param_id: 0xEF, index: 0, label: "x"}   # names a param_id nothing declares
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json            # unmodified control
+
+script:
+  - boot: {}
+  - advance_ms: 200                                     # enrolment, IDENTIFY and the full read
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp2/slot0, state: READY}
+  - expect_event: {source: bp1/slot1, type: NODE_DESCRIPTOR_REJECTED, status: DANGLING_PARAM_ENUM}
+  - expect_request_count: {target: bp1/slot0, opcode: IDENTIFY, count: 1}  # answered, so not retried
+  - set_param: {node: bp1/slot0, param: 0xEE, value: 100}
+  - advance_ms: 1500
+  - expect_request_count: {target: bp1/slot0, opcode: SET_PARAM, count: 1}
+  - expect_request_count: {target: bp1/slot0, opcode: IDENTIFY, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, count: 0}
+  - expect_event_count: {source: bp1/slot1, type: NODE_DESCRIPTOR_REJECTED, count: 1}
