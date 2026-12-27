@@ -469,34 +469,17 @@ unit_sources_plain() {
 # test_core_events): total 12718014 over 36 binaries, floor total-5 = 12718009. Falsifier, demonstrated
 # there: at 12718015, one above the total, `./pipeline.sh unit` printed "executed check count (12718014)
 # below floor (12718015)".
-# Raised again 2026-12-27 by #1431 (the yield cases in test_core_events, including the FR-020 floor
-# case added in review-fix round 1), on this branch's tree, which merges main at #1522 (9c44c5a):
-# total 12922844 over 36 binaries, floor total-5 = 12922839 — demonstrated by `./pipeline.sh unit`
-# at this head, "100% tests passed out of 36", "unit: executed 12922844 check(s) (ctest path)".
-# PER-BINARY: the 36 EXECUTED lines of that run's build/native/Testing/Temporary/LastTest.log sum to
-# the printed 12922844, the smallest being test_link_interfaces at 6 checks and the next test_smoke
-# at 8 (test_core_events itself contributes 2095909). So total-6 = 12922838 is BELOW this floor:
-# deleting even the smallest binary entirely reds the gate. Arithmetic over that run's lines and a
-# property of the repo's current contents, not a guarantee.
-# WHICH ENVIRONMENT: measured locally on this branch.
-# A later main commit that ADDS checks re-opens the margin (gate weaker, never falsely red);
-# one that REMOVES checks could push CI below this floor (falsely red), as the notes above record.
-# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=12922845, one above the total,
-# `./pipeline.sh unit` printed "executed check count (12922844) below floor (12922845)" and did not
-# reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
-# reverted to total-5 before commit).
-# RE-MEASURED 2026-12-27 on the tree of the commit that set this value, with main at 726c721 (#1352,
-# #1240) merged in. test_core_events is 3530492 checks: #1431's slowest cases keep one flag per run where
-# the inner loop once asserted, so that the mutation run can finish. An earlier head of this branch
-# carried 20663474; main never did, and its own 12718009 is raised here, not lowered.
-# Total 18498868 over 36 binaries, floor total-5 = 18498863: "100% tests passed, 0 tests failed out of
-# 36", "unit: executed 18498868 check(s) (ctest path)". The smallest binary, test_link_interfaces, is 6
-# checks, so ON THAT TREE dropping any whole binary reds the gate. A later main commit that adds checks
-# widens the margin again (gate weaker, never falsely red).
-# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=18498869, one above that total,
-# `./pipeline.sh unit` printed "executed check count (18498868) below floor (18498869)" and exited
-# non-zero while all 36 binaries passed (constant set to total-5 before commit).
-UNIT_TEST_FLOOR=18498863
+# Raised again 2026-12-27 by #1348 (the lifecycle ring's reserve cases), on the tree that merges main
+# at 806a333: total 17317618 over 36 binaries, floor total-5 = 17317613. Falsifier, demonstrated
+# there: at 17317619, one above the total, `./pipeline.sh unit` printed "executed check count
+# (17317618) below floor (17317619)".
+# Raised again 2026-12-27 by #1431 (the yield cases in test_core_events), on the tree that merges main
+# at a208d00 (#1348): total 18864119 over 36 binaries, floor total-5 = 18864114. #1431's slowest
+# cases keep one flag per run where the inner loop once asserted, so that the mutation run can
+# finish; an earlier head of that branch therefore carried a higher value, which main never did.
+# Falsifier, demonstrated there: at 18864120, one above the total, `./pipeline.sh unit` printed
+# "executed check count (18864119) below floor (18864120)".
+UNIT_TEST_FLOOR=18864114
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

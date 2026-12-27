@@ -1,0 +1,56 @@
+# Scenario: a chatty module against an application that never drains, while a second backplane goes
+# away (#1348; spec FR-016, FR-017, FR-021, FR-022, User Story 5; data-model.md §8a as amended by
+# the maintainer ruling of 2026-12-22, "reserve headroom").
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only and asserts nothing about
+# the host-core today. The behaviour is pinned, for now, by the `#1348: ...` cases in
+# tests/unit/test_core_callback_queue.cpp and tests/unit/test_core_events.cpp. (CLAUDE.md names
+# tests/scenarios/SCHEMA.md as the scenario schema; that file does not exist, so this follows the
+# shape of the committed scenarios.)
+#
+# Verifies (once the runner exists): the application stops draining and bp1's module reports events
+# for longer than the §8a lifecycle ring can hold, so module events are refused and counted. bp2
+# then goes silent. Its BackplaneSuspect/BackplaneOffline and its module's NodeSuspect/NodeOffline
+# take the slots module events cannot fill, so all four are there when the application drains again.
+name: f3-event-flood-reserve
+requirement: "spec-003 FR-016, FR-017, FR-021, FR-022, US5 (data-model.md §8a; #1348)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/ts808.json
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/ts808.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp2/slot0, state: READY}
+  # The application stops draining. 200 queued events is more than the ring's LIMIT_max_nodes slots
+  # and fewer than FR-026's run of 256, so the node is not faulted and the flood is the only cause.
+  - app: {drain: false}
+  - queue_events: {source: bp1/slot0, type: FAULT_RAISED, count: 200}
+  - advance_ms: 1000
+  - expect_counter: {name: dropped_lifecycle_deliveries, at_least: 1}   # module events, refused
+  # bp2 goes silent with the application still not draining, for longer than trunk §7's dwell.
+  - override: {source: bp2, answer: silence}
+  - advance_ms: 1500
+  - expect: {node: bp2/slot0, state: OFFLINE}
+  # The application drains again: nothing about bp2 was crowded out by bp1's events.
+  - app: {drain: true}
+  - advance_ms: 50
+  - expect_event_count: {source: bp2, type: BACKPLANE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp2, type: BACKPLANE_OFFLINE, count: 1}
+  - expect_event_order: {source: bp2/slot0, types: [NODE_SUSPECT, NODE_OFFLINE]}

@@ -30,14 +30,18 @@
 using omgp::core::CoreCallbacks;
 using omgp::core::CoreEngine;
 using omgp::core::DiscoveryState;
+using omgp::core::kLifecycleReserveSlots;
 using omgp::core::LifecycleEvent;
 using omgp::core::LifecycleKind;
 using omgp::core::ParamRequestId;
 using omgp::core::ParamResult;
+using omgp::core::reserved_lifecycle_kind;
 
 // The ring capacity under test, by its generated symbol — never the literal 128
 // (data-model.md §8a "Limits", protocol/omgp-protocol.yaml limits.max_nodes).
 static constexpr size_t kCap = omgp::LIMIT_max_nodes;
+// #1348: the lifecycle ring's depth for a kind the reserve is not for (data-model.md §8a).
+static constexpr size_t kOpenCap = kCap - kLifecycleReserveSlots;
 
 // --- the test-only enqueue seam ---------------------------------------------------------------
 // core/core_engine.hpp declares `struct CoreEngineTestSeam;` and befriends it without ever
@@ -71,6 +75,12 @@ struct CoreEngineTestSeam {
     static void set_node(CoreEngine& engine, size_t index, DiscoveryState discovery, bool in_use) {
         engine.nodes_[index].discovery = discovery;
         engine.nodes_[index].in_use = in_use;
+    }
+    // #1348: the lifecycle ring's occupancy, which the public API does not expose. The reserve is a
+    // rule about occupancy, so the cases below read it at every step rather than infer it from what
+    // a drain delivers.
+    static size_t lifecycle_size(const CoreEngine& engine) {
+        return engine.pending_lifecycle_.size();
     }
 };
 } // namespace core
@@ -496,6 +506,23 @@ TEST_CASE("the lifecycle ring refuses the NEWEST enqueue when full, counts it, a
         REQUIRE(rig.rec.node_ids[i] == static_cast<uint8_t>(i));
     }
     REQUIRE(rig.engine.dropped_deliveries() == 1);
+
+    // #1348: the same rule one limit earlier for a kind the reserve is not for. It too refuses the
+    // NEWEST and keeps the oldest, in order.
+    const unsigned before = rig.rec.lifecycle_calls;
+    rig.rec.lifecycle_calls = 0;
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        REQUIRE(Seam::enqueue_lifecycle(
+            rig.engine, lifecycle(LifecycleKind::ModuleEvent, static_cast<uint8_t>(i))));
+    }
+    REQUIRE_FALSE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 0xEE)));
+    REQUIRE(rig.engine.dropped_deliveries() == 2);
+    rig.engine.drain_callbacks();
+    REQUIRE(before == kCap);
+    REQUIRE(rig.rec.lifecycle_calls == kOpenCap);
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        REQUIRE(rig.rec.node_ids[i] == static_cast<uint8_t>(i));
+    }
 }
 
 TEST_CASE("the param-result ring refuses the NEWEST enqueue when full, counts it, and keeps the "
@@ -521,6 +548,16 @@ TEST_CASE("the param-result ring refuses the NEWEST enqueue when full, counts it
     REQUIRE(rig.rec.values[0] == 0x100);
     REQUIRE(rig.rec.ids[kCap - 1] == static_cast<ParamRequestId>(kCap - 1));
     REQUIRE(rig.rec.values[kCap - 1] == static_cast<uint16_t>(0x100 + kCap - 1));
+
+    // #1348 reserves nothing in THIS ring: with the lifecycle ring at its module-event limit it
+    // still takes all kCap results.
+    while (Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 0))) {
+    }
+    for (size_t i = 0; i < kCap; ++i) {
+        REQUIRE(Seam::enqueue_param_result(rig.engine, static_cast<ParamRequestId>(i),
+                                           ok_result(static_cast<uint16_t>(i))));
+    }
+    REQUIRE(rig.engine.dropped_param_result_deliveries() == 1); // the one refusal above
 }
 
 TEST_CASE("the two pending rings are independent", "[core][callbacks]") {
@@ -587,6 +624,200 @@ TEST_CASE("#1061: a refused lifecycle push and a refused param-result push are c
     CHECK(rig.engine.dropped_lifecycle_deliveries() == 3);
     CHECK(rig.engine.dropped_param_result_deliveries() == 2);
     CHECK(rig.engine.dropped_deliveries() == 5);
+}
+
+// --- #1348: the lifecycle ring's reserve ------------------------------------------------------
+// data-model.md §8a as amended by the maintainer ruling of 2026-12-22 (docs/OPEN-QUESTIONS.md
+// "Maintainer rulings on the f3-core backlog", item 15): module events cannot fill the ring's last
+// slots, which are kept for presence and health notices (spec FR-017/FR-022).
+
+namespace {
+
+// The classification this file expects, restated here so that the engine's own table is compared
+// with something. No default label: under -Wall -Werror a kind appended to LifecycleKind does not
+// compile until someone decides, here as well as in core/, which side it is on.
+enum class Side { Reserved, Open, NotAKind };
+
+Side expected_side(LifecycleKind kind) {
+    switch (kind) {
+    case LifecycleKind::NodeDiscovered:
+    case LifecycleKind::NodeRemoved:
+    case LifecycleKind::NodeRediscovered:
+    case LifecycleKind::NodeSuspect:
+    case LifecycleKind::NodeOffline:
+    case LifecycleKind::NodeRecovered:
+    case LifecycleKind::BackplaneSuspect:
+    case LifecycleKind::BackplaneOffline:
+    case LifecycleKind::BackplaneRecovered:
+    case LifecycleKind::BusFault:
+    case LifecycleKind::BusRecovered:
+    case LifecycleKind::NodeEventFault:
+    case LifecycleKind::NodeEventFaultCleared:
+        return Side::Reserved;
+    case LifecycleKind::ModuleEvent:
+    case LifecycleKind::ChannelSettled:
+    case LifecycleKind::ChannelSwitchTimedOut:
+    case LifecycleKind::ChannelSwitchRefused:
+    case LifecycleKind::ParamSetFailed:
+    case LifecycleKind::Demoted:
+    case LifecycleKind::DemotionCleared:
+    case LifecycleKind::NodeIdPoolExhausted:
+    case LifecycleKind::NodeBusyBackoff:
+    case LifecycleKind::NodeBusyBackoffCleared:
+    case LifecycleKind::NodeDescriptorUnreadable:
+    case LifecycleKind::NodeDescriptorChanged:
+    case LifecycleKind::NodeDescriptorRejected:
+        return Side::Open;
+    }
+    return Side::NotAKind;
+}
+
+// Offers `n` ModuleEvents with no drain and returns how many the ring took.
+size_t flood(CoreEngine& engine, size_t n) {
+    size_t taken = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (Seam::enqueue_lifecycle(
+                engine, lifecycle(LifecycleKind::ModuleEvent, static_cast<uint8_t>(i)))) {
+            ++taken;
+        }
+        REQUIRE(Seam::lifecycle_size(engine) <= kOpenCap);
+    }
+    return taken;
+}
+
+} // namespace
+
+TEST_CASE("#1348: a ModuleEvent flood stops at LIMIT_max_nodes - kLifecycleReserveSlots and leaves "
+          "the reserve empty",
+          "[core][callbacks][reserve]") {
+    Rig rig;
+    CHECK(flood(rig.engine, 3 * kCap) == kOpenCap);
+    CHECK(Seam::lifecycle_size(rig.engine) == kOpenCap);
+}
+
+TEST_CASE("#1348: a NodeOffline offered after an undrained ModuleEvent flood is ACCEPTED and "
+          "delivered",
+          "[core][callbacks][reserve]") {
+    Rig rig;
+    for (size_t i = 0; i < 2 * kCap; ++i) {
+        (void)Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 0x20));
+    }
+    const uint32_t dropped = rig.engine.dropped_deliveries();
+    REQUIRE(dropped > 0); // the flood really did outrun the ring
+
+    CHECK(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::NodeOffline, 0x21)));
+    CHECK(rig.engine.dropped_deliveries() == dropped);
+
+    rig.engine.drain_callbacks();
+    // Last, not first: the reserve is room, not priority, so enqueue order still holds.
+    REQUIRE(rig.rec.lifecycle_calls == kOpenCap + 1);
+    CHECK(rig.rec.kinds[kOpenCap] == LifecycleKind::NodeOffline);
+    CHECK(rig.rec.node_ids[kOpenCap] == 0x21);
+}
+
+TEST_CASE("#1348: the reserve admits at least kLifecycleReserveSlots health/presence notices "
+          "back-to-back with no drain",
+          "[core][callbacks][reserve]") {
+    for (const LifecycleKind kind :
+         {LifecycleKind::NodeSuspect, LifecycleKind::NodeRemoved, LifecycleKind::NodeDiscovered,
+          LifecycleKind::BusFault, LifecycleKind::NodeEventFault}) {
+        CAPTURE(static_cast<unsigned>(kind));
+        Rig rig;
+        for (size_t i = 0; i < 2 * kCap; ++i) {
+            (void)Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 0));
+        }
+        const uint32_t dropped = rig.engine.dropped_deliveries();
+        for (size_t i = 0; i < kLifecycleReserveSlots; ++i) {
+            CHECK(Seam::enqueue_lifecycle(rig.engine, lifecycle(kind, static_cast<uint8_t>(i))));
+        }
+        CHECK(rig.engine.dropped_deliveries() == dropped);
+        // The reserve is finite and still drop-newest: one notice more is refused and counted.
+        CHECK_FALSE(Seam::enqueue_lifecycle(rig.engine, lifecycle(kind, 0xEE)));
+        CHECK(rig.engine.dropped_deliveries() == dropped + 1);
+    }
+}
+
+TEST_CASE("#1348: a mass departure still fills all LIMIT_max_nodes slots — the reserve does not "
+          "shrink the ring for reserved kinds",
+          "[core][callbacks][reserve]") {
+    Rig rig;
+    for (size_t i = 0; i < kCap; ++i) {
+        REQUIRE(Seam::enqueue_lifecycle(
+            rig.engine, lifecycle(LifecycleKind::NodeRemoved, static_cast<uint8_t>(i))));
+    }
+    CHECK(Seam::lifecycle_size(rig.engine) == kCap);
+    CHECK(rig.engine.dropped_deliveries() == 0);
+    rig.engine.drain_callbacks();
+    CHECK(rig.rec.lifecycle_calls == kCap);
+}
+
+TEST_CASE("#1348: every LifecycleKind is classified reserved or not, with no default",
+          "[core][callbacks][reserve]") {
+    // Walks the enumerators from 0 until expected_side() no longer names one, so a kind appended
+    // later is walked too. Each is checked twice: against core/'s table, and against what the
+    // engine does with it once a flood has filled every slot outside the reserve.
+    size_t reserved = 0;
+    size_t open = 0;
+    for (unsigned k = 0; expected_side(static_cast<LifecycleKind>(k)) != Side::NotAKind; ++k) {
+        const auto kind = static_cast<LifecycleKind>(k);
+        const bool want = expected_side(kind) == Side::Reserved;
+        CAPTURE(k, want);
+        CHECK(reserved_lifecycle_kind(kind) == want);
+
+        Rig rig;
+        for (size_t i = 0; i < kOpenCap; ++i) {
+            REQUIRE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 0)));
+        }
+        CHECK(Seam::enqueue_lifecycle(rig.engine, lifecycle(kind, 1)) == want);
+        want ? ++reserved : ++open;
+    }
+    // The walk visited every enumerator: 26 today, NodeDescriptorRejected the last.
+    CHECK(reserved == 13);
+    CHECK(open == 13);
+    CHECK(reserved + open == static_cast<size_t>(LifecycleKind::NodeDescriptorRejected) + 1);
+}
+
+TEST_CASE("#1348: a refused ModuleEvent is still counted in dropped_deliveries() and queues "
+          "nothing (drop-newest unchanged)",
+          "[core][callbacks][reserve]") {
+    Rig rig;
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        REQUIRE(Seam::enqueue_lifecycle(
+            rig.engine, lifecycle(LifecycleKind::ModuleEvent, static_cast<uint8_t>(i))));
+    }
+    REQUIRE(rig.engine.dropped_deliveries() == 0);
+
+    for (uint32_t n = 1; n <= 3; ++n) {
+        CHECK_FALSE(
+            Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 0xEE)));
+        CHECK(rig.engine.dropped_deliveries() == n);
+        CHECK(rig.engine.dropped_lifecycle_deliveries() == n);
+        CHECK(rig.engine.dropped_param_result_deliveries() == 0);
+        CHECK(Seam::lifecycle_size(rig.engine) == kOpenCap);
+    }
+
+    rig.engine.drain_callbacks();
+    REQUIRE(rig.rec.lifecycle_calls == kOpenCap);
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        REQUIRE(rig.rec.node_ids[i] == static_cast<uint8_t>(i));
+    }
+}
+
+TEST_CASE("#1348: the reserve is the ring's last slots, whoever holds the others, and a drain "
+          "gives them back",
+          "[core][callbacks][reserve]") {
+    // The rule reads occupancy alone. Notices outside the reserve take slots a module event could
+    // have had, so a ring holding kOpenCap of them refuses the first module event.
+    Rig rig;
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        REQUIRE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::NodeDiscovered, 1)));
+    }
+    CHECK_FALSE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 2)));
+
+    // One delivery frees one slot, for exactly one module event.
+    rig.engine.drain_callbacks(1);
+    CHECK(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 2)));
+    CHECK_FALSE(Seam::enqueue_lifecycle(rig.engine, lifecycle(LifecycleKind::ModuleEvent, 2)));
 }
 
 TEST_CASE("a default drain delivers what was pending when it was called, not what a callback "

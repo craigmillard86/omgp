@@ -507,6 +507,31 @@ struct ParamResultDelivery { ParamRequestId id; ParamResult result; };
 // uint32_t dropped_param_result_deliveries_ = 0;  // ring; the two always sum to the total
 ```
 
+*(Amended 2026-12-26, #1348: maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on the f3-core backlog", item 15.)* **The lifecycle ring's reserve.** The last
+`kLifecycleReserveSlots` slots of `pending_lifecycle_` (`LIMIT_max_nodes / 16`, 8 of 128) accept
+only the *reserved* kinds:
+
+- presence: `NodeDiscovered`, `NodeRemoved`, `NodeRediscovered` (spec FR-017);
+- health and bus state: `NodeSuspect`, `NodeOffline`, `NodeRecovered`, `BackplaneSuspect`,
+  `BackplaneOffline`, `BackplaneRecovered`, `BusFault`, `BusRecovered` (FR-022, R-03);
+- the event fault: `NodeEventFault`, `NodeEventFaultCleared` (FR-026), so that a flood cannot
+  suppress the report that it is a flood.
+
+Every other kind, `ModuleEvent` included, is refused once the ring holds
+`LIMIT_max_nodes - kLifecycleReserveSlots` notices, whatever their kinds. For those kinds, "a full
+ring" and "no room" in this document and in the comments that cite it mean that limit. The rest of
+the rule is unchanged: the refusal is of the newest and is counted, nothing is evicted, and delivery
+stays in enqueue order, so the reserve is room and not priority. Reserved kinds may fill the whole
+ring. `pending_param_results_` has no reserve. A `ParamSetFailed` for a queued Set whose node has
+left is carried over, not counted, when this limit leaves no room for it (§6, FR-023).
+
+What this gives is that no run of module events, however long, takes the last
+`kLifecycleReserveSlots` slots. It does not give "no health notice is ever lost": more reserved
+notices than the ring has free slots still overflow it, and the surplus is counted. The depth and
+the event-fault classification were ratified on 2026-12-27 (`docs/OPEN-QUESTIONS.md` 2026-12-26,
+#1348).
+
 *(Amended 2026-12-22, #1113.)* **Per-stream counts (#1061).** Every refusal increments
 `dropped_deliveries_` and exactly one of the two per-stream counts, so an application can tell a
 lost lifecycle notice from a lost parameter result; `dropped_deliveries()` keeps its meaning (the
