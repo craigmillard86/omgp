@@ -3536,3 +3536,120 @@ TEST_CASE("begin_desc_chunk: the offset asked for is the offset recorded for the
     REQUIRE(Bk::tx_node(engine) == 0x10);
     REQUIRE(Bk::demand_issued(engine));
 }
+
+// =================================================================================================
+// #1356: IDENTIFY and BP_SLOT_MAP answers are accepted only from the node that was asked
+// =================================================================================================
+//
+// protocol-l3 §3: a response's node_id is its source. Both forged ids below name a module in the
+// answering backplane's own slots, which #158's receiver rule (trunk §5) accepts.
+
+namespace {
+
+constexpr uint32_t kForgedSuperframes = 12;
+
+} // namespace
+
+TEST_CASE("#1356: an IDENTIFY answer naming another slot's module teaches the asked node nothing; "
+          "the node stays Identifying, is asked again, and a faithful answer then identifies it") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    // Two DIFFERENT descriptors, so a foreign identity would start a read rather than hit the
+    // cache.
+    const Descriptor first = make_descriptor(0x1356, 1, 1, omgp::MODULE_TYPE_CODES[0], 80);
+    const Descriptor second = make_descriptor(0x1357, 1, 1, omgp::MODULE_TYPE_CODES[1], 90);
+    BackplaneScript script{bp, 2, 0b01u, omgp::MODULE_TYPE_CODES[0], &first, false, false};
+    rig.install(script);
+    rig.run_until([&] { return rig.discovered_count() == 1u; }, kConvergeSuperframes, byte_us());
+    const uint8_t other = rig.in_use_ids().at(0);
+
+    // The module in slot 1 arrives; every answer from here names slot 0's module.
+    script.module_type = omgp::MODULE_TYPE_CODES[1];
+    script.descriptor = &second;
+    rig.reoccupy(script, 0b11u, 0b10u);
+    const uint8_t bits[1] = {0b11u};
+    omgp::l3::BpSlotMapResp map{};
+    map.slot_count = 2;
+    map.occupied.data = bits;
+    map.occupied.len = 1;
+    map.changed.data = bits;
+    map.changed.len = 1;
+    engine.reconcile_slot_map(bp, map, rig.now_us());
+    REQUIRE(rig.in_use_count() == 2u);
+    const uint8_t asked = rig.in_use_ids().at(1);
+    REQUIRE(asked != other);
+    rig.node().set_answer_node_id(bp, other);
+
+    rig.run_to_superframe(rig.transcript().last_superframe() + kForgedSuperframes, byte_us());
+
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, asked) >= 2u); // asked, and asked again
+    const NodeRecord& node = Bk::node(engine, asked);
+    CHECK(engine.discovery_state(asked) == DiscoveryState::Identifying);
+    CHECK(node.module_type == 0u);
+    CHECK(node.desc_len == 0u);
+    CHECK(node.desc_crc == 0u);
+    CHECK_FALSE(node.attach_crc_known);
+    CHECK(node.attach_crc == 0u);
+    CHECK(Bk::find(engine, omgp::MODULE_TYPE_CODES[1], static_cast<uint16_t>(second.bytes.size()),
+                   second.crc) == nullptr);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, asked) == 0u);
+    CHECK(engine.discarded_responses(bp) == 0u); // #158's rule refused none of them
+
+    // The accepted-path twin: the same rig, answering faithfully.
+    rig.node().clear_answer_node_id(bp);
+    rig.run_until([&] { return engine.discovery_state(asked) == DiscoveryState::Discovered; },
+                  kConvergeSuperframes, byte_us());
+    CHECK(node.module_type == omgp::MODULE_TYPE_CODES[1]);
+    CHECK(node.desc_crc == second.crc);
+}
+
+TEST_CASE("#1356: a BP_SLOT_MAP answer naming one of the backplane's own modules is not reconciled "
+          "— it assigns no slot and releases none; the faithful answer then does") {
+    // What the forged map says, and how many ids are in use once a faithful one is believed.
+    struct Case {
+        uint32_t occupied;
+        size_t in_use_after;
+    };
+    const Case c = GENERATE(Case{0b11u, 2u}, Case{0b00u, 0u});
+    INFO("forged occupancy " << c.occupied);
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const Descriptor desc = make_descriptor(0x1356, 1, 1, omgp::MODULE_TYPE_CODES[0], 80);
+    const BackplaneScript script{bp, 2, 0b01u, omgp::MODULE_TYPE_CODES[0], &desc, false, false};
+    rig.install(script);
+    rig.run_until([&] { return rig.discovered_count() == 1u; }, kConvergeSuperframes, byte_us());
+    const uint8_t module = rig.in_use_ids().at(0);
+
+    rig.reoccupy(script, c.occupied, 0b11u);
+    rig.node().set_answer_node_id(bp, module);
+    const size_t polls_before = rig.transcript().count_for(omgp::OP_BP_SLOT_MAP, bp);
+    rig.run_to_superframe(rig.transcript().last_superframe() + kForgedSuperframes, byte_us());
+
+    REQUIRE(rig.transcript().count_for(omgp::OP_BP_SLOT_MAP, bp) >= polls_before + 2u);
+    CHECK(rig.in_use_count() == 1u);
+    CHECK(engine.node_in_use(module));
+    CHECK(engine.discovery_state(module) == DiscoveryState::Discovered);
+    CHECK(engine.discarded_responses(bp) == 0u);
+
+    rig.node().clear_answer_node_id(bp); // the accepted-path twin
+    rig.run_until([&] { return rig.in_use_count() == c.in_use_after; }, kConvergeSuperframes,
+                  byte_us());
+}
+
+TEST_CASE("#1356: scope boundary — a READ_DESC answer naming the backplane, not the module asked, "
+          "is still accepted") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const Descriptor desc = make_descriptor(0x1, 0x2, 0x3, 0x01, 100);
+    const uint16_t len = static_cast<uint16_t>(desc.bytes.size());
+    Bk::put_reading(engine, omgp::ADDR_module_min, 0x01, len, desc.crc);
+    DescriptorCacheEntry* e = Bk::claim(engine, 0x01, len, desc.crc);
+    REQUIRE(e != nullptr);
+    ForgedAnswer chunk;
+    chunk.set_chunk(omgp::ADDR_backplane_min, 0, desc.bytes.data(), 40);
+    Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, omgp::ADDR_module_min, 0, 0);
+    Bk::complete_request(engine, chunk.ev, 20);
+    CHECK(e->received == 40u);
+}

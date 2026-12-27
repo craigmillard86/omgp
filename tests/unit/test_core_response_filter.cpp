@@ -853,3 +853,40 @@ TEST_CASE(
         CHECK(rig.engine().discarded_responses(static_cast<uint8_t>(a)) == 0u);
     }
 }
+
+// =================================================================================================
+// #1356: the addressee check, additional to the receiver rule above
+// =================================================================================================
+
+TEST_CASE(
+    "#1356: refused answers are failed transactions — a backplane whose GET_PARAM answers all "
+    "name itself, which #158 accepts, reaches SUSPECT on trunk §7's ordinary path") {
+    Rig rig;
+    const uint8_t module = rig.bring_up(kBp1);
+    rig.arm_answering(kBp1);
+    rig.recorder().clear();
+    // Its own polls still name it faithfully, so every failure below is a refused Get.
+    rig.forge(kBp1, kBp1);
+    for (unsigned i = 0; i < 64u; ++i) {
+        ParamRequestId id = 0;
+        REQUIRE(rig.engine().get_param(module, kParamId, kParamScope, id) == CoreStatus::Ok);
+    }
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  kHorizon);
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, kBp1) == 1u);
+    CHECK(total_discards(rig.engine()) == 0u);
+}
+
+TEST_CASE(
+    "#1356: scope boundary — a GET_STATUS answer naming a module in the backplane's own slot is "
+    "still a valid response") {
+    // BP_SLOT_MAP and GET_STATUS alternate, and the forged slot maps are refused. Refusing the
+    // status answers as well would leave no success between them, and SUSPECT would follow.
+    Rig rig;
+    const uint8_t module = rig.bring_up(kBp1);
+    rig.recorder().clear();
+    rig.forge(kBp1, module);
+    rig.run_superframes(60u);
+    CHECK(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
+    CHECK(total_discards(rig.engine()) == 0u);
+}
