@@ -1152,7 +1152,7 @@ TEST_CASE("FR-028: a transaction that never ANSWERS is a trunk fault, not a budg
     rig.engine().drain_callbacks(256);
 
     // The transactions were really ISSUED, which the demoted slate needs said out loud: a node
-    // whose demand priority is reduced is served last (rotate_past_demoted()), so a case that
+    // whose demand priority is reduced is served last (rotate_past_deferred()), so a case that
     // asserted only "nothing changed" would also pass on an engine that never served it at all.
     size_t attempts = 0;
     for (size_t i = before; i < rig.transcript().lines.size(); ++i) {
@@ -1623,7 +1623,7 @@ TEST_CASE("FR-028: a standing overrun stays demoted, and is reported once, past 
 
 TEST_CASE("FR-028: the descriptor-chunk ring is deprioritised the same way as the other two "
           "[scheduler][us2]") {
-    // rotate_past_demoted() is one template used on all three rings; this is the chunk ring's
+    // rotate_past_deferred() is one template used on every ring; this is the chunk ring's
     // own case, so removing its call is not invisible. Two nodes still reading a descriptor, the
     // head one behind a demoted backplane: the other must be served first.
     Rig rig;

@@ -368,6 +368,27 @@ committed case, and not an extrapolation from the pins). That is 13970 us and 16
 simulated time against SC-002's 8000 us (111 superframes and 514680 us for the second until #1127
 capped the status polls of a superframe at P). SC-002 excepts a delivery behind a queued switch burst (amended 2026-12-23, #1407).
 
+**Amendment (2026-12-27, #1352): demand for an unreachable target is held and rotated past.**
+Maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core
+backlog", item 4. In every one of the four rings, an item whose target is unreachable loses its
+PLACE, exactly as a demoted target's does (FR-028) — never its turn, and it is never dropped. Every
+item for a reachable target goes ahead of it, a demoted one included, and it is served once
+`NodeRecovered` closes the episode. A target is unreachable while either of R-03's two signals says
+so:
+
+- the module's own `suspect_or_worse`, whichever of its own polling or its backplane's cascade set
+  it; or
+- its backplane's `link::HealthTracker` state being SUSPECT or OFFLINE. The cascade marks
+  Discovered modules only, so this is the one signal for a node whose descriptor is still being read.
+
+A ring whose every target is unreachable makes one pass and serves its original head, as FR-028's
+all-demoted ring does. That is also the only route back for a module unreachable on its own account,
+which recovers only by answering a module-addressed request (R-03). It is served only as a
+superframe's first demand item, so all four rings together spend at most one trunk §7 retry window
+per superframe on unreachable targets. Items passed over keep their order among themselves, so two
+writes to one parameter are never swapped. FR-002's status poll and FR-003's enrolment probe are not
+demand items and are untouched, and FR-010 remains the only drop.
+
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 
 **Context**: the roadmap (`speckit-prompts.md`, F3's own plan line) says "unit tests with

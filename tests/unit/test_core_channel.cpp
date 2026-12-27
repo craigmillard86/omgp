@@ -1037,7 +1037,7 @@ TEST_CASE("FR-028: a demoted node's queued switch loses its PLACE in the channel
 
     // FR-028 demotes PRIORITY, never the turn: the demoted node keeps its request and it goes out
     // too, behind the healthy one. (A ring that served nobody would be the starvation demotion
-    // exists to avoid — rotate_past_demoted()'s own note.)
+    // exists to avoid — rotate_past_deferred()'s own note.)
     rig.run_until([&] { return rig.transcript().count(omgp::OP_SELECT_CHANNEL) == 2u; }, 20u);
     REQUIRE(rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, demoted) == 1u);
     // Behind it ON THE WIRE. #1257: this compared superframes strictly, which held only because
@@ -1180,7 +1180,7 @@ TEST_CASE("FR-005: a forget that finds nothing of its own leaves the OTHER queue
     REQUIRE(Bk::channel_queued(rig.engine()) == 5u);
 
     // Read off the WIRE and not off the ring: the transcript IS the service order. No node is
-    // demoted, so rotate_past_demoted() is a no-op and FIFO is the whole of it.
+    // demoted, so rotate_past_deferred() is a no-op and FIFO is the whole of it.
     //
     // CONVERTED for #1127 (trunk §6 round-robin, ruled 2026-12-20; spec FR-002 amended
     // 2026-12-22), premise only — the same conversion #1257 made to the FR-028 case above. This

@@ -798,18 +798,27 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // non_event_demand_pending(), because it is served before the event ring regardless and
     // counting it would defer events for work that is not competing with them.
     Resume drain_channel_switches(uint64_t now_us);
-    // Rotates `ring` until its head is an item whose target is not demoted, at most one full
-    // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
-    // every item is demoted makes one pass and keeps its original head, so the target is
-    // served late rather than never. Bounded by construction — the artefacts do not bound
-    // "skipped to the back of that ring" at all (docs/OPEN-QUESTIONS.md 2026-10-08).
-    template <typename Ring_> void rotate_past_demoted(Ring_& ring);
+    // Brings to the head of `ring` the first of its `window` leading items whose target is neither
+    // demoted (FR-028) nor unreachable (R-07's 2026-12-22 amendment); failing that, the first whose
+    // target is only demoted; failing that, leaves the head where it is. One pass over the window,
+    // so it terminates whatever the ring holds (by construction). Both are PRIORITY, not
+    // exclusion: an item passed over keeps its turn and its order among the others passed over,
+    // and a ring with nothing better keeps its original head.
+    //
+    // Called once per iteration of each drain loop, not once per drain: an item the loop drops or
+    // steps over would otherwise expose whatever stood behind it. `window` is how many items that
+    // loop has not inspected yet, so one it stepped over is not brought forward again.
+    template <typename Ring_> void rotate_past_deferred(Ring_& ring, size_t window);
     // True while this node, or the backplane bridging for it, is demoted.
     bool target_demoted(uint8_t node_id) const;
-    // #1352: declared for the failing tests; implemented in the next commit.
-    bool target_unreachable(uint8_t) const {
-        return false;
-    }
+    // True while a demand item for this node would only spend trunk §7's retry window: the node is
+    // SUSPECT or OFFLINE itself (R-03), or its backplane is. Total for every uint8_t (rule 7).
+    bool target_unreachable(uint8_t node_id) const;
+    // Whether the item rotate_past_deferred() left at the head must stay in its ring: its target
+    // is unreachable — so nothing better is queued — and this superframe has already issued demand
+    // traffic. An unreachable target is served only as a superframe's FIRST demand item, which
+    // bounds an outage to one such transaction per superframe across all four rings.
+    bool held_as_unreachable(uint8_t node_id) const;
     // spec FR-028's "fair share of the superframe budget": the superframe PERIOD divided by
     // the number of targets a superframe must serve — the status polls it carries (FR-002 as
     // amended: min(enrolled, P), #1127) plus the demand slot (FR-004). Depends on enrolment and

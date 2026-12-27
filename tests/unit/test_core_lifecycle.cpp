@@ -1246,6 +1246,30 @@ TEST_CASE("#1352/FR-010: an operation held for an unreachable module that then l
     CHECK(addressed_to(rig, down) == before);
 }
 
+TEST_CASE("#1352/FR-023: an operation whose report has nowhere to go does not keep an unreachable "
+          "module from its fallback turn") {
+    // The drop above against a FULL §8a ring: the departed module's item is rotated to the back to
+    // wait for room, for as long as the application does not drain. It is not demand any module
+    // can serve, so it must not count as something better than the unreachable module's own item.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
+    const uint8_t down = rig.bring_up(bp);
+    const uint8_t gone = rig.bring_up(bp2);
+    rig.arm_answering(bp2);
+    rig.recorder().clear();
+    condemn_module(rig, bp, down);
+
+    rig.set_drain_each_step(false);
+    REQUIRE(rig.engine().set_param(gone, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    Bk::node(rig.engine(), gone).discovery = DiscoveryState::DescriptorUnreadable;
+    REQUIRE(Bk::fill_lifecycle(rig.engine()) > 0u);
+    rig.run_until([&] { return rig.transcript().count_for(omgp::OP_SET_PARAM, down) == 1u; }, 6u);
+    CHECK(Bk::params_queued_for(rig.engine(), gone) == 1u); // still waiting for room
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, gone) == 0u);
+}
+
 TEST_CASE("US5 AS5: a module that goes unreachable on its own account AFTER the cascade degraded "
           "it is NOT recovered by its backplane recovering") {
     // The ORDERING the case above does not cover, and the one that matters: there, the module's

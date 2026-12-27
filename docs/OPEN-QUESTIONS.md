@@ -9911,3 +9911,54 @@ are brought into line with the recommendation in the PR that carries it. **Super
 does not overturn the 2026-12-21 #1259 entry or item 16 of 2026-12-22; it reads where they meet.
 **Related:** #1341, #1259, #1257, PR #1524, `docs/protocol-l3.md` §4.1 record 0x21 and §4.2,
 CLAUDE.md rule 7.
+
+---
+
+## 2026-12-27 — #1352: when an all-unreachable ring may serve its head, and what the hold leaves open
+
+**Context:** item 4 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry holds
+demand for an unreachable module and rotates past it "as FR-028 demotion rotates past". #1352's
+enrichment, released by the maintainer, reads that as including FR-028's fallback: a ring whose
+every target is unreachable serves its original head anyway. The policy is recorded at
+`specs/003-host-core-engine/research.md` R-07. Two choices the ruling does not state were needed to
+build it, and one consequence of the fallback is worth a decision.
+
+**Choice 1: the fallback is spent only as a superframe's FIRST demand item.** Applied literally, the
+fallback undoes the hold inside one superframe. The ring `[down, up]` serves `up`, is then `[down]`,
+is then a ring whose every target is unreachable, and serves `down` in the same superframe whenever
+the module's last healthy measurement still fits. #1352's own criteria forbid that. The rule bounds
+unreachable targets to one transaction per superframe across all four rings (by construction:
+`CoreEngine::held_as_unreachable()` is asked in each drain, and `demand_issued_` is one flag).
+
+**Choice 2: items passed over keep their order, which `rotate_past_demoted()` did not ensure.** It
+sent each leading item to the back, so `[down:a, up, down:b]` became `[up, down:b, down:a]`, and two
+writes to one parameter went out in the wrong order. A SET is absolute (CLAUDE.md rule 2), so the
+module kept the older value. FR-028 had this for a demoted target since T029. The function is now
+`rotate_past_deferred()`, which moves the chosen item forward instead, for both reasons. No existing
+case changed.
+
+**Question: should an unreachable module's fallback wait while a DIFFERENT ring holds reachable
+work?** It does not today. The fallback is per ring, as the ruling and #1352 word it, and each drain
+runs in turn, so an event ring holding only an unreachable module's item spends that superframe's
+first demand item before the parameter ring is reached. The case that recurs is a module unreachable
+on its own account behind a healthy backplane that keeps reporting `event_pending`: each poll that
+reports a count queues one more such item. Behind a down backplane it does not recur, because
+nothing reports a count. Each costs up to one retry window, at most one per superframe.
+**Recommendation:** leave it until the module-addressed liveness re-probe deferred on 2026-12-20 is
+ruled on. Deferring the fallback to every other ring would let a steady parameter stream keep such a
+module from ever proving itself live again, and the re-probe is what would remove that cost.
+
+A second effect of the same fallback, stated so that it is not read as a defect: "never dropped"
+means never discarded by the engine. A held operation that reaches the fallback while its module is
+still down is a real transaction, so it fails and is reported as one (`ParamSetFailed`, or a
+`ParamResult` that is not ok).
+
+**Claim labels:** both choices are **demonstrated by** `tests/unit/test_core_scheduler.cpp`,
+`#1352: the unreachable fallback is one item per superframe across the rings ...` and `#1352:
+rotating past an unreachable target reorders neither ...`. The recurring case in the question is
+read from `on_status_block()` and `drain_events()`, not demonstrated by a run.
+
+**Ruling:** PENDING — human, on the question. The two choices are what is built meanwhile.
+**Amends:** none by itself; the R-07 amendment rides with this entry's PR. **Supersedes:** none.
+**Related:** #1352, #1067, #1114, item 4 of the 2026-12-22 f3-core rulings, spec FR-004, FR-005,
+FR-010, FR-028, `research.md` R-03 and R-07.
