@@ -2082,6 +2082,39 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): one BRIDGED for a module c
     }
 }
 
+TEST_CASE(
+    "#1367 (trunk §7/§8): whole RUNS of them BRIDGED for a module neither charge the backplane "
+    "nor credit it") {
+    const uint8_t module = omgp::ADDR_module_min; // checked against each rig below
+    std::vector<Msg> shapes;
+    for (const NonAnswer& n : non_answers(module)) {
+        if ((n.msg.bytes[3] & omgp::FLAG_response) == 0u) { // the others are malformed GET_STATUSes
+            shapes.push_back(n.msg);
+        }
+    }
+    REQUIRE(shapes.size() == 7u);
+    // bridged() asks GET_EVENT, so the malformed shape carries that opcode.
+    shapes.push_back(with_flags(response(module, omgp::OP_GET_EVENT, nullptr, 0), kBoth));
+    for (size_t shape = 0; shape < shapes.size(); ++shape) {
+        CAPTURE(shape);
+        const Msg& msg = shapes[shape];
+        BusyRig b;
+        REQUIRE(b.module == module);
+        uint64_t t = b.t0;
+        for (uint32_t i = 0; i < 2u * kAnswersToSuspect; ++i) {
+            bridged(b.rig, b.module, msg, t++);
+        }
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED); // not charged
+        // Not credited: the one failure the backplane then earns survives a completed run.
+        poll_times_out(b.rig, t++);
+        for (uint32_t i = 0; i < kRun; ++i) {
+            bridged(b.rig, b.module, msg, t++);
+        }
+        REQUIRE(Bk::node(b.rig.engine(), b.module).busy.undecodable_run == 0u); // it completed
+        CHECK(failures_held(b.rig, t) == 1u);
+    }
+}
+
 TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): its verdict is its own, not trunk §7's "
           "undecodable one and not a valid answer's, and it advances §7's run to the charge") {
     for (const NonAnswer& n : non_answers(kBp)) {

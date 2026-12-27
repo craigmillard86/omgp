@@ -2235,9 +2235,8 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         // honoured here in the only currency these eight sites have; the parameter path keeps its
         // own, application-visible one (param_failure(kParamFailureNoErrorCode)).
         //
-        // §7 names a narrower class than this one, so the extension is recorded for ruling in
-        // docs/OPEN-QUESTIONS.md (2026-12-27, #1367). It can only ever charge a node that broke
-        // §3.1: every conforming answer carries bit0.
+        // §7 names this class since the ruling of 2026-12-27 (docs/OPEN-QUESTIONS.md, #1367). It
+        // can only ever charge a node that broke §3.1: every conforming answer carries bit0.
         //
         // ONE run for both classes, deliberately: two counters would let a node alternate the two
         // shapes and complete neither. Demonstrated by `#1367 ...: alternating an undecodable
@@ -2422,10 +2421,10 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     //
     // A message protocol-l3 §3.1 does not let the host read as an answer (#1367) is reported the
     // same way, bridged or not, and counts in the same run: the host read no answer out of it, so
-    // it is no more evidence than bytes it could not read at all, and a node that sends nothing
-    // else reaches SUSPECT and OFFLINE like a garbling or a silent one (red team BLOCKING-01/02 on
-    // PR #1538; the extension of §7's class is recorded in docs/OPEN-QUESTIONS.md 2026-12-27,
-    // #1367, ruling pending).
+    // it is no more evidence than bytes it could not read at all. A trunk node whose OWN answers
+    // are nothing else therefore reaches SUSPECT and OFFLINE like a garbling or a silent one (trunk
+    // §7, ruling 2026-12-27, #1367). A MODULE that sends nothing else does not yet: its completed
+    // run is charged to nobody here, and #1521 is to charge it to the module.
     const bool own_behalf = tx_node_ == tx_addr_;
     // Neither a valid response nor, by itself, a failed transaction (§7).
     const bool no_answer_read =

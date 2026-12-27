@@ -10509,7 +10509,10 @@ of `reads_as_answer()`, which is false only for a message lacking bit0 or carryi
 opcode with bit1 — neither of which a conforming answer is. Readings 4 and 5 are **by construction**
 of the diff and have no case of their own.
 
-**Ruling:** PENDING (human) — ratify (b), or choose (a)/(c). **Amends:** none. **Supersedes:** none.
+**Ruling:** human, 2026-12-27: (b). Three such messages in a row are one failed transaction, in the same
+run as undecodable answers. This holds for a trunk node's own answers. A module's completed run, of
+either class, is #1521's. Reading 4 is not ratified: a follow-up issue takes it up.
+**Amends:** `docs/trunk-link-layer.md` §7 "Undecodable answers", in the same PR. **Supersedes:** none.
 **Related:** #1367, #1240, #1521, #1534, #999, #992, PR #1365, PR #1538,
 `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1,
 `specs/003-host-core-engine/data-model.md` §3.
