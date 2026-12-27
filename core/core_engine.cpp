@@ -1938,8 +1938,13 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // retry with the same sequence (#158's AC) is not available without a change to link/, which
     // #158 excludes. Recorded in docs/OPEN-QUESTIONS.md 2026-12-21. Demonstrated by `#158
     // receiver rule: a backplane answering ONLY with foreign ids reaches SUSPECT ...`.
+    //
+    // protocol-l3 §3 (#1356): an answer that rule accepts but that does not come from the node
+    // this request asked is refused HERE too, so it is the same failed transaction (trunk §7) and
+    // is reported by the same !answered route below (spec FR-023).
     link::MasterEvent ev = raw;
-    if (ev.kind == link::MasterEvent::Answered && !screen_response(ev.response)) {
+    if (ev.kind == link::MasterEvent::Answered &&
+        (!screen_response(ev.response) || !screen_addressee(kind, ev.response))) {
         // cxx_assign_const changes the constant this statement stores, and nothing else — not
         // which statement runs, so the two mutants here are about what the local carries
         // afterwards. For this one the mutant differs from the original only if the constant
@@ -3425,6 +3430,44 @@ bool CoreEngine::screen_response(const link::FrameFields& response) {
                             ? static_cast<size_t>(response.src)
                             : kTrunkAddrCount;
     ++discarded_responses_[slot];
+    return false;
+}
+
+uint32_t CoreEngine::misaddressed_answers(uint8_t src) const {
+    return static_cast<size_t>(src) < kTrunkAddrCount ? misaddressed_answers_[src] : 0u;
+}
+
+uint32_t CoreEngine::misaddressed_answers_unattributed() const {
+    return misaddressed_answers_[kTrunkAddrCount];
+}
+
+bool CoreEngine::screen_addressee(TxKind kind, const link::FrameFields& response) {
+    // Maintainer ruling 2026-12-22 (docs/OPEN-QUESTIONS.md, "Maintainer rulings on the f3-core
+    // backlog", item 13): these four kinds and no other.
+    if (kind != TxKind::ParamGet && kind != TxKind::ParamSet && kind != TxKind::Identify &&
+        kind != TxKind::SlotMap) {
+        return true;
+    }
+    // Fewer than a header's bytes carry no node_id; the per-opcode decoders refuse those.
+    if (response.payload == nullptr || response.len < l3::HEADER_LEN) {
+        return true;
+    }
+    // With HEADER_LEN bytes decode_header() writes node_id whatever it returns, so the status is
+    // not read: an out-of-range payload_len does not exempt an answer (see screen_response()).
+    l3::Header hdr{};
+    (void)l3::decode_header(response.payload, response.len, hdr);
+    // protocol-l3 §3: node_id is the "target for requests, source for responses". A bridged
+    // answer's is written by the backplane (trunk §5: module ids are never trunk addresses), so
+    // one answering for the wrong slot of its own rig passes the receiver rule and is caught only
+    // here. An equality, not a lookup: total over §2's whole id range by construction.
+    if (hdr.node_id == tx_node_) {
+        return true;
+    }
+    // mutant-ok(equivalent, cxx_lt_to_le): at src == kTrunkAddrCount both pick the bus-level entry.
+    const size_t slot = static_cast<size_t>(response.src) < kTrunkAddrCount
+                            ? static_cast<size_t>(response.src)
+                            : kTrunkAddrCount;
+    ++misaddressed_answers_[slot];
     return false;
 }
 
