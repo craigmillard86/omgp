@@ -502,6 +502,41 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     if (health_.bus_fault()) {
         return false;
     }
+    // TWO passes over the same sequence, differing in one answer: held_as_unreachable()'s
+    // (#1352, red team PR #1527 round 2, finding 1). The first holds EVERY unreachable target,
+    // so every ring and the recovery sweep alike are offered the slot for a reachable target
+    // before any ring's all-unreachable fallback is. Only if that pass issues nothing at all —
+    // and refuses nothing, so the budget is not what stopped it — is the second pass run with
+    // the hold released, and R-07's ring order then decides which ONE unreachable item takes the
+    // superframe's slot. Asking per ring instead, as this did before, hands the slot to whichever
+    // all-unreachable ring is consulted first and leaves a reachable module's work in a later ring
+    // unserved for the whole outage — `#1352/FR-004: a ring whose every target is unreachable does
+    // not take the demand slot a LATER ring's reachable item wants` measures 8 superframes of it.
+    //
+    // Running the sequence twice repeats no effect: every path that changes state either issues
+    // (and returns), drops the item it acted on, or moves a node out of the state that selected it
+    // (resume_desc_read()), so the second pass sees what the first left and not the same item
+    // again. It is bounded by the same rings and the same id range as the first, so the demand
+    // phase stays a bounded pass (R-07), and it runs only in a superframe that would otherwise
+    // have issued nothing.
+    const Resume first = issue_demand_pass(now_us);
+    if (first != Resume::Nothing) {
+        return first == Resume::Issued;
+    }
+    // demand_issued_ is still false here — nothing was issued — so this is the superframe's FIRST
+    // demand item, which is the only one an unreachable target may have (research.md R-07).
+    unreachable_fallback_pass_ = true;
+    const Resume fallback = issue_demand_pass(now_us);
+    // Restored for every later call of this superframe and for every later superframe: the flag
+    // is this one pass's, and left set it would make the hold itself inert. Killed by the last
+    // section of `#1352/FR-004: a ring whose every target is unreachable does not take the demand
+    // slot a LATER ring's reachable item wants`, which spends a fallback and then has the hold
+    // apply again in a later superframe.
+    unreachable_fallback_pass_ = false;
+    return fallback == Resume::Issued;
+}
+
+CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // spec FR-011, AHEAD of all three of R-07's rings. The position is argued at
     // drain_channel_switches()' declaration (core_engine.hpp) rather than derived from FR-020,
     // which orders only the three; the short of it is that a switch is an application request whose
@@ -510,11 +545,8 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // floor is even consulted, deliberately: the floor arbitrates between the event ring and the
     // non-event work it can starve, and a switch competes with neither.
     const Resume switch_outcome = drain_channel_switches(now_us);
-    if (switch_outcome == Resume::Issued) {
-        return true;
-    }
-    if (switch_outcome == Resume::Refused) {
-        return false; // FR-005: the budget is spent; every unsent item carries over
+    if (switch_outcome != Resume::Nothing) {
+        return switch_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
     }
     // R-07's fixed order is event drains, then descriptor chunks, then parameter operations.
     // FR-020 itself only requires events ahead of the other two and is silent on desc-vs-param,
@@ -542,11 +574,8 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     const bool floor = event_floor_defers();
     if (!floor) {
         const Resume ev_outcome = drain_events(now_us);
-        if (ev_outcome == Resume::Issued) {
-            return true;
-        }
-        if (ev_outcome == Resume::Refused) {
-            return false; // FR-005: the budget is spent; every unsent item carries over
+        if (ev_outcome != Resume::Nothing) {
+            return ev_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
         }
     }
     // Iterative, not recursive: the queue holds up to LIMIT_max_nodes items and a stale-item
@@ -611,24 +640,21 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
             continue;
         }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
-            return false; // FR-005: carries over, keeping its place at the head of the queue
+            return Resume::Refused; // FR-005: carries over, keeping its place at the head
         }
         if (begin_desc_chunk(desc_hold_.node_id, desc_hold_.offset, now_us)) {
             // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
-            return true;
+            return Resume::Issued;
         }
-        return false;
+        return Resume::Refused;
     }
     // R-07's third ring, after the chunks and before the discovery passes: a parameter
     // operation is the lowest-priority demand item, and a descriptor read already in flight
     // releases a node to Discovered where a parameter set changes nothing another node waits on.
     const Resume param_outcome = drain_params(now_us);
-    if (param_outcome == Resume::Issued) {
-        return true;
-    }
-    if (param_outcome == Resume::Refused) {
-        return false;
+    if (param_outcome != Resume::Nothing) {
+        return param_outcome;
     }
     // Recovery sweep, reached only with NOTHING in the chunk ring servable this superframe. A node
     // in ReadingDescriptor with nothing queued for it is one whose read was interrupted: the entry
@@ -658,17 +684,15 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
         }
         if (held_as_unreachable(id)) {
             // R-07's #1352 amendment, as the rings apply it: this pass would address the very
-            // target the hold is keeping off the trunk. Held and not excluded — with no demand
-            // traffic issued yet, this node has the superframe's first item, which for a module
-            // unreachable on its own account is its only route back (note_module_outcome()).
+            // target the hold is keeping off the trunk. Held and not excluded — on the fallback
+            // pass, with no demand traffic issued anywhere, this node has the superframe's first
+            // item, which for a module unreachable on its own account is its only route back
+            // (note_module_outcome()).
             continue;
         }
         const Resume outcome = resume_desc_read(id, node, now_us);
-        if (outcome == Resume::Issued) {
-            return true;
-        }
-        if (outcome == Resume::Refused) {
-            return false;
+        if (outcome != Resume::Nothing) {
+            return outcome;
         }
     }
     // The IDENTIFY scan and the stalled-read retry ALTERNATE by superframe parity, and neither is
@@ -689,28 +713,37 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // for more than one superframe however the other behaves. The parity is read from superframe_,
     // which is also what makes the transcript a pure function of the plan (FR-019/SC-001) — no
     // wall-clock, no call count.
-    const bool retry_first = (superframe_ & 1u) != 0u;
-    // `pass < 2u` -> `pass <= 2u` adds a third pass, and for pass >= 1 `retry` is !retry_first, so
-    // it repeats pass 1's call. That call returned Nothing (anything else returned above) and
-    // left nothing a repeat could act on: scan_identify() changes no state when it finds nothing,
-    // and retry_stalled_desc() leaves every node it passed over out of ReadingDescriptor. Argued
-    // from the two callees, not measured.
-    // mutant-ok(equivalent, cxx_lt_to_le): a third pass repeats pass 1, which found nothing.
-    for (unsigned pass = 0; pass < 2u; ++pass) {
-        const bool retry = ((pass == 0u) == retry_first);
-        const Resume outcome = retry ? retry_stalled_desc(now_us) : scan_identify(now_us);
-        if (outcome == Resume::Issued) {
-            return true;
-        }
-        if (outcome == Resume::Refused) {
-            return false;
+    //
+    // NOT re-run on the fallback pass (#1352): neither pass consults the hold, so neither has
+    // anything further to offer a held target — but both act on NODE STATE, and the sweep above
+    // changes it (resume_desc_read() sends a node whose entry was reclaimed back to Identifying).
+    // Running them again would turn a superframe the first pass closed with nothing into one that
+    // issues an IDENTIFY for the node the sweep had just released, which is a second bite at the
+    // same demand slot rather than the hold being released. Demonstrated by `issue_demand:
+    // IDENTIFY and the stalled-read retry alternate by superframe parity ...`, whose even-
+    // superframe retry section asserts that sending a stalled node back to Identifying is ALL
+    // such a superframe issues.
+    if (!unreachable_fallback_pass_) {
+        const bool retry_first = (superframe_ & 1u) != 0u;
+        // `pass < 2u` -> `pass <= 2u` adds a third pass, and for pass >= 1 `retry` is
+        // !retry_first, so it repeats pass 1's call. That call returned Nothing (anything else
+        // returned above) and left nothing a repeat could act on: scan_identify() changes no state
+        // when it finds nothing, and retry_stalled_desc() leaves every node it passed over out of
+        // ReadingDescriptor. Argued from the two callees, not measured.
+        // mutant-ok(equivalent, cxx_lt_to_le): a third pass repeats pass 1, which found nothing.
+        for (unsigned pass = 0; pass < 2u; ++pass) {
+            const bool retry = ((pass == 0u) == retry_first);
+            const Resume outcome = retry ? retry_stalled_desc(now_us) : scan_identify(now_us);
+            if (outcome != Resume::Nothing) {
+                return outcome;
+            }
         }
     }
     if (floor) {
         // The floor deferred the event ring and nothing else could be issued: the slot goes to it.
-        return drain_events(now_us) == Resume::Issued;
+        return drain_events(now_us);
     }
-    return false;
+    return Resume::Nothing;
 }
 
 bool CoreEngine::non_event_demand_pending() const {
@@ -972,7 +1005,15 @@ bool CoreEngine::target_unreachable(uint8_t node_id) const {
 }
 
 bool CoreEngine::held_as_unreachable(uint8_t node_id) const {
-    return demand_issued_ && target_unreachable(node_id);
+    if (!target_unreachable(node_id)) {
+        return false;
+    }
+    // Two conditions release the hold, and both are issue_demand()'s: nothing has been issued in
+    // this superframe (demand_issued_), and the FALLBACK pass is running — the pass reached only
+    // because the first one, which holds every unreachable target, offered the slot to every ring
+    // and to the recovery sweep and none of them had reachable work to issue. Asking only the
+    // first condition made the fallback per RING (red team PR #1527 round 2, finding 1).
+    return demand_issued_ || !unreachable_fallback_pass_;
 }
 
 template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window) {
@@ -994,8 +1035,9 @@ template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, siz
     if (demoted != none) {
         ring.bring_to_front(demoted);
     }
-    // Otherwise every target is unreachable and the original head is served anyway, once no other
-    // demand traffic wants this superframe (held_as_unreachable()). A ring that served nobody would
+    // Otherwise every target in the window is unreachable and the original head is served anyway,
+    // once no demand traffic of ANY ring wants this superframe (held_as_unreachable(), and
+    // issue_demand()'s fallback pass is what establishes it). A ring that served nobody would
     // strand a module unreachable on its OWN account: only a module-addressed answer recovers it
     // (note_module_outcome()), and nothing else addresses it.
 }

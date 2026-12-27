@@ -1958,6 +1958,15 @@ TEST_CASE("#1352/FR-004: a ring whose every target is unreachable does not take 
             },
             6u);
         CHECK(Bk::event_queued(rig.engine()) == 0u);
+
+        // And the hold applies again AFTERWARDS: a fallback spent in one superframe must not
+        // leave the hold released for the next, which is what a pass flag not restored would do.
+        const uint32_t later = open_next_superframe(rig);
+        REQUIRE(Bk::push_event(rig.engine(), down));
+        REQUIRE(rig.engine().set_param(up, 23, 0, 3) == CoreStatus::Ok);
+        finish_superframe(rig, later);
+        CHECK(issued_to(rig, later, up, omgp::OP_SET_PARAM) == 1u);
+        CHECK(issued_to(rig, later, down) == 0u);
     }
 }
 

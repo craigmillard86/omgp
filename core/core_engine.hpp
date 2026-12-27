@@ -411,6 +411,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // wire (the entry was reclaimed or had already completed, both settled in place), a request
     // issued, or the superframe budget / link::Master refusing — which ends the demand phase.
     enum class Resume { Nothing, Issued, Refused };
+    // One pass over the whole demand sequence — the four rings in R-07's order, the descriptor
+    // recovery sweep, and the two discovery passes. issue_demand() runs it TWICE in a superframe
+    // that has issued nothing: once with every unreachable target held, and, only if that pass
+    // neither issued nor refused, once with the hold released so that one unreachable target may
+    // take the slot nothing reachable wanted (#1352; red team PR #1527 round 2, finding 1).
+    // Refused is kept apart from Nothing for exactly that decision: a pass the BUDGET stopped has
+    // not shown that nothing reachable wanted the superframe.
+    Resume issue_demand_pass(uint64_t now_us);
     // Resumes `node`'s read at the bytes its cache entry already holds. Shared by issue_demand()'s
     // two resumption passes — the recovery sweep and the stalled-node retry — so that a node
     // resumed by either is resumed identically; the passes differ only in WHICH nodes they offer.
@@ -815,10 +823,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // SUSPECT or OFFLINE itself (R-03), or its backplane is. Total for every uint8_t (rule 7).
     bool target_unreachable(uint8_t node_id) const;
     // Whether the item rotate_past_deferred() left at the head must stay in its ring: its target
-    // is unreachable — so nothing better is queued — and this superframe has already issued demand
-    // traffic. An unreachable target is served only as a superframe's FIRST demand item, which
-    // bounds an outage to one such transaction per superframe across all four rings and the
-    // descriptor recovery sweep, each of which asks this before issuing for such a target.
+    // is unreachable — so nothing better is queued in THIS ring — and either this superframe has
+    // already issued demand traffic, or issue_demand() is still on its first pass, where every
+    // ring and the recovery sweep are offered the slot for a reachable target before any ring's
+    // fallback is (red team PR #1527 round 2, finding 1: answering on demand_issued_ alone made
+    // the fallback per ring, so the first all-unreachable ring consulted took the slot a later
+    // ring's reachable item wanted). An unreachable target is served only as a superframe's FIRST
+    // demand item, which bounds an outage to one such transaction per superframe across all four
+    // rings and the descriptor recovery sweep, each of which asks this before issuing for such a
+    // target.
     // Holding is per TARGET and never per pass: a pass withheld on an unreachable target's account
     // would strand every node it is the only route for (US1 AS3; red team PR #1527, finding 1).
     bool held_as_unreachable(uint8_t node_id) const;
@@ -966,6 +979,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t event_issued_superframe_ = 0;
     bool probe_issued_ = false;  // this superframe's one enrolment probe (FR-003)
     bool demand_issued_ = false; // whether the first-item exception has been spent
+    // True only while issue_demand()'s SECOND pass runs — the one that releases the hold on
+    // unreachable targets, reached only when the first pass offered the slot to every ring and to
+    // the recovery sweep and none of them had reachable work (#1352). Not reset by
+    // open_superframe(): issue_demand() clears it the moment that pass returns, so it is never
+    // read outside the pass that set it.
+    bool unreachable_fallback_pass_ = false;
     // The head of the descriptor-chunk queue, popped but not yet admitted by the budget: held
     // HERE rather than pushed back so FR-005's carry-over keeps its FIFO position (a push would
     // send it to the back, behind items queued after it).

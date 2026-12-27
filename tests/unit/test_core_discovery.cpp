@@ -3446,16 +3446,34 @@ TEST_CASE("issue_demand: a chunk HELD for an unreachable target does not withhol
         CHECK(Bk::desc_queue_size(engine) == 1u);
         CHECK(Bk::node(engine, down).discovery == DiscoveryState::ReadingDescriptor);
     }
-    SECTION("CONTROL: with nothing issued yet, the held chunk takes its fallback turn instead") {
+    SECTION("CONTROL 1: with nothing issued yet, the REACHABLE node's own work still goes first") {
         // The same fixture with the one input that differs, so a sweep that never ran for any
-        // other reason cannot be read as the finding above.
+        // other reason cannot be read as the finding above. Reachable work of ANY pass outranks
+        // the fallback, not only an earlier RING's (#1352, red team PR #1527 round 2, finding 1):
+        // the sweep sends `up`'s abandoned read back to IDENTIFY and that IDENTIFY is this
+        // superframe's one demand item, with the chunk held exactly as above.
         Bk::demand_issued(engine) = false;
+
+        REQUIRE(Bk::issue_demand(engine, kT0));
+
+        CHECK(Bk::tx_node(engine) == up);
+        CHECK_FALSE(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::desc_queue_size(engine) == 1u);
+        CHECK(Bk::node(engine, down).discovery == DiscoveryState::ReadingDescriptor);
+    }
+    SECTION("CONTROL 2: with nothing issued yet and no reachable work anywhere, the held chunk "
+            "takes its fallback turn") {
+        // The second input: `up` already identified and discovered, so the sweep and the IDENTIFY
+        // scan both have nothing, and the hold is the only thing that was keeping the chunk back.
+        // Together with CONTROL 1 this isolates both of the engine's inputs, and it is what makes
+        // the section above a HOLD rather than a ring the engine never reached.
+        Bk::demand_issued(engine) = false;
+        Bk::node(engine, up).discovery = DiscoveryState::Discovered;
 
         REQUIRE(Bk::issue_demand(engine, kT0));
 
         CHECK(Bk::tx_node(engine) == down);
         CHECK(Bk::read_desc_outstanding(engine));
-        CHECK(Bk::node(engine, up).discovery == DiscoveryState::ReadingDescriptor);
     }
 }
 
