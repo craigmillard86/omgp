@@ -2254,7 +2254,10 @@ TEST_CASE("#1352/FR-005: a turn taken while a reachable module's descriptor chun
     rig.run_until([&] { return Bk::desc_held(rig.engine()); }, 10u);
     REQUIRE(Bk::desc_hold(rig.engine()).node_id == o.up);
 
-    // The unreachable module's own demand is in the SAME ring, behind the carried-over chunk.
+    // The unreachable module's own demand is in the SAME ring, behind the carried-over chunk, and
+    // so is a third module's, which was never ahead of that chunk and must not get ahead of it now.
+    Bk::node(rig.engine(), other).discovery = DiscoveryState::ReadingDescriptor;
+    REQUIRE(Bk::push_desc(rig.engine(), other, 0));
     Bk::node(rig.engine(), o.down).discovery = DiscoveryState::ReadingDescriptor;
     REQUIRE(Bk::push_desc(rig.engine(), o.down, 0));
     const uint32_t sf = open_next_superframe(rig);
@@ -2266,6 +2269,119 @@ TEST_CASE("#1352/FR-005: a turn taken while a reachable module's descriptor chun
     const uint32_t next = rig.transcript().last_superframe();
     finish_superframe(rig, next);
     CHECK(issued_to(rig, next, o.up, omgp::OP_READ_DESC) == 1u);
+    CHECK(issued_to(rig, sf, other) == 0u);
+    for (const TranscriptEntry& e : rig.transcript().entries_in(next)) {
+        if (e.opcode == omgp::OP_READ_DESC) {
+            CHECK(e.node_id == o.up); // the first of this superframe's, whatever else fitted
+            break;
+        }
+    }
+}
+
+TEST_CASE("#1352: the kind of demand that goes first moves on once per sweep of the modules, not "
+          "once per turn [scheduler][us2]") {
+    // Two modules with one item of every kind. Neither has the first module id, so where a module
+    // stands in the id range must not decide which of its kinds goes first either.
+    Rig rig;
+    bring_up_rig(rig);
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    REQUIRE(ids[1] == omgp::ADDR_module_min + 1u);
+    const uint8_t pair[2] = {ids[1], ids[2]};
+    uint32_t sf = open_next_superframe(rig);
+    for (const uint8_t id : pair) {
+        REQUIRE(rig.engine().set_param(id, 1, 0, 1) == CoreStatus::Ok);
+        REQUIRE(Bk::push_event(rig.engine(), id));
+        REQUIRE(rig.engine().select_channel(id, 1) == CoreStatus::Ok);
+    }
+    const uint8_t kinds[3] = {omgp::OP_SELECT_CHANNEL, omgp::OP_GET_EVENT, omgp::OP_SET_PARAM};
+    for (unsigned turn = 0; turn < 6u; ++turn) {
+        CAPTURE(turn);
+        // Standing, as modules that never answer would leave it; and room for the turn alone.
+        Bk::node(rig.engine(), pair[0]).suspect_or_worse = true;
+        Bk::node(rig.engine(), pair[1]).suspect_or_worse = true;
+        Bk::turn_wait(rig.engine()) = kUnreachableTurnSuperframes;
+        Bk::budget(rig.engine()).remaining_us = 0;
+        finish_superframe(rig, sf);
+        CHECK(issued_to(rig, sf, pair[turn % 2u], kinds[turn / 2u]) == 1u);
+        CHECK(issued_to(rig, sf, pair[(turn + 1u) % 2u]) == 0u);
+        sf = rig.transcript().last_superframe();
+    }
+}
+
+TEST_CASE("#1352: a module with the last module id is counted and has its turn "
+          "[scheduler][us2]") {
+    // The only one unreachable on its own account, so nothing but its own record starts the count.
+    Rig rig;
+    bring_up_rig(rig);
+    const uint8_t up = rig.discovered_ids().back();
+    const uint8_t last = omgp::ADDR_module_max;
+    // R-06 assigns the first free id, so discovery would need the whole range to get here.
+    Bk::node(rig.engine(), last) = Bk::node(rig.engine(), up);
+    Bk::node(rig.engine(), last).suspect_or_worse = true;
+    open_next_superframe(rig);
+    REQUIRE(Bk::turn_wait(rig.engine()) <= 1u);
+    REQUIRE(rig.engine().set_param(last, 1, 0, 1) == CoreStatus::Ok);
+    const size_t from = rig.transcript().lines.size();
+    rig.run_until(
+        [&] {
+            while (Bk::param_queued(rig.engine()) < 3u) {
+                REQUIRE(rig.engine().set_param(up, 2, 0, 2) == CoreStatus::Ok);
+            }
+            return rig.transcript().lines.back().node_id == last;
+        },
+        kUnreachableTurnSuperframes + 1u);
+    CHECK(rig.transcript().lines.back().opcode == omgp::OP_SET_PARAM);
+    CHECK(rig.transcript().lines.size() > from);
+}
+
+TEST_CASE("#1352: a turn that steps over its module's event leaves the event ring in order "
+          "[scheduler][us2]") {
+    // Both events belong to modules FR-026 has faulted, so the turn passes them and serves the
+    // module's write. Each is looked at once, which brings a ring of them back to its own order.
+    Rig rig;
+    const OwnAccount o = bring_up_own_account(rig);
+    const uint32_t sf = open_next_superframe(rig);
+    for (const uint8_t id : {o.down, o.up}) {
+        Bk::node(rig.engine(), id).event_faulted = true;
+        Bk::node(rig.engine(), id).event_fault_start_us = rig.now_us();
+        REQUIRE(Bk::push_event(rig.engine(), id));
+    }
+    REQUIRE(rig.engine().set_param(o.down, 1, 0, 1) == CoreStatus::Ok);
+    Bk::turn_wait(rig.engine()) = kUnreachableTurnSuperframes;
+    // Seen the moment the write is out: a later pass over the ring would move the items again.
+    rig.run_until([&] { return rig.transcript().lines.back().node_id == o.down; }, 1u);
+    REQUIRE(rig.transcript().last_superframe() == sf);
+    CHECK(rig.transcript().lines.back().opcode == omgp::OP_SET_PARAM);
+    REQUIRE(Bk::event_queued(rig.engine()) == 2u);
+    CHECK(Bk::event_at(rig.engine(), 0).node_id == o.down);
+    CHECK(Bk::event_at(rig.engine(), 1).node_id == o.up);
+}
+
+TEST_CASE(
+    "#1352/#1431: a demoted module's switch is found behind one that gave way and one that is "
+    "held [scheduler][us2]") {
+    // The switch ring, three deep: the first gives way to its module's older event (#1431), the
+    // second is held for an outage, the third is only demoted and so is what goes out.
+    Rig rig;
+    const Outage o = bring_up_outage(rig, HealthState::OFFLINE);
+    const uint8_t retry = o.up[0], demoted = o.up[1];
+    Bk::node(rig.engine(), demoted).demoted = true;
+    const uint32_t sf = open_next_superframe(rig);
+    REQUIRE(Bk::push_event(rig.engine(), retry));
+    REQUIRE(rig.engine().select_channel(retry, 1) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(o.down[0], 1) == CoreStatus::Ok);
+    REQUIRE(rig.engine().select_channel(demoted, 1) == CoreStatus::Ok);
+    // As a refusal after that event was queued leaves it.
+    Bk::node(rig.engine(), retry).switch_yields_to_before =
+        Bk::event_at(rig.engine(), 0).order + 1u;
+    const auto demand = [&] {
+        const uint8_t id = rig.transcript().lines.back().node_id;
+        return id >= omgp::ADDR_module_min && id <= omgp::ADDR_module_max;
+    };
+    rig.run_until(demand, 1u);
+    REQUIRE(rig.transcript().last_superframe() == sf);
+    CHECK(rig.transcript().lines.back().opcode == omgp::OP_SELECT_CHANNEL);
+    CHECK(rig.transcript().lines.back().node_id == demoted);
 }
 
 TEST_CASE("#1352/FR-020: turns leave the event floor its alternation, and cost each side at most "

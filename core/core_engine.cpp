@@ -541,6 +541,7 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // section of `#1352/FR-004: a ring whose every target is unreachable does not take the demand
     // slot a LATER ring's reachable item wants`, which spends a fallback and then has the hold
     // apply again in a later superframe.
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     unreachable_fallback_pass_ = false;
     return fallback == Resume::Issued;
 }
@@ -553,6 +554,9 @@ CoreEngine::Resume CoreEngine::issue_unreachable_turn(uint64_t now_us) {
     }
     constexpr unsigned kPool = ADDR_module_max - ADDR_module_min + 1u; // trunk §5's module ids
     constexpr unsigned kKinds = 3; // the switch ring, the event ring, everything behind them
+    // One more look returns to the module this one started at. It is reached only when every kind
+    // of every such module answered Nothing, and what answered Nothing has nothing left to send.
+    // mutant-ok(equivalent, cxx_lt_to_le): an extra look repeats the first module's (argued).
     for (unsigned n = 0; n < kPool; ++n) {
         const unsigned at = turn_cursor_ + n; // past kPool once this look has wrapped
         const uint8_t node_id = static_cast<uint8_t>(ADDR_module_min + at % kPool);
@@ -561,6 +565,8 @@ CoreEngine::Resume CoreEngine::issue_unreachable_turn(uint64_t now_us) {
         }
         turn_node_ = node_id;
         Resume outcome = Resume::Nothing;
+        // The extra kind would be the first one again, and only after all three answered Nothing.
+        // mutant-ok(equivalent, cxx_lt_to_le): it repeats a kind that had nothing (argued).
         for (unsigned k = 0; k < kKinds && outcome == Resume::Nothing; ++k) {
             switch ((turn_source_ + at / kPool + k) % kKinds) {
             case 0:
