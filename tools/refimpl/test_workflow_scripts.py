@@ -239,6 +239,28 @@ def test_dispatch_implement_may_run_the_bootstrap_pipeline():
         "(T044) AC2'. If this assertion fails, that entry is stale and must be re-ruled.")
 
 
+def test_no_agent_that_may_run_any_git_command_finds_the_checkout_credential():
+    """#1541: an agent with `Bash(git*)` listed git's configuration and printed the job's GitHub
+    credential, which actions/checkout had stored there. Such a job must not store it. A control,
+    not a guarantee: it covers the checkout's credential only, not the action's own token."""
+    seen = set()
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for name, job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].items():
+            steps = job.get("steps", [])
+            if not any("claude-code-action" in s.get("uses", "")
+                       and "Bash(git*)" in s["with"].get("claude_args", "") for s in steps):
+                continue
+            seen.add(f"{path.name}:{name}")
+            checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+            assert checkouts, f"{path.name}:{name}"
+            for s in checkouts:
+                assert s.get("with", {}).get("persist-credentials") is False, f"{path.name}:{name}"
+    # So that a change in how the tools are written cannot empty the loop unnoticed.
+    assert seen == {"agent-dispatch.yml:implement", "agent-triage.yml:triage",
+                    "claude-mention.yml:respond", "ci-failure-router.yml:autofix",
+                    "review-fix.yml:fix"}
+
+
 # --- model tiers for agent workflows (ruling 2026-08-31) ---------------------------------------
 
 def _claude_steps(workflow):
