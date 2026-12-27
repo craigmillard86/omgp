@@ -102,9 +102,10 @@ struct NodeRecord {
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
     uint64_t switch_deadline_us = 0;  // set from the descriptor's SwitchingRec::settle_ms
-    uint8_t switch_yields_left = 0;   // after a REFUSED switch: how many more event drains this
-                                      // module's next switch gives way to (§6). Cleared when that
-                                      // switch is issued and by the record reset (FR-010).
+    uint64_t switch_yields_to_before = 0;  // after a REFUSED switch: this module's next switch
+                                      // gives way to the events queued before this order (§6).
+                                      // Cleared when that switch is issued and by the record
+                                      // reset (FR-010).
                                       // (Amended 2026-12-27, #1431: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 5.)
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     uint8_t events_drained_this_window = 0;  // count within event_rate_window_start_us
@@ -232,7 +233,8 @@ order every superframe after status polls and the enrolment probe (spec FR-020, 
 fourth, drained ahead of all three (amended 2026-12-22, #1112; see the note after the block):
 
 ```cpp
-struct EventDrainItem { uint8_t node_id; };  // GET_EVENT to node_id; repeated while event_pending > 0
+struct EventDrainItem { uint8_t node_id; uint64_t order; };  // GET_EVENT to node_id; repeated while event_pending > 0.
+                                 // `order` counts events as they are queued (added 2026-12-27, #1431)
 
 struct DescChunkItem { uint8_t node_id; uint16_t offset; };  // next READ_DESC chunk (R-09)
 
@@ -274,20 +276,19 @@ pins). The second pin was 111 until #1127 capped the status polls of a superfram
 longer than SC-002's period, and SC-002 excepts exactly this case (amended 2026-12-23, #1407); the
 same amendment is recorded at `research.md` R-07.
 
-*(Amended 2026-12-27, #1431: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
-rulings on eight open design choices", item 5.)* One exception to "channel switches first": after a
-module's switch is **refused** (an `ERROR` answer, #1123), its next switch is passed over while an
-event can be issued **in that demand phase**. It keeps its place in the ring, and other modules'
-switches still go first. If no event can be issued (none is queued, or its node is faulted, backed
-off or has had its turn) or the FR-020 floor defers the event ring this superframe, the switch goes
-out in the same demand phase: the yield is to the event alone, and non-event work never precedes a
-refused module's switch. It gives way to at most `kSwitchYieldDrains` (`LIMIT_max_nodes`) event
-drains, then takes its ordinary place. Measured in **superframes** rather than drains the wait is
-the same, because a superframe in which no event goes out does not pass the switch over: with the
-floor engaged by a module that never answers IDENTIFY, a retry behind one fresh event per superframe
-reached the wire after 1 superframe (bound asserted: 2). A settled or timed-out switch earns no
-yield. Demonstrated by the `#1431: ...` cases in `tests/unit/test_core_events.cpp`; the pins above
-(3 and 54) are unchanged.
+*(Amended 2026-12-27, #1431: maintainer rulings in `docs/OPEN-QUESTIONS.md`: 2026-12-26 "Maintainer
+rulings on eight open design choices", item 5, and 2026-12-27 "Maintainer rulings on five design
+choices", item 4.)* One exception to "channel switches first": after a module's switch is
+**refused** (an `ERROR` answer, #1123), its next switch waits for the events that were already queued
+at the refusal, and for no later one. In each demand phase it is passed over if the event that would
+go out next is one of those. It keeps its place in the ring, and other modules' switches still go
+first. Otherwise it goes out in that phase: no event was queued at the refusal, those left cannot be
+issued (the node is faulted, backed off or has had its turn), a later event would go out ahead of
+them (FR-028), or the FR-020 floor defers the event ring. So non-event work never precedes a refused
+module's switch, and the wait is at most one event drain for each event queued at the refusal. A
+settled or timed-out switch earns no wait. An event that arrives later is passed by at most one retry
+of each looping module. Demonstrated by the `#1431: ...` cases in `tests/unit/test_core_events.cpp`;
+the pins above (3 and 54) are unchanged.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 

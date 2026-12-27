@@ -1588,8 +1588,8 @@ TEST_CASE("#1431: a sustained refuse-and-retry loop on two modules delays a pend
     // queued while the other's is on the wire, and the ring is never empty.
     constexpr uint32_t kHorizon = 64;
     // The stated bound, in superframes from the poll that reports the event to its GET_EVENT.
-    // MEASURED 2026-12-27: 0 on this rig. One superframe is allowed, because whether the drain fits
-    // behind the poll in the same superframe is budget arithmetic and not what is claimed here.
+    // MEASURED 2026-12-27: 1 on this rig. The retry queued before the poll reported the event may
+    // go ahead of it (ruling 2026-12-27, item 4), and each module has at most one such retry.
     constexpr uint32_t kBound = 1;
     RefusalRig r;
     r.rig.install_switchable(kOtherBp, 1u, omgp::ERR_BUSY);
@@ -1838,9 +1838,11 @@ TEST_CASE("#1431: an event that arrives during a refuse-and-retry loop waits beh
         uint8_t loopers;
         uint32_t bound_sf;
     };
-    // 111 is every other module id. Its bound is the wait the 2026-12-26 entry already accepts
-    // behind a burst of 111 first switches (the #1112 case above).
-    for (const Arm arm : {Arm{2u, 1u}, Arm{111u, 54u}}) {
+    // 111 is every other module id. The bound in superframes is one per looping module: a
+    // superframe always admits one demand item, and at most one switch of each goes first.
+    // Measured 2026-12-27: 1 behind 2 modules and 56 behind 111 (54 behind the burst of 111 first
+    // switches in the #1112 case above).
+    for (const Arm arm : {Arm{2u, 2u}, Arm{111u, 111u}}) {
         const Refill f = event_behind_refill(arm.loopers);
         INFO("loopers " << static_cast<unsigned>(arm.loopers) << ": waited " << f.waited_sf
                         << " superframes behind " << f.switches << " switches, at most "
@@ -1915,9 +1917,13 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us) {
                 sf = rig.transcript().last_superframe();
                 load();
             }
-            // Later events, without end: each node that has been drained has another at once.
+            // Later events, without end: each of the others has another as soon as it is drained.
+            // Not the refused module: with slow answers the others are all demoted (FR-028), so its
+            // own later event would go ahead of theirs and end the wait early.
             for (const uint8_t id : rig.discovered_ids()) {
-                Bk::queue_drain(rig.engine(), id);
+                if (id != refused) {
+                    Bk::queue_drain(rig.engine(), id);
+                }
             }
             return rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, refused) == 2u;
         },
@@ -1947,6 +1953,8 @@ TEST_CASE("#1431: the retry's longest wait — every module had an event queued 
           "[events][us4]") {
     // As large as a trunk answer gets, and as late as it may start (trunk §9's T_resp, less two
     // byte times so that the answer is late and not lost).
+    // Bounds in superframes: a superframe always admits one demand item, so 112 drains and then the
+    // retry. Measured 2026-12-27: 56, 112 and 113. The microseconds are reported, not asserted.
     const uint64_t slowest = omgp::TRUNK_T_resp_us - omgp::TRUNK_T_turn_min_us - 2u * byte_us();
     struct Arm {
         const char* name;
@@ -1955,9 +1963,9 @@ TEST_CASE("#1431: the retry's longest wait — every module had an event queued 
         uint32_t bound_sf;
     };
     for (const Arm& arm :
-         {Arm{"empty answers", 0u, 0u, 112u},
-          Arm{"longest answers", kMaxEventDetailBytes, 0u, 112u},
-          Arm{"longest and slowest answers", kMaxEventDetailBytes, slowest, 112u}}) {
+         {Arm{"empty answers", 0u, 0u, 113u},
+          Arm{"longest answers", kMaxEventDetailBytes, 0u, 113u},
+          Arm{"longest and slowest answers", kMaxEventDetailBytes, slowest, 113u}}) {
         const RetryWait w = retry_behind_events(arm.detail, arm.delay_us);
         INFO(arm.name << ": the retry waited " << w.superframes << " superframes, " << w.us
                       << " us, behind " << w.drains << " event drains");
@@ -3480,6 +3488,33 @@ TEST_CASE(
         Bk::queue_drain(b.engine(), kLate);
         next_item();
         CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("an old event that FR-028 demotes behind a later one does not hold the retry") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kOld).demoted = true;
+        Bk::queue_drain(b.engine(), kLate);
+        next_item(); // the next event out would be the later one
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(Bk::event_queued(b.engine()) == 2u);
+    }
+    SECTION("a demoted old event with no other to give way to still goes before the retry") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kOld).demoted = true;
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+    }
+    SECTION("two old events, the first of them demoted: the retry waits for both") {
+        Bk::node(b.engine(), kOld).demoted = true;
+        Bk::queue_drain(b.engine(), kOld);
+        Bk::queue_drain(b.engine(), kOld + 1u); // both old, the second goes first
+        refuse_and_retry(b, kRefused);
+        next_item();
+        next_item();
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
     }
     SECTION("the retry spends the yield: the old event still queued does not hold a later switch") {
         Bk::queue_drain(b.engine(), kOld);

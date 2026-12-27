@@ -506,12 +506,13 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // drain_channel_switches()' declaration (core_engine.hpp) rather than derived from FR-020,
     // which orders only the three; the short of it is that a switch is an application request whose
     // own FR-012 window is already running. The exception is #1431's (ruling 2026-12-26, item 5):
-    // the next switch of a module whose last one was REFUSED is passed over while an event can be
-    // issued, because the application's retries could otherwise refill this ring without end.
-    // Still called before the floor below is consulted, deliberately: the floor arbitrates between
-    // the event ring and the non-event work it can starve, and a switch is neither. The yield
-    // itself does read the floor (drain_channel_switches()), so a switch gives way only to an event
-    // that is going out in THIS phase and never to the non-event work behind it.
+    // the next switch of a module whose last one was REFUSED is passed over while an event
+    // queued before that refusal can be issued, because the application's retries could otherwise
+    // refill this ring without end. Still called before the floor below is consulted, deliberately:
+    // the floor arbitrates between the event ring and the non-event work it can starve, and a
+    // switch is neither. The yield itself does read the floor (drain_channel_switches()), so a
+    // switch gives way only to an event that is going out in THIS phase and never to the non-event
+    // work behind it.
     const Resume switch_outcome = drain_channel_switches(now_us);
     if (switch_outcome == Resume::Issued) {
         return true;
@@ -1040,15 +1041,6 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
             // non-event work first. Set for every event drain, a continuation of a known backlog
             // included, because the backlog is exactly what the floor exists to bound.
             event_issued_superframe_ = superframe_;
-            // #1431: every refused module's queued switch that this event went ahead of has now
-            // given way once more (NodeRecord::switch_yields_left). A queued item's id is always in
-            // the module window: select_channel() is the ring's only writer.
-            for (size_t q = 0; q < channel_queue_.size(); ++q) {
-                NodeRecord& waiting = nodes_[node_index(channel_queue_.at(q).node_id)];
-                if (waiting.switch_yields_left != 0u) {
-                    --waiting.switch_yields_left;
-                }
-            }
             // event_drain_pending stays TRUE across the transaction: the node has no item in the
             // ring any more but a GET_EVENT of its own outstanding, and a status poll landing in
             // between must not queue a second one. complete_request() clears it when the
@@ -1274,18 +1266,28 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
     return Resume::Nothing;
 }
 
-bool CoreEngine::event_drain_possible(uint64_t now_us) const {
-    for (size_t i = 0; i < event_queue_.size(); ++i) {
-        const uint8_t node_id = event_queue_.at(i).node_id;
-        const size_t idx = node_index(node_id);
+uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
+    const size_t queued = event_queue_.size();
+    // Where rotate_past_demoted() would leave the head: the first item whose target is not demoted
+    // (FR-028), or the head as it is when every one is.
+    size_t head = 0;
+    while (head < queued && target_demoted(event_queue_.at(head).node_id)) {
+        ++head;
+    }
+    // From there in ring order, once round: drain_events() moves each item it passes over to the
+    // back, so this is the order it looks at them in. With every item demoted `head` is `queued`,
+    // and the remainder starts the walk at 0.
+    for (size_t i = 0; i < queued; ++i) {
+        const EventDrainItem& item = event_queue_.at((head + i) % queued);
+        const size_t idx = node_index(item.node_id);
         if (idx != kNoNodeIndex && nodes_[idx].in_use &&
             nodes_[idx].discovery == DiscoveryState::Discovered && !nodes_[idx].event_faulted &&
             nodes_[idx].event_drained_superframe != superframe_ &&
-            !busy_backoff_holds(node_id, now_us)) {
-            return true;
+            !busy_backoff_holds(item.node_id, now_us)) {
+            return item.order;
         }
     }
-    return false;
+    return UINT64_MAX;
 }
 
 CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
@@ -1302,17 +1304,19 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // reading a popped item's stale storage through at(0).
     // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
     const size_t passes = channel_queue_.size();
-    // #1431: whether a refused module's next switch has an event to give way to IN THIS DEMAND
-    // PHASE. Read once: nothing in this loop changes the event ring or the floor.
-    // The FR-020 floor is part of the question, not a separate one: in the superframe after an
-    // event drain the floor defers the event ring behind the non-event work (issue_demand()), so
-    // yielding there would pass the switch over for an event that is not going out and hand the
-    // slot to an IDENTIFY, a descriptor chunk or a parameter operation instead — work the ruling
-    // (2026-12-26, item 5: "pending events go before that module's next switch") does not put
-    // ahead of it and FR-011 puts behind it. In a floor superframe the switch therefore goes out
-    // and the event keeps the place the floor gave it; the superframe after is not a floor one
-    // (event_floor_defers() spans exactly one), so the event is never held for more than it.
-    const bool event_waits = !event_floor_defers() && event_drain_possible(now_us);
+    // #1431: the event that would go out IN THIS DEMAND PHASE if a refused module's next switch
+    // gave way, UINT64_MAX for none. The switch gives way only if that event was queued before the
+    // refusal, so every wait sends one of those events and there are only so many of them. Read
+    // once: nothing in this loop changes the event ring or the floor. The FR-020 floor is part of
+    // the question, not a separate one: in the superframe after an event drain the floor defers the
+    // event ring behind the non-event work (issue_demand()), so yielding there would pass the
+    // switch over for an event that is not going out and hand the slot to an IDENTIFY, a descriptor
+    // chunk or a parameter operation instead — work the ruling (2026-12-26, item 5: "pending events
+    // go before that module's next switch") does not put ahead of it and FR-011 puts behind it. In
+    // a floor superframe the switch therefore goes out and the event keeps the place the floor gave
+    // it; the superframe after is not a floor one (event_floor_defers() spans exactly one), so the
+    // event is never held for more than it.
+    const uint64_t next_event = event_floor_defers() ? UINT64_MAX : next_event_order(now_us);
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.
     size_t yielded = 0;
@@ -1367,8 +1371,8 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             continue;
         }
         NodeRecord& node = nodes_[idx];
-        if (event_waits && node.switch_yields_left != 0u) {
-            ++yielded; // #1431: keeps its place; the event goes first
+        if (next_event < node.switch_yields_to_before) {
+            ++yielded; // #1431: keeps its place; that event was queued before the refusal
             continue;
         }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
@@ -1418,7 +1422,7 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         if (begin_request(node.backplane_addr, item.node_id, OP_SELECT_CHANNEL, payload,
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             forget_queued_switch(item.node_id); // removed only once it is actually on the wire
-            node.switch_yields_left = 0;        // #1431: the yield was this switch's alone
+            node.switch_yields_to_before = 0;   // #1431: the yield was this switch's alone
             // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
             // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
             // request has reached the wire at all — settle_matches() refuses a settle for a switch
@@ -2371,7 +2375,9 @@ void CoreEngine::queue_event_drain(NodeRecord& node, uint8_t node_id) {
     }
     EventDrainItem item{};
     item.node_id = node_id;
+    item.order = next_event_order_;
     if (event_queue_.push(item)) {
+        ++next_event_order_;
         node.event_drain_pending = true;
         return;
     }
@@ -3765,9 +3771,10 @@ void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
     // dropped_deliveries_ like every other (§8a's drop-newest rule); reporting it is #1113's.
     // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     node.switch_outstanding = false;
-    // #1431 (ruling 2026-12-26, item 5): this module's NEXT switch lets pending events go first.
-    // Here and nowhere else: a settled or a timed-out switch is outside the ruling.
-    node.switch_yields_left = kSwitchYieldDrains;
+    // #1431 (rulings 2026-12-26, item 5, and 2026-12-27, item 4): this module's NEXT switch lets
+    // the events queued by now go first, and no later one. With none queued it owes no wait. Here
+    // and nowhere else: a settled or a timed-out switch is outside the ruling.
+    node.switch_yields_to_before = next_event_order_;
     // switch_deadline_us is left as it is, as the settle path leaves it: nothing reads it while
     // the switch is not outstanding, and select_channel() re-writes it to the unarmed sentinel.
     // NO call to note_module_outcome() or health_ here: complete_request() has already classified

@@ -798,10 +798,16 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // again on every ERR_BUSY refills the slot as fast as this drain empties it, and an earlier
     // version of this note was wrong to conclude that the ring cannot starve those behind it.
     // Hence the YIELD (#1431, ruling 2026-12-26, "Maintainer rulings on eight open design choices",
-    // item 5): after a refusal, that module's next switch is passed over while an event can be
-    // issued in this demand phase (event_drain_possible() and not deferred by the FR-020 floor),
-    // for at most kSwitchYieldDrains drains. It keeps its place in the ring, other modules'
-    // switches go out past it, and with no such event it goes out at once.
+    // item 5): after a refusal, that module's next switch is passed over while the event that would
+    // go out in this demand phase (next_event_order(), and not deferred by the FR-020 floor) was
+    // already queued at the refusal. So each wait sends one of those events, and the wait ends with
+    // them: by construction. A later event does not hold it (ruling 2026-12-27,
+    // "Maintainer rulings on five design choices", item 4). It keeps its place in the ring, other
+    // modules' switches go out past it, and with no such event it goes out at once.
+    // The refill stays bounded: a retry that goes ahead of an event is refused with that event
+    // queued, so the module's next retry waits for it. An event is thus passed by at most one retry
+    // of each looping module (measured with 2 and with 111 of them; a demoted module's event also
+    // waits for the others', FR-028).
     // Demonstrated by the `#1431: ...` cases in tests/unit/test_core_events.cpp. NOT bounded: a
     // settle or a timeout also re-admits the node and earns no yield (outside the ruling).
     //
@@ -814,10 +820,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // The floor's own inputs are untouched: a pending switch is not counted in
     // non_event_demand_pending(), which would defer events for work the floor does not arbitrate.
     Resume drain_channel_switches(uint64_t now_us);
-    // Whether drain_events() would find an item it may issue now, budget aside: the same tests it
-    // makes, read-only. #1431's yield asks this together with event_floor_defers(), so a switch
-    // never waits for an event that is not going to be sent.
-    bool event_drain_possible(uint64_t now_us) const;
+    // The EventDrainItem::order of the item drain_events() would issue now, budget aside, or
+    // UINT64_MAX when there is none: the same order and the same tests, read-only. #1431's yield
+    // asks this together with event_floor_defers(), so a switch never waits for an event that is
+    // not going to be sent.
+    uint64_t next_event_order(uint64_t now_us) const;
     // Rotates `ring` until its head is an item whose target is not demoted, at most one full
     // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
     // every item is demoted makes one pass and keeps its original head, so the target is
@@ -872,6 +879,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
 
     // R-07 demand rings, drained in this fixed order once T029 lands the loop:
     Ring<EventDrainItem, LIMIT_max_nodes> event_queue_;
+    uint64_t next_event_order_ = 0; // the EventDrainItem::order the next queued event gets (#1431)
     Ring<DescChunkItem, LIMIT_max_nodes> desc_queue_;
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
     // The fourth demand ring (core_types.hpp's ChannelSwitchItem), drained AHEAD of those three —
