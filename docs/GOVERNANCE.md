@@ -9,7 +9,7 @@ Amendments to either are Tier 3 changes (see §3).
 
 | Decision | Who | How recorded |
 |---|---|---|
-| Merge to main | Autonomous for `agent-authored` PRs at or below `auto_merge_max_tier` (T2; ruling 2026-09-02): approval comes from a clean machine-readable verdict at the exact head (`auto_approve_max_tier`, ruling 2026-08-31) and the merge itself is made by `agent-merge` when every check is green at that same head. A human clicks merge for everything else: T3 always, any CODEOWNERS-owned path, any human-authored PR, anything labelled `needs-human`, and any diff that records a ruling in `docs/OPEN-QUESTIONS.md`, removes a line from it or renames it (Amended 2026-09-12: `docs/OPEN-QUESTIONS.md` and `specs/**/tasks.md` — the two OPERATING-POLICY §2 already sanctions agents to write — LEFT CODEOWNERS, because listing them made branch protection refuse the very merge this row authorises; `agent-merge`'s ruling guard replaces that ownership) | PR approval + `ci-gate`; agent-approve then agent-merge workflow |
+| Merge to main | Autonomous for `agent-authored` PRs at or below `auto_merge_max_tier` (T2; ruling 2026-09-02): approval comes from a clean machine-readable verdict at the exact head (`auto_approve_max_tier`, ruling 2026-08-31) and the merge itself is made by `agent-merge` when every check is green at that same head. A human clicks merge for everything else: T3 always, any CODEOWNERS-owned path, any human-authored PR, anything labelled `needs-human`, and any diff that records a ruling in `docs/OPEN-QUESTIONS.md`, adds an entry to it without a PENDING ruling, removes a line from it or renames it (Amended 2026-09-12: `docs/OPEN-QUESTIONS.md` and `specs/**/tasks.md` — the two OPERATING-POLICY §2 already sanctions agents to write — LEFT CODEOWNERS, because listing them made branch protection refuse the very merge this row authorises; `agent-merge`'s ruling guard replaces that ownership) | PR approval + `ci-gate`; agent-approve then agent-merge workflow |
 | Protocol change (YAML + docs) | Human ruling | T3 PR, CODEOWNERS review |
 | Spec ambiguity resolution | Human ruling (agent may recommend) | OPEN-QUESTIONS.md entry |
 | Golden-vector regeneration | Human ruling with written justification | commit message + T3 review |
@@ -56,7 +56,7 @@ Applied automatically to every PR by the `risk-score` workflow
 | T0 | docs, tests, scenarios only | light review; verify tests test the right thing |
 | T1 | host-only code (sim/, cli/, transport/, tools/) | normal review |
 | T2 | portable protocol-critical code (core/, link/), pipeline/toolchain definition, any new dependency, or >800 lines | careful review; check against spec sections cited |
-| T3 | ground-truth artefacts (protocol YAML, vectors, spec docs), governance (policy, workflows, CLAUDE.md, constitution), or any reduction of test content | CODEOWNERS-gated; agent-authored T3 is a policy breach signal — it should have escalated `needs-human` instead |
+| T3 | ground-truth artefacts (protocol YAML, vectors, spec docs), governance (policy, workflows, CLAUDE.md, `.claude/`, constitution), or any reduction of test content | CODEOWNERS-gated; agent-authored T3 is a policy breach signal — it should have escalated `needs-human` instead |
 
 Any T3 signal outranks lower signals (weakest-dimension floor rule applied
 to change risk). Tier is advisory for review depth; the CODEOWNERS gate is
@@ -282,9 +282,10 @@ the enforcement.
     here: `agent-merge` refuses any diff that records a ruling in
     `docs/OPEN-QUESTIONS.md` — a `**Ruling:**` line whose value is not
     PENDING, or which carries a decision marker such as "ratified" — or that
+    adds a heading there without a PENDING ruling line of its own (#1463), or
     removes a line from the append-only record, renames it, or arrives with
-    no patch to inspect. Appending a question or a recommendation stays
-    autonomous.)
+    no patch to inspect. Appending a question marked PENDING, or a
+    recommendation, stays autonomous.)
   - **The claim is released by the merger, not by the PR's prose.** After a
     successful merge, `agent-merge` removes `in-progress` from and closes
     the issues the PR closes (`Closes/Fixes/Resolves #n`) plus the branch's

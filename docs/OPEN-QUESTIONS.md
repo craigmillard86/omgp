@@ -9641,6 +9641,622 @@ above. **Supersedes:** none. **Related:** #1112, #1127, #1407.
 
 ---
 
+## 2026-12-26 — #1347: ruling R3 (2026-12-22) implemented — FR-026's hold is keyed to (backplane, slot)
+
+**The ruling recorded here** is the maintainer's, given in session on 2026-12-22 (#1116 R3; item 9 of
+the 2026-12-22 entry "Maintainer rulings on the f3-core backlog"): FR-026's event-flood hold is keyed
+to **(backplane, slot)**, not to the node id FR-010 recycles, so a slot flap cannot shed it. A
+different module placed in the held slot inherits the remainder of the hold; that cost is accepted.
+
+**Evidence**, all in `tests/unit/test_core_events.cpp`, each failing before the change except the last:
+
+- *The hold survives a flap, by both release paths* (slot reported empty; `slot_count` shrunk past
+  it) — `FR-026/#1347: a slot flap does not shed the hold …`, end to end over the mock link.
+- *The key, both halves* — `FR-026/#1347: the hold is keyed to (backplane, slot) …`.
+- *One clear per episode* — `FR-026/#1347: NodeEventFaultCleared is reported once per fault episode …`.
+- *The run still ends at (re)discovery* — `FR-026/FR-010/#1347: only the hold survives a flap …`. It
+  passed before the change too: it pins what the ruling leaves alone.
+
+`tests/scenarios/f06-flap-sheds-hold.yaml` is shape-checked only until F4's runner exists.
+
+**Two choices the ruling does not make**, both made on what this entry takes to be a safe default:
+
+1. *Which node the clear names.* FR-026 requires the clear to be reported, and after a flap the id the
+   fault named may belong to another module. A clear names the id the held slot has when the hold ends.
+   If the slot is **empty** at that instant no id names it, so the report carries the backplane address
+   in `node_id` and the slot in `slot` — the shape `NodeIdPoolExhausted` already uses. Alternatives:
+   name the original id (it can clear a fault some other module is really in), or report nothing (an
+   episode that never ends for the application).
+2. *Where a vacant slot's hold is kept.* One `uint64_t` per representable slot in `BackplaneRecord`,
+   8 × 232 × 15 = 27,840 bytes of fixed storage. A small shared table would take a few KB, but is safe
+   only under an argument that it cannot overflow, about a defence against the peer filling it. If that
+   RAM is wanted back on the ESP32-S3, the table is the alternative to rule for.
+
+**Not closed, deliberately:** a module that answers `remaining_count == 0` once per 255 answers is still
+never faulted (accepted at round 9 of PR #952), and one whose slot flaps before its 256th answer still
+restarts its run, because FR-026 ends the run at (re)discovery and the ruling moves only the hold.
+
+**Recommendation:** ratify both choices as built.
+**Ruling:** the key — human, 2026-12-22 (R3). Choices 1 and 2 — pending, human. **Amends:** none.
+**Supersedes:** none. **Related:** #1347, #1116, #1017, PR #952, spec FR-010, FR-015, FR-026, SC-006.
+
+---
+
+## 2026-12-26 — #1347 (review-fix): FR-026 still reads "per node", and a RELOCATED flooder sheds the hold
+
+Raised by the red-team pass on PR #1515 at `08b358d`, finding 1, routed BLOCKING there as a spec
+divergence. Two things are owed; both are the maintainer's, so nothing is resolved here.
+
+**A. FR-026's wording against the ruled key.** `specs/003-host-core-engine/spec.md` FR-026 reads "The
+engine MUST track, **per node** … and MUST NOT have further events drained from it until the fault's
+hold has run out". Ruling R3 (2026-12-22, item 9 of the f3-core rulings) keys that hold to
+**(backplane, slot)** instead, and #1515 implements exactly that. So the normative sentence and the
+implementation now describe different keys, and the entry above records "**Amends:** none", which
+understates it: R3 does amend FR-026's key. FR-026's own text is maintainer-authored — every commit
+that has touched it is the maintainer's (`git log -- specs/003-host-core-engine/spec.md`), and
+OPERATING-POLICY §3 keeps spec rulings with the human — so this entry proposes the wording and does
+not apply it. **Proposed amendment**, to replace "per node" in FR-026's first clause and to be
+inserted after its "(re)discovery" sentence:
+
+> The engine MUST track, per node, its run of consecutive GET_EVENT answers … a node whose run reaches
+> N MUST be reported … faulted … and MUST NOT have further events drained from it until the fault's
+> hold has run out. **The hold is keyed to the (backplane, slot) the fault was earned in, not to the
+> node ID FR-010 recycles: it outlives the emptying of that slot and passes to whatever module the
+> backplane next reports there, with the remainder of its original duration** (ruling R3, maintainer,
+> 2026-12-22, #1116; `docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer rulings on the f3-core backlog",
+> item 9). **A module its backplane reports in a different slot therefore carries no hold.**
+
+**B. The residue that key leaves: relocation, not just an empty slot.** R3's purpose is that "a slot
+flap cannot shed it". An emptied slot and a shrunk `slot_count` cannot (demonstrated at the entry
+above). Being reported **one slot over on the same backplane** can, and costs the peer less: one
+`BP_SLOT_MAP`, no empty poll, and `BP_SLOT_MAP` occupancy is whatever the backplane writes
+(`docs/THREAT-MODEL.md` §4.2, "a backplane fabricates modules within its node-ID quota … accepted
+risk, named" — which names the fabrication, not this consequence of it). The host cannot distinguish
+"the module was moved" from "the backplane renumbered it".
+
+- *Demonstrated* by `FR-026/#1347: the key's RESIDUE — a flooder its backplane reports one slot over
+  is NOT held …` (`tests/unit/test_core_events.cpp`): after one slot map the same node ID is back,
+  `event_faulted` is false and `event_fault_start_us` is 0 — 0 of the 1,024,000 us hold elapsed — and
+  the hold it left behind ends on the slot it left, naming the backplane. The case passes at
+  `08b358d` too: it pins ruled behaviour, it does not report a regression.
+- *Derived, not measured* (from FR-025's K = 1, FR-020's floor of one drain per two superframes and
+  FR-026's 512-superframe hold): re-earning the fault takes 256–512 superframes, so a flooder that
+  relocates on each fault is held for about one poll per cycle instead of 512 superframes. FR-025
+  still bounds it to one drain per its own superframe turn, so **SC-006's bound itself is unaffected**
+  — what the relocating flooder evades is only SC-006's additional clause, "it stops consuming
+  event-priority share for that hold".
+
+**Options for B:** (a) accept and name it — the residue is listed in #1515's "Still open, deliberately"
+and in the amendment proposed above, and `THREAT-MODEL` §4.2's accepted risk is extended to cover it;
+(b) rule a key a slot map cannot rename — e.g. the hold follows the module's identity
+(`module_type`/serial from its descriptor) rather than its slot, which reopens what happens when the
+descriptor is unread, and would change the "a different module in the held slot inherits the
+remainder" cost R3 accepted; (c) hold the backplane rather than the module once a relocation pattern
+repeats, which is a new mechanism and a new story, not an amendment.
+
+**Recommendation:** (a) for B — the mechanism in (b) rests on identity the host only has after a
+descriptor read, and (c) is a new defence that needs its own story and its own budget argument — plus
+A's wording amendment so that the normative text and the code state the same key. If (b) is ruled
+instead, the RESIDUE case above is the assertion that must change with it.
+**Ruling:** A and B — pending, human. **Amends:** nothing yet; A proposes an amendment to spec FR-026.
+**Supersedes:** nothing. It corrects the reading of the "**Amends:** none" line in the entry above
+(R3 does bear on FR-026's text) without editing it. **Related:** #1347, #1116, PR #1515, spec FR-026,
+FR-010, FR-020, FR-025, SC-006, `docs/THREAT-MODEL.md` §4.2.
+
+---
+
+## 2026-12-26 — Maintainer rulings on eight open design choices (#1322, #1347, #1362, #1363, #1431, #1461, #1470, #1511)
+
+Accepted by the maintainer in session on 2026-12-26, each as recommended: items 1-7 as one list,
+item 8 on its own. Claim label (CLAUDE.md rule 11): the facts each question rested on are as the named issue or entry states them;
+none is demonstrated by a run recorded here.
+
+1. **#1363 — P stays as #1127 built it; the floor of 3 is withdrawn.** P is trunk §6's own figure,
+   the largest count of status polls that fits T_poll with the probe, and never below one: 3 at the
+   reference rate and 1 at the fallback rate. The 2026-12-23 ruling (item 6) asked for a floor of 3
+   and rejected this derivation. #1127 landed after it with the rejected one. Accepted cost: slower
+   polling at the fallback rate, where §6 says one status poll already exceeds T_poll.
+2. **#1362 — one module fills a descriptor cache entry at a time.** A module whose key matches an
+   entry another module is still reading waits, and does not contribute chunks to it. If the read
+   completes and is admitted, the waiter shares the entry. If it is rejected or abandoned, only the
+   module that read it is affected, and a waiter then reads the descriptor itself. This is neither
+   (a), (b) nor (c) of the 2026-12-22 "#1343 CONFIRMED" entry: it needs no per-node buffer.
+   Accepted cost: a stalling module delays its twin, bounded by protocol-l3 §4's read budget. The
+   same story carries #1361 (reject per entry) and #1171 (a twin's read budget).
+3. **#1322 — the demotion clear is windowed too.** A demotion clears when fewer than N = 3 of the
+   last M = 5 charges are over the fair share. Accepted cost: a target recovering from a standing
+   overrun is held for three honest charges instead of one, and the test section `one charged
+   transaction back inside the share clears it` changes to say so. A node's window keeps counting
+   charged transactions, not superframes.
+4. **#1347 — the event-flood hold is accepted as built.** A clear for an empty slot names the
+   backplane address and the slot; the hold is stored per slot (8 bytes × 232 slots × 15
+   backplanes = 27,840 bytes). A flooder that its
+   backplane reports in a different slot carries no hold; that is accepted. FR-026 in
+   `specs/003-host-core-engine/spec.md` is amended in this entry's PR with the key and the
+   different-slot case.
+5. **#1431 — after a refused channel switch, pending events go before that module's next switch.**
+   This bounds the refill of the switch ring. A burst of switches for different modules keeps the
+   order ruled on 2026-12-22 (item 5). Accepted cost: a retry after a refusal is slightly slower.
+6. **#1461 — a health report for a module waits until its presence has been reported.** If the
+   delivery ring refuses a presence notice, the engine keeps it owed and offers it again, and that
+   module's health reports follow it. Accepted cost: some health news arrives later.
+7. **#1470 — a queued Get is refused at issue, as a Set is, when its node ID now belongs to another
+   enrolment.** `get_param()` captures the enrolment generation too, and the failure is reported
+   under the caller's `ParamRequestId`. This answers the 2026-12-23 entry "#1355 criterion 3 names
+   `get_param()`; only `set_param()` captures the generation": the capture now has a reader.
+   Accepted cost: the application must ask again.
+8. **#1511 — discovery gets a floor against parameter traffic.** While a discovery pass and the
+   parameter ring both have work, they take turns at the first demand slot non-event work gets, so
+   discovery has it at least every second time and neither waits for the other to finish. It uses
+   FR-020's alternating shape for a different pair: FR-020 protects all non-event work against
+   events, and this divides that work's share. With events pending too, both turns come half as
+   often. R-07's ring order is otherwise unchanged. Accepted cost: a parameter batch finishes later
+   while a module is being found. No figure is ruled here: one descriptor can take 74 chunk reads
+   (`protocol/omgp-protocol.yaml`), so the story must measure the delay on both sides.
+
+**Ruling:** human, 2026-12-26 (this entry is the record). **Amends:** spec FR-026 (item 4).
+**Supersedes:** item 6 of the 2026-12-23 "Maintainer rulings on the review follow-ups" entry (item 1
+here); the PENDING rulings of the 2026-12-22 "#1343 CONFIRMED" entry and the 2026-12-23 #1355
+`get_param()` entry; item 1 of the 2026-12-23 "#1127: how host-core derives trunk §6's P" entry,
+whose items 2-5 stay PENDING except that P is never below one. **Related:** #1112, #1127, #1171,
+#1343, #1355, #1361, FR-020, R-07, and the 2026-12-26 entries for #1322 and #1347 (PRs #1514 and
+#1515).
+
+---
+
+## 2026-12-26 — #1322: the demotion window's numbers, and two things the windowed-count ruling leaves open
+
+**Context:** item 14 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry decides
+FR-028 demotion on "a windowed count (N overruns within the last M superframes)". It gives no
+numbers, and says nothing about how a demotion clears or about the node arm, whose charges have no
+superframe cadence.
+
+**What was built:** N = 3 (`kDemoteAfterOverrunSuperframes`, unchanged) of the last M = 5
+(`kDemoteWindowCharges`) charge events, in `core/core_engine.cpp`. They are engine policy and not
+YAML limits for the reason the 2026-10-08 threshold entry gives: nothing on the wire depends on
+them. Keeping N = 3 means a standing overrun demotes on the same charge as before. M = 5 is the
+smallest window that catches strict alternation, and the smallest is wanted because a longer one
+demotes for overruns further apart. The window advances on every charge and no clear resets it.
+
+**What it does not close:** a target over its share fewer than three times in every five charges
+is never demoted, **by construction**. The rule is a bound on density, not on every adversary.
+
+**Claim labels:** the issue's adaptive oscillator is demoted on its fourth status poll, eight
+superframes in, where the consecutive rule never demoted it: **demonstrated by** `FR-028/SC-007: a
+backplane that answers honestly just before each run would demote it is demoted and reported all
+the same`. M is pinned from both sides: `FR-028: the overrun count is WINDOWED` fails at M = 4 and
+`FR-028: the demotion window is bounded` at M = 6 (both run). All are in
+`tests/unit/test_core_scheduler.cpp`.
+
+**Question 1 — should the clear be windowed too?** It is as before: one charge inside the share
+clears. So the oscillator is demoted and cleared in turn, 19 times each in 120 superframes, and the
+application receives a `Demoted`/`DemotionCleared` pair every six superframes. **Recommendation:**
+yes, clear when fewer than N of the last M charges are over share, which uses the same state and no
+new constant. For the oscillator that means one report and a demotion that stands. The cost is that
+a target recovering from a standing overrun is held for three honest charges instead of one, and
+that the section `one charged transaction back inside the share clears it` of `FR-028: a node's
+overrun counter advances once per CHARGED TRANSACTION` has to change: it queues exactly one honest
+transaction. That assertion is not in item 14's authorisation, so the clear was left alone.
+
+**Question 2 — should the node arm's window ever count superframes?** A node's window is its last
+five charged demand transactions, however far apart, where a backplane's is ten superframes. This
+is the asymmetry of the 2026-10-08 "T028 (#699): a node's demotion counter counts charged
+TRANSACTIONS" entry, carried over unchanged. The window does lengthen what a node is remembered
+for: two overrunning descriptor chunks stay in it for the next three charges, where one honest
+answer used to erase them (read from `account_overrun()`, not demonstrated by a run).
+**Recommendation:** no; rule it with that entry, whose option (a) covers this too.
+
+**Ruling:** PENDING — human, for both questions. **Amends:** none by itself; the R-11 and
+`data-model.md` §9 amendments item 14 authorises ride with this entry's PR. **Supersedes:** none.
+**Related:** #1322, #699, PR #1297, item 14 of the 2026-12-22 f3-core rulings, the 2026-10-08
+entries named above, spec FR-028, SC-007, R-11.
+
+---
+
+## 2026-12-27 — A `PARAM_ENUM` on a `PARAM` of UNALLOCATED kind: #1259's rejection and §4.2's admission are in tension (#1341, #1259)
+
+**Context.** Two maintainer rulings one day apart point opposite ways for one input: a descriptor
+whose `PARAM` carries a `kind` code this build does not know, labelled by a `PARAM_ENUM`.
+
+- **#1259 (ruling 2026-12-21, the entry above):** "A `PARAM_ENUM` must name a `PARAM` whose `kind`
+  is ENUM; a label on a param of any other kind is rejected like a dangling reference."
+  `admit_descriptor` returns `ParamEnumNotEnum`.
+- **#1341 (ruling 2026-12-22, item 16), as amended into `docs/protocol-l3.md` §4.2 "Unallocated
+  enum codes":** "a `PARAM.kind` value this host does not know is **not** a fault … the descriptor
+  is admitted … a parameter of unknown kind is exposed to the application with its raw `kind` code
+  and given no kind-specific behaviour. Every other admission check still applies."
+
+On `main` the question did not arise: the `PARAM` failed the code-set check, did not decode, and so
+declared nothing — the verdict was `DanglingParamEnum`. #1341 makes the `PARAM` decode, so the
+label now resolves, and the two rulings meet. Raised by the red-team pass on PR #1524 (finding 1,
+@`7510b79`); that PR's first head answered it the other way, in a test comment, which CLAUDE.md's
+working agreements do not allow — hence this entry.
+
+**The two readings.**
+
+- *Reject (`ParamEnumNotEnum`).* "Every other admission check still applies", and #1259's check is
+  one of them. An unknown kind is not ENUM, so the label is wrong.
+- *Admit, label ignored.* The condition `kind != KIND_ENUM` reads an unallocated code and decides
+  from it, which is the "kind-specific behaviour" §4.2 withholds: it treats "unknown" as "known
+  not-enum". A module from a newer build that allocates an enum-like kind and labels it the way
+  §4.1 record 0x21 intends is then refused **wholesale** — the module never appears — which is the
+  one outcome §4.2 was amended to prevent, and the opposite shape to CLAUDE.md rule 7 ("unknown
+  event types are ignored", not escalated). "Every other admission check" is then read as every
+  check whose trigger is not the unallocated code itself.
+
+**Recommendation, and what is built pending the ruling: admit, the label carrying no meaning.**
+§4.2 is the later text, is the more specific one (it is about exactly this field), and is in an
+authoritative document, where #1259's wording is a *proposed* §4 amendment this repo has not made.
+CLAUDE.md's "the documents win" therefore settles it as a safe default. Concretely,
+`admit_descriptor` exempts from the #1259 check a `PARAM` whose `kind` is no code in
+`PARAM_KIND_CODES`; a label on a **known** non-ENUM kind still rejects, and a label naming no
+declared `PARAM` is still `DanglingParamEnum`.
+
+**What the recommendation costs if the maintainer rules the other way.** A descriptor this build
+admits would then be refused. Nothing is cached across the change (admission runs on every read),
+and the reverse edit is the one condition. No wire format, no opcode and no golden vector depends
+on it.
+
+**Claim labels (CLAUDE.md rule 11).** The behaviour is **demonstrated by**
+`tests/unit/test_core_descriptor_admission.cpp`, "#1341: a PARAM_ENUM labelling a PARAM of unknown
+kind is admitted …" (three unknown kinds, both record orders, at pass and at rig level) and, for
+the unchanged half, "#1259: a PARAM_ENUM labelling a declared PARAM whose kind is not ENUM is
+rejected ParamEnumNotEnum — every non-ENUM kind" and the `DanglingParamEnum` cases. That no other
+site in `core/` decides anything from `PARAM.kind` is a **control on the current contents of the
+repo** (grep at this head), not a guarantee.
+
+**Ruling:** PENDING — human, on which reading stands. **Amends:** none by itself; the
+`core/descriptor_admission.hpp` contract comment and `specs/003-host-core-engine/data-model.md` §7
+are brought into line with the recommendation in the PR that carries it. **Supersedes:** none — it
+does not overturn the 2026-12-21 #1259 entry or item 16 of 2026-12-22; it reads where they meet.
+**Related:** #1341, #1259, #1257, PR #1524, `docs/protocol-l3.md` §4.1 record 0x21 and §4.2,
+CLAUDE.md rule 7.
+
+---
+
+## 2026-12-27 — Maintainer rulings on five design choices (#1341, #1356, #1431, #1520, #1521)
+
+Accepted by the maintainer in session on 2026-12-27, each as the maintainer's local agent session
+recommended it there. For items 1, 2 and 5 that is also the named issue's or entry's own
+recommendation; items 3 and 4 were first proposed in the session. Claim label (CLAUDE.md rule 11):
+the facts each question rested on are as the named issue, entry or PR states them; none is
+demonstrated by a run recorded here.
+
+1. **#1521 — a module's completed run of undecodable answers is one failed transaction of that
+   module's own.** It is scored as an exhausted `ERR_BUSY` budget is (`ModuleEvidence::Unreachable`),
+   so a module that answers nothing else reaches `NodeSuspect` and then `NodeOffline`. The run is the
+   one trunk §7 "Undecodable answers" defines and #1240 counts per node id. It is never charged to
+   the backplane. Accepted cost: a noisy connection could get a good module reported as failing.
+   Not built yet: #1521 carries it, after #1240.
+2. **#1341 — a `PARAM_ENUM` that labels a `PARAM` of unallocated kind is admitted, and the label
+   carries no meaning.** The second reading of the 2026-12-27 entry above stands, as built in
+   PR #1524. #1259's rejection still applies to a label on a known kind other than ENUM, and a label
+   that names no declared `PARAM` is still `DanglingParamEnum`. Accepted cost: a badly formed
+   descriptor of this one shape is not reported.
+3. **#1356 — an answer a backplane gives on a module's behalf carries that MODULE's `node_id`.**
+   This includes the `ERR_BUSY` and `ERR_UNKNOWN_TARGET` that trunk §8 has it answer. It follows
+   protocol-l3 §3, where a response's `node_id` is its source. So the addressee check of PR #1528
+   refuses such an answer under the backplane's own address, as a failed transaction. Accepted cost:
+   a backplane built the other way is marked as failing after three such answers in a row. Trunk §8
+   does not name the field; saying so there is a separate edit for the maintainer.
+4. **#1431 — a refused module's next switch waits only for the events queued when it was refused.**
+   This is the limit item 5 of the 2026-12-26 "Maintainer rulings on eight open design choices"
+   entry did not give. It replaces the 128 event drains PR #1529 first proposed: the output is muted
+   during a switch, and the red-team pass on that PR estimated (did not measure) a wait of
+   0.2-0.4 s at that limit. Accepted cost: an event that arrives later can go after the retry. This
+   does not shorten the extreme case: PR #1529 measured, after the ruling, 0.43 s with an event
+   queued for each of 112 modules at the refusal, and 0.79 s if the other 111 also switch.
+5. **#1520 — a demotion does not age out on a node that goes quiet.** Such a node stays demoted until
+   enough honest charges clear it. Accepted cost: the application can see it as demoted for longer
+   than the overrun lasted.
+
+**Ruling:** human, 2026-12-27 (this entry is the record). **Amends:** none. **Supersedes:** the
+PENDING ruling of the 2026-12-27 "A `PARAM_ENUM` on a `PARAM` of UNALLOCATED kind" entry; the "Not
+covered" paragraph of the #1240 entry that PR #1523 adds, as far as it leaves a module's run without
+a ruling. Item 5 answers the question about a quiet node in the #1520 entry that PR #1526 adds,
+and rules out the aging rule in option (b) of the 2026-10-08 "T028 (#699): a node's demotion
+counter counts charged TRANSACTIONS" entry.
+**Related:** #699, #1240, #1259, PRs #1523, #1524, #1526, #1528 and #1529,
+`docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3 and §4.2.
+
+---
+
+## 2026-12-27 — #1520: the windowed demotion clear as built, and the quiet demoted node it holds for longer
+
+**Context.** Item 3 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry
+decides Question 1 of that day's "#1322: the demotion window's numbers" entry: a demotion clears
+when fewer than N = 3 of the last M = 5 charges are over the fair share. Item 3's last line also
+fixes this story's treatment of the node arm — a node's window keeps counting charged transactions,
+not superframes, which is what was built — but it does **not** close that entry's **Question 2**
+(should the node arm's window ever count superframes?). That question remains open and untouched by
+this PR: its ruling stands at `PENDING — human` in the #1322 entry, and only Question 1 is
+superseded here. This entry records what was built from item 3 and one consequence, since
+ruled.
+
+**What was built.** `CoreEngine::set_demoted()` counts the window once and both arms read it. No
+constant and no field was added. The window still advances on every charge and nothing resets it.
+
+**What follows from it.**
+
+- A recovering target is held for at most three honest charges in a row, **by construction**: after
+  three, only two older outcomes are left in the window. After a standing overrun it is exactly
+  three: **demonstrated by** `FR-028: a target recovering from a standing overrun is held for three
+  honest charges, and only charges count`.
+- The #1322 oscillator is demoted once and stays demoted: **demonstrated by** `FR-028/SC-007: a
+  backplane that answers honestly just before each run would demote it is demoted and reported all
+  the same`. This holds while a pattern keeps three overruns in every five charges. A pattern that
+  puts fewer than three in *every* window of five — the #1322 entry's own wording, not an average
+  over a longer run — is still never demoted, **by construction**, so the density hole that entry
+  records is unchanged.
+
+**Question — should a demotion age out on a node that goes quiet?** The 2026-10-08 "T028 (#699): a
+node's demotion counter counts charged TRANSACTIONS" entry records that a demoted node with no more
+demand traffic keeps `demoted`. This change lengthens that: such a node now needs up to three
+honest charged transactions to clear, where it needed one. It costs nothing in the scheduler, since
+a node with no demand item has no priority to lose, but the application sees a `Demoted` with no
+`DemotionCleared`. **Recommendation:** no aging rule; rule it with that entry, whose option (a)
+covers it. An aging horizon would be one more undefined constant.
+
+**Ruling:** PENDING — human in this entry, which records the question and a recommendation only; a
+decision is never an agent's to write here. The answer is on record in the 2026-12-27 "Maintainer
+rulings on five design choices" entry above, item 5: no aging rule, as recommended.
+**Amends:** none by itself; the R-11 and
+`data-model.md` §9 clear clauses are amended in this entry's PR under item 3. **Supersedes:**
+Question 1 of the 2026-12-26 "#1322: the demotion window's numbers" entry, as decided by item 3.
+**Related:** #1520, #1322, #699, PR #1519 (the ruling's record), PR #1514, item 3 and item 5 of the
+2026-12-26 and 2026-12-27 rulings entries, spec FR-028, SC-007, R-11.
+
+---
+
+## 2026-12-27 — #1352: when an all-unreachable ring may serve its head, and what the hold leaves open
+
+**Context:** item 4 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry holds
+demand for an unreachable module and rotates past it "as FR-028 demotion rotates past". #1352's
+enrichment, released by the maintainer, reads that as including FR-028's fallback: a ring whose
+every target is unreachable serves its original head anyway. The policy is recorded at
+`specs/003-host-core-engine/research.md` R-07. Two choices the ruling does not state were needed to
+build it, and one consequence of the fallback is worth a decision.
+
+**Choice 1: the fallback is spent only as a superframe's FIRST demand item.** Applied literally, the
+fallback undoes the hold inside one superframe. The ring `[down, up]` serves `up`, is then `[down]`,
+is then a ring whose every target is unreachable, and serves `down` in the same superframe whenever
+the module's last healthy measurement still fits. #1352's own criteria forbid that. The rule bounds
+unreachable targets to one transaction per superframe across all four rings (by construction:
+`CoreEngine::held_as_unreachable()` is asked in each drain, and `demand_issued_` is one flag).
+
+**Choice 2: items passed over keep their order, which `rotate_past_demoted()` did not ensure.** It
+sent each leading item to the back, so `[down:a, up, down:b]` became `[up, down:b, down:a]`, and two
+writes to one parameter went out in the wrong order. A SET is absolute (CLAUDE.md rule 2), so the
+module kept the older value. FR-028 had this for a demoted target since T029. The function is now
+`rotate_past_deferred()`, which moves the chosen item forward instead, for both reasons. No existing
+case changed.
+
+**Question: should an unreachable module's fallback wait while a DIFFERENT ring holds reachable
+work?** It does not today. The fallback is per ring, as the ruling and #1352 word it, and each drain
+runs in turn, so an event ring holding only an unreachable module's item spends that superframe's
+first demand item before the parameter ring is reached. The case that recurs is a module unreachable
+on its own account behind a healthy backplane that keeps reporting `event_pending`: each poll that
+reports a count queues one more such item. Behind a down backplane it does not recur, because
+nothing reports a count. Each costs up to one retry window, at most one per superframe.
+**Recommendation:** leave it until the module-addressed liveness re-probe deferred on 2026-12-20 is
+ruled on. Deferring the fallback to every other ring would let a steady parameter stream keep such a
+module from ever proving itself live again, and the re-probe is what would remove that cost.
+
+A second effect of the same fallback, stated so that it is not read as a defect: "never dropped"
+means never discarded by the engine. A held operation that reaches the fallback while its module is
+still down is a real transaction, so it fails and is reported as one (`ParamSetFailed`, or a
+`ParamResult` that is not ok).
+
+**Claim labels:** both choices are **demonstrated by** `tests/unit/test_core_scheduler.cpp`,
+`#1352: the unreachable fallback is one item per superframe across the rings ...` and `#1352:
+rotating past an unreachable target reorders neither ...`. The recurring case in the question is
+read from `on_status_block()` and `drain_events()`, not demonstrated by a run.
+
+**Ruling:** PENDING — human, on the question. The two choices are what is built meanwhile.
+**Amends:** none by itself; the R-07 amendment rides with this entry's PR. **Supersedes:** none.
+**Related:** #1352, #1067, #1114, item 4 of the 2026-12-22 f3-core rulings, spec FR-004, FR-005,
+FR-010, FR-028, `research.md` R-03 and R-07.
+
+---
+
+## 2026-12-27 — #1352: the unreachable fallback is asked once per SUPERFRAME, not once per ring
+
+**Context:** the entry immediately above left a question open — "should an unreachable module's
+fallback wait while a DIFFERENT ring holds reachable work?" — recommending that it be left until
+the deferred liveness re-probe is ruled on. Red team on PR #1527 (round 2, finding 1) showed what
+leaving it costs, which that recommendation understated: with the four rings consulted in R-07's
+fixed order and each ring answering the fallback for itself, the FIRST all-unreachable ring takes
+the superframe's demand slot outright, and a reachable module's item in a later ring is not served
+at all — not merely delayed. Measured over 8 consecutive superframes on the benchmark rig: 8
+transactions to a module behind an OFFLINE backplane, 0 to the reachable module beside it.
+
+**Resolution, built in the same PR:** the fallback is now asked once per superframe.
+`CoreEngine::issue_demand()` runs the whole demand sequence TWICE in a superframe that has issued
+nothing. The first pass holds every unreachable target, so all four rings and the descriptor
+recovery sweep are offered the slot for a reachable target first; the second pass runs only if the
+first neither issued nor refused, with the hold released, and R-07's ring order then picks the one
+unreachable item that takes the slot nothing reachable wanted. The bound the entry above states is
+unchanged (at most one unreachable transaction per superframe, from the rings and the sweep alike),
+and the fallback itself is NOT removed: a module unreachable on its own account still has its own
+held item as its only route back (`note_module_outcome()`); it is simply no longer taken ahead of
+another module's reachable work.
+
+The recommendation above — that deferring the fallback to every other ring would let a steady
+parameter stream keep such a module from ever proving itself live again — stands as a RISK, and is
+why the fallback was not instead gated on the module's own arm of `target_unreachable()`. It is
+bounded, not removed: the fallback is deferred only while some ring holds work the engine can
+actually issue, so the module recovers on the first superframe with nothing reachable to serve.
+Whether that bound is tight enough on a busy rig is what the deferred liveness re-probe
+(2026-12-20) decides, and this entry does not pre-empt it.
+
+**Claim labels:** the per-superframe behaviour is **demonstrated by**
+`tests/unit/test_core_scheduler.cpp`, `#1352/FR-004: a ring whose every target is unreachable does
+not take the demand slot a LATER ring's reachable item wants` — four sections (the event ring ahead
+of the parameter ring, the channel ring ahead of all three, eight consecutive superframes, and the
+fallback still being spent once nothing reachable is left), red at `cd2e4a9` and green at
+`512b619`. That the sweep still reaches the fallback per node is **demonstrated by** `issue_demand:
+a chunk HELD for an unreachable target does not withhold the recovery sweep ...` (CONTROL 2). The
+risk above is **assumed**, not measured.
+
+**Ruling:** PENDING — human, as above. This entry records what was built in answer to the red
+team's measurement, which is a defect fix and not a ruling on the question.
+**Amends:** `research.md` R-07's 2026-12-27 amendment, in the same PR. **Supersedes:** the
+"Question: should an unreachable module's fallback wait while a DIFFERENT ring holds reachable
+work?" paragraph of the entry above — the answer built is now "yes, while any ring holds reachable
+work the engine can issue". **Related:** #1352, #1067, PR #1527, spec FR-004, FR-005, FR-020,
+FR-028, `research.md` R-03 and R-07, CLAUDE.md rule 11.
+
+---
+
+## 2026-12-27 — #1352: one held-back request is let through every 10 rounds, whatever else is waiting
+
+**Context:** the two entries above hold demand for an unreachable module until a superframe has
+nothing reachable to send, and leave the resulting wait open as a risk they call "bounded" and
+"assumed". Red team on PR #1527 (round 3, finding 1) measured it: with one endless, honest event
+backlog on another module, a module whose bridge answered every request had 0 transactions in 200
+superframes and `NodeRecovered` was never reported. The wait had no bound. The same rig without the
+backlog recovered the module.
+
+**Ruling:** human, 2026-12-27 (accepted by the maintainer in session, in the wording of the
+maintainer's local agent session): "Let one held-back request through every 10 rounds. The spec
+already polls failing backplanes at that rate (trunk §7: a SUSPECT node is polled once per 10
+superframes). Accepted cost: if the module is still dead, that round loses some time waiting for it."
+
+**What was built:** `CoreEngine::issue_unreachable_turn()`, asked before the two passes. When 10
+superframes have been counted since the last such turn, one held item takes the superframe's first
+demand slot though reachable work is waiting. The two passes, and the fallback when nothing
+reachable has work, are unchanged. The number is `link::kSuspectPollPeriod_us / TRUNK_T_poll_us`,
+link/'s own symbol for trunk §7's cadence; no protocol value was added.
+
+Choices the ruling does not state, each the smallest found:
+
+1. **Only a module unreachable on its OWN account gets turns.** One behind a SUSPECT or OFFLINE
+   backplane does not: that backplane's own polls bring it back (R-03), and a turn would be a retry
+   window spent for nothing.
+2. **Turns go round the modules in node id order, then round each module's kinds of demand** (channel
+   switch; event; descriptor read or parameter operation), so neither a module nor a ring keeps them.
+   A module's own items in one ring keep their order.
+3. **A fallback transaction does not postpone the next turn.** The fallback serves the first ring's
+   head, so counting it would let one module's recurring events use up another module's turns.
+4. **The count runs while such a module exists, with or without demand queued.** Demand that arrives
+   after a long wait may therefore be served at once. Turns are never closer than 10 superframes.
+5. **In a turn, a descriptor read whose last chunk failed is resumed too.** Otherwise one failed turn
+   would end that module's turns.
+
+**Claim labels:** that turns are at least 10 superframes apart, that a turn not taken stays due, that
+a wrap of the superframe counter cannot reach the count, and that at most one unreachable target is
+served per superframe are **by construction** (one saturating counter, restarted only by an issued
+turn, taken only as a superframe's first demand item). That such a module is served and recovers
+under an endless event backlog is **demonstrated by** `#1352: an endless honest event backlog on
+another module does not hold an unreachable module off the trunk for ever`. The bound for N such
+modules with demand queued, a turn each within 10 x N superframes and each kind within 30 x N, is
+**demonstrated by** `#1352: several unreachable modules take turns ...` for N = 3; for other N it is
+argued from the two cursors, not measured. It counts superframes that open while the module's
+backplane is up, and no turn is taken during a bus fault (trunk §7). That a turn delays reachable
+events or parameter writes by at most one more superframe under FR-020's floor is **demonstrated by**
+`#1352/FR-020: turns leave the event floor its alternation ...` for one mix of traffic.
+
+**Not covered:** a module still owed IDENTIFY has no held demand and gets no turn; its place behind
+the rings is unchanged. The time one failed turn costs was not measured.
+
+**Amends:** `research.md` R-07's 2026-12-27 amendment, in the same PR. **Supersedes:** the open
+question of the two 2026-12-27 #1352 entries above, whose PENDING rulings this answers, and the
+second one's statement that the wait is bounded. **Related:** #1352, #1067, PR #1527, the liveness
+re-probe deferred on 2026-12-20 (still deferred; this does not decide it), spec FR-004, FR-005,
+FR-020, `research.md` R-03 and R-07, trunk §7.
+
+---
+
+## 2026-12-26 — #1240: a node that answers nothing but undecodable frames is bounded; the residue of the three 2026-12-21 #157 entries is answered
+
+**Context.** Three 2026-12-21 entries end on the same open point: "#157, red team round 1 on PR
+#1228 ...", "#157, red team round 2 on PR #1228 ..." and "Maintainer ruling: an unreadable answer is
+neither a valid response nor a failed transaction for trunk §7 (option (a))". Under option (a) a node
+that answers *nothing but* unreadable frames is never declared SUSPECT, and bounding it needed a human
+amendment to §7.
+
+**The ruling, already made.** The maintainer ruled on #1240 (2026-12-21) and amended
+`docs/trunk-link-layer.md` §7 (2026-12-22, PR #1365). The bullet, quoted:
+
+> **Undecodable answers** *(Amended 2026-12-22, maintainer ruling, #1240)*: an answer from which no
+> L3 message can be read is neither a valid response nor, by itself, a failed transaction. However,
+> `link_trunk.suspect_after_failures` (3) such answers from the same node in a row, with no readable
+> answer between them, count as **one** failed transaction, so a node that answers nothing but
+> undecodable frames reaches SUSPECT and then OFFLINE like a silent one.
+
+Option (a) stands for any run shorter than three. The class of undecodable answers is the round-2
+entry's, unchanged.
+
+**How it was read where the bullet is silent.** An `ERR_BUSY` is a readable answer and restarts the
+run. A timeout, a CRC failure and an answer the §5 receiver rule discards do not: none of them is a
+readable answer the host accepted, and each is already its own failed transaction.
+
+**One consequence for bridged answers.** Until now a *bridged* undecodable answer was reported to
+`link::HealthTracker` as a success of the backplane's. That defeats the bullet: each one reset the
+failures the backplane's own runs had earned, so a backplane garbling everything while one of its
+slots was still being asked to IDENTIFY stayed ENROLLED. It is now reported neither way, which is what
+§7 ("neither a valid response nor ...") and the 2026-12-21 ruling ("nor scores the node either way")
+say of the class. It is still never *charged* to the backplane.
+
+**Ruled since: a readable BRIDGED answer counts as the backplane working.** The red-team pass at
+`64991e9` showed that a backplane whose own answers are all undecodable stays ENROLLED if it bridges
+one readable answer per run, because that answer resets the failures its runs earned. §7 does not say
+whose answer a bridged one is. The maintainer ruled on 2026-12-27 to keep it so: the alternative takes
+a backplane offline whose modules still answer. Accepted cost: the fault goes unreported until #1534
+adds a warning. **Demonstrated by** "#1240 (ruling 2026-12-27): readable bridged answers keep a
+backplane ENROLLED ...".
+
+**Not covered.** A *module* that answers nothing but undecodable frames behind a healthy bridge is
+still unbounded (`Inconclusive`): #1521. Whether the divisor deserves its own YAML symbol is #1368;
+until then, retuning `suspect_after_failures` also retunes the run length.
+
+**Claim labels (CLAUDE.md rule 11).** SUSPECT on the 9th answer and not the 8th, OFFLINE at the dwell
+and not one microsecond earlier, one failure per run, the resets, and the bridged consequence are each
+**demonstrated by** a `#1240` case in `tests/unit/test_core_busy_budget.cpp`; one drives the real
+scheduler and `link::Master`. That no file under `link/` changed is **by construction** of the diff.
+The rig-level outcome in `tests/scenarios/f01f-undecodable-forever.yaml` is **not demonstrated**: that
+file is lint-only until F4's runner exists. The gap in #1521 is **assumed**, from reading
+`classify_module_answer()`.
+
+**Ruling:** human, 2026-12-21 on #1240 and 2026-12-22 in trunk §7, for the rule itself; the two
+readings above are the implementation's, open to correction in review; and human, 2026-12-27, for the
+readable bridged answer. **Amends:** none.
+**Supersedes:** the "still open" paragraphs of the three 2026-12-21 entries named above, whose text
+otherwise stands. **Related:** #1240, #157, #1132, #1368, #1521, PR #1228, PR #1365,
+`docs/trunk-link-layer.md` §5/§6/§7/§8, `specs/003-host-core-engine/data-model.md` §3.
+
+---
+
+## 2026-12-27 — Maintainer ruling on #1356: a backplane that misaddresses its answers is not marked as failing
+
+**Context:** item 3 of the 2026-12-27 "Maintainer rulings on five design choices" entry accepts, as a
+cost, that a backplane answering for its modules under its own address "is marked as failing after
+three such answers in a row". The red team on PR #1528 (at `a6fdcf6`) showed that this holds only when
+nothing else is answered in between. In service the backplane's own status polls are, and each one
+resets its run of failures (trunk §7), so neither the backplane nor the module is ever reported.
+
+**Choices put to the maintainer:** (a) leave the backplane's state alone and cover the fault with the
+warning #1534 plans; (b) stop counting its own polls as proof that it works, so that it is marked;
+(c) charge the module.
+
+**Ruling:** human, 2026-12-27: (a). It matches the ruling of the same day on #1240, where a backplane
+whose own answers are unreadable is left in its state too. (b) departs from trunk §7, where a valid
+response ends the run. (c) blames a module that is not at fault. **Accepted cost:** until #1534, the
+application sees each refused Get or Set fail and `misaddressed_answers(src)` rise, and no
+`LifecycleEvent` names a device. A module whose `IDENTIFY` answers are refused is not discovered, and
+that is not reported either.
+
+**Claim labels:** no report of either party over nine refusals with answered polls between is
+**demonstrated by** `#1356: a refused answer is no silence of the module's ...`. Refusals with nothing
+answered between them do reach SUSPECT: **demonstrated by** `#1356: refused answers are failed
+transactions ...`.
+
+**Amends:** the "Accepted cost" sentence of item 3 of the 2026-12-27 "Maintainer rulings on five design
+choices" entry. The rest of item 3 stands. **Supersedes:** none. **Related:** #1356, #1534, #1240,
+#1074, PR #1528, `docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3.
+
+---
+
 ## 2026-12-26 — #1348: how deep §8a's reserve is, and which kinds may use it
 
 **Context:** the 2026-12-22 entry "Maintainer rulings on the f3-core backlog", item 15, rules that

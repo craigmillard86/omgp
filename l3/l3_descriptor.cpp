@@ -29,14 +29,6 @@ const TlvInfo* tlv_info(uint8_t type) {
     return nullptr;
 }
 
-template <size_t N> inline bool in_codes(const uint8_t (&table)[N], uint8_t v) {
-    // mutant-ok(accepted, cxx_lt_to_le): one-past read of a constexpr table; ASan-only
-    for (size_t i = 0; i < N; ++i)
-        if (table[i] == v)
-            return true;
-    return false;
-}
-
 inline bool bit(const uint32_t (&map)[8], uint8_t i) {
     return (map[i >> 5] >> (i & 31)) & 1u;
 }
@@ -67,11 +59,10 @@ Status check_record(uint8_t type, const uint8_t* value, uint8_t len) {
         return check_string(type, value, len);
     if (type == TLV_PROTOCOL)
         return len == kProtocolLen ? Status::Ok : Status::MalformedRecord;
-    if (type == TLV_MODULE_TYPE) {
-        if (len != kModuleTypeLen)
-            return Status::MalformedRecord;
-        return in_codes(MODULE_TYPE_CODES, value[0]) ? Status::Ok : Status::OutOfRange;
-    }
+    // §4.2 "Unallocated enum codes" (#1341): a module type this build does not know is not a fault,
+    // so the value is not checked against MODULE_TYPE_CODES.
+    if (type == TLV_MODULE_TYPE)
+        return len == kModuleTypeLen ? Status::Ok : Status::MalformedRecord;
     if (type == TLV_MODEL_ID)
         return len == kModelIdLen ? Status::Ok : Status::MalformedRecord;
     if (type == TLV_CHANNEL) {
@@ -90,8 +81,8 @@ Status check_record(uint8_t type, const uint8_t* value, uint8_t len) {
             return Status::MalformedRecord;
         if (!utf8_valid(value + kParamMin, len - kParamMin))
             return Status::InvalidUtf8;
-        if (!in_codes(PARAM_KIND_CODES, value[2]))
-            return Status::OutOfRange;
+        // §4.2 "Unallocated enum codes" (#1341): value[2] (`kind`) is not checked against
+        // PARAM_KIND_CODES; decode_param hands the raw code on.
         if (get16(value + 3) > LIMIT_param_value_max)
             return Status::OutOfRange;
         return Status::Ok;

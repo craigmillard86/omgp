@@ -290,6 +290,34 @@ def test_every_agent_loop_runs_on_opus():
     assert swept >= len(LOOPS)
 
 
+def test_the_implement_loop_checks_the_model_it_ran_on():
+    """#1505: an exact pin says what was asked for, not what ran. The action writes every
+    pass to ONE fixed path, so each pass is judged before the next can overwrite it, and the
+    first pass's file is removed before the retry. finalize is always() and reads only detect's
+    outputs so that a mismatch
+    can never keep a claim from being released."""
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "agent-dispatch.yml").read_text())
+    steps = wf["jobs"]["implement"]["steps"]
+    ids = [s.get("id") for s in steps]
+    step = steps[ids.index("model")]
+    assert step["env"]["PINNED"] == MODEL_BY_WORKFLOW["agent-dispatch.yml"]
+    assert step["env"]["EXEC_FILE"] == "${{ steps.agent.outputs.execution_file }}"
+    assert step["if"] == "always() && steps.agent.conclusion != 'skipped'"
+    retry = steps[ids.index("model_retry")]
+    assert retry["env"]["EXEC_FILE"] == "${{ steps.agent_retry.outputs.execution_file }}"
+    assert retry["if"] == "always() && steps.agent_retry.conclusion != 'skipped'"
+    assert retry["env"]["PINNED"] == step["env"]["PINNED"]
+    for s in (step, retry):
+        assert "checkModel" in s["with"]["script"]
+    order = [ids.index(i) for i in ("agent", "detect", "model", "agent_retry", "detect_retry", "model_retry", "finalize")]
+    assert order == sorted(order), order
+    between = steps[ids.index("model") + 1:ids.index("agent_retry")]
+    settle = [s for s in between if s.get("if") == steps[ids.index("agent_retry")]["if"]]
+    assert len(settle) == 1 and 'rm -f "$EXEC_FILE"' in settle[0]["run"]
+    assert settle[0]["env"]["EXEC_FILE"] == step["env"]["EXEC_FILE"]
+    assert str(steps[ids.index("finalize")]["if"]) == "always()"
+
+
 # --- agent PR approval below T3 (ruling 2026-08-31) --------------------------------------------
 
 APPROVE_HARNESS = ROOT / "tests" / "workflows" / "agent_approve_harness.js"
@@ -1558,8 +1586,9 @@ def test_round_budget_fails_closed_on_an_unreadable_or_disabled_budget(tmp_path)
 
 def test_round_budget_is_wired_into_both_verdict_prompts():
     """The budget only ever LOOSENS what blocks, so its own guardrails are the safety: the
-    [HIGH] escape hatch, the regression clause, the false-claim clause, and "scheduled, not
-    dropped" -- which since #1489 holds only for [HIGH]; rewording the prompts is #1509. Pinned the same way #136's were, after the same lesson."""
+    [HIGH] escape hatch, the regression clause, the false-claim clause, and where a moved
+    finding goes: it stays in the verdict comment, and only a [HIGH] one is filed (#1489,
+    #1509). Pinned the same way #136's were, after the same lesson."""
     for wfn, job in (("claude-review.yml", "review"), ("red-team.yml", "attack-pr")):
         prompt = _verdict_prompt(wfn, job)
         assert "ROUND BUDGET" in prompt, f"{wfn} dropped the round budget clause"
@@ -1567,7 +1596,8 @@ def test_round_budget_is_wired_into_both_verdict_prompts():
         assert "steps.rounds.outputs.previous_head" in prompt, f"{wfn} previous head unwired"
         assert "`[HIGH]`" in prompt, f"{wfn} dropped the HIGH escape hatch"
         assert "SINCE the previous verdict head" in prompt, f"{wfn} dropped the regression clause"
-        assert "scheduled, not dropped" in prompt, f"{wfn} must route past-budget findings to FOLLOW-UPS"
+        assert "recorded in this comment, not filed" in " ".join(prompt.split()), f"{wfn} must say where a moved finding goes"
+        assert "scheduled, not dropped" not in prompt, f"{wfn} still promises a ticket for a moved finding (#1509)"
         assert "## FOLLOW-UPS" in prompt, f"{wfn} needs the section review-followups.yml consumes"
 
 
@@ -1575,14 +1605,23 @@ def test_verdict_prompts_require_a_severity_tag_on_every_follow_up():
     """#951: 471 of 487 bot-filed follow-ups were UNTAGGED, so review-followups.yml's [LOW]
     filter (#134 guardrail 2) almost never fired — it can only drop what the reviewer tagged.
     Since #1489 the filer files only [HIGH], so an untagged bullet is NOT filed and the tag
-    matters more; the prompts still describe the old rule (#1509). The lever is the prompt. Both verdict-emitting reviewers must demand a tag on every bullet and
-    say LOW is not filed. Presence pin only: whether a model obeys is measured on real traffic
+    matters more. The lever is the prompt: both verdict-emitting reviewers must demand a tag on
+    every bullet and say that only [HIGH] is filed (#1509). Presence pin only: whether a model obeys is measured on real traffic
     (tag rate of filed issues), not proved here."""
     for wfn, job in (("claude-review.yml", "review"), ("red-team.yml", "attack-pr")):
         prompt = _verdict_prompt(wfn, job)
         assert "[HIGH|MEDIUM|LOW]" in prompt, f"{wfn} does not require a severity tag"
         assert "EVERY follow-up bullet" in prompt, f"{wfn} must say the tag is required on every bullet"
-        assert "[LOW]" in prompt and "not filed" in prompt, f"{wfn} must say [LOW] bullets are not filed"
+        flat = " ".join(prompt.split())
+        assert "files ONLY a [HIGH] bullet" in flat, f"{wfn} must say which bullets are filed"
+        assert "filed as MEDIUM" not in flat, f"{wfn} still says an untagged bullet is filed (#1509)"
+
+
+def test_incremental_red_team_scope_excepts_the_spec_kit_ground_truth():
+    """GOVERNANCE §4: a spec.md or contracts/ file is T3 (#1364), so a delta touching one is not
+    docs-only and the whole PR is attacked. The prompt must carry the same exception (#1509)."""
+    prompt = " ".join(_verdict_prompt("red-team.yml", "attack-pr").split())
+    assert "*.md file — except a Spec Kit `spec.md` or anything under a `contracts/` directory" in prompt
 
 
 def test_round_budget_inputs_come_from_the_default_branch_not_the_pr():

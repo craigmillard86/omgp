@@ -56,6 +56,12 @@
 namespace omgp {
 namespace core {
 
+// trunk §7's SUSPECT cadence ("polled once per 10 superframes"), as a COUNT of superframes: how
+// many a module unreachable on its own account waits between turns of its held demand (#1352,
+// maintainer ruling 2026-12-27). Derived from link/'s own symbol for that cadence, never restated.
+constexpr uint8_t kUnreachableTurnSuperframes =
+    static_cast<uint8_t>(link::kSuspectPollPeriod_us / TRUNK_T_poll_us);
+
 // One line of the operation transcript (tasks.md T023): the superframe this request belonged
 // to, and the request itself as it went to link::Master::begin — the L3 opcode (protocol-l3
 // §3.1), the trunk address the frame was addressed to (trunk §5: a backplane, always, since
@@ -149,6 +155,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // transitions back into the shortage. A slot whose notice the ring itself REFUSED does not
     // count as reported, so it is re-offered on the next sweep rather than lost for ever.
     // Nothing is reported as NodeDiscovered here: that fires on reaching Discovered (T022).
+    //
+    // One thing outlives the cleared NodeRecord besides the id's own history: an FR-026 event-flood
+    // hold, which is keyed to (backplane, slot) and passes to whatever module next fills the slot
+    // (#1347; ruling R3, docs/OPEN-QUESTIONS.md 2026-12-22 f3-core rulings, item 9).
     //
     // TOTAL for any input (spec FR-030's forward-compatibility rule, CLAUDE.md rule 7): a
     // slot_count above LIMIT_bp_slot_map_max_slots, a bitmap shorter than slot_count implies,
@@ -274,6 +284,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // dropped.
     uint32_t discarded_responses(uint8_t src) const;
     uint32_t discarded_responses_unattributed() const;
+
+    // protocol-l3 §3 addressee rule (#1356): how many answers to a GET_PARAM, SET_PARAM, IDENTIFY
+    // or BP_SLOT_MAP this engine REFUSED because their node_id (the response's source) was not the
+    // node the request was addressed to, keyed by the answering `src`. Counts only answers the
+    // receiver rule above let through, so no answer is in both counters. Total for any uint8_t in
+    // the same way, with the same bus-level counter for a `src` that has no entry.
+    uint32_t misaddressed_answers(uint8_t src) const;
+    uint32_t misaddressed_answers_unattributed() const;
 
     // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2) --------------------
 
@@ -410,6 +428,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         SelectChannel
     };
 
+    // protocol-l3 §3 addressee rule (#1356), applied after screen_response(): false means the
+    // answer to this `kind` of request does not come from tx_node_ and was counted as refused.
+    bool screen_addressee(TxKind kind, const link::FrameFields& response);
+
     void open_superframe(uint64_t now_us);
     // Issues the next request this superframe's plan calls for; false when the plan is spent.
     bool issue_next(uint64_t now_us);
@@ -418,6 +440,37 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // wire (the entry was reclaimed or had already completed, both settled in place), a request
     // issued, or the superframe budget / link::Master refusing — which ends the demand phase.
     enum class Resume { Nothing, Issued, Refused };
+    // One pass over the whole demand sequence — the four rings in R-07's order, the descriptor
+    // recovery sweep, and the two discovery passes. issue_demand() runs it TWICE in a superframe
+    // that has issued nothing: once with every unreachable target held, and, only if that pass
+    // neither issued nor refused, once with the hold released so that one unreachable target may
+    // take the slot nothing reachable wanted (#1352; red team PR #1527 round 2, finding 1).
+    // Refused is kept apart from Nothing for exactly that decision: a pass the BUDGET stopped has
+    // not shown that nothing reachable wanted the superframe.
+    Resume issue_demand_pass(uint64_t now_us);
+    // The part of that pass behind the event ring: descriptor chunks, parameter operations, the
+    // recovery sweep and the two discovery passes. Apart so that a turn can offer it on its own.
+    Resume issue_non_event_demand(uint64_t now_us);
+    // Maintainer ruling 2026-12-27 (#1352): "Let one held-back request through every 10 rounds."
+    // Once kUnreachableTurnSuperframes have passed since the last such turn, one held item of one
+    // module unreachable on its OWN account takes the superframe's first demand slot though
+    // reachable work is waiting. Without it one module with an endless honest event backlog keeps
+    // another off the trunk for ever, and nothing but a module-addressed answer recovers it.
+    //
+    // Whose turn: the next such module, in node id order, that has demand (turn_cursor_), and
+    // within it the switch ring, the event ring and everything else each go first in one sweep of
+    // the ids out of three (turn_source_). So with N such modules owed demand each has a turn
+    // within N turns, and each of its three kinds within 3N: by construction of the two cursors.
+    // The bound in superframes, 10 x N and 30 x N, is demonstrated by `#1352: several unreachable
+    // modules take turns ...` for N = 3; it counts superframes that open with the module's own
+    // backplane up, and a bus fault stops all demand (trunk §7) and so any turn.
+    //
+    // A module behind a down backplane gets none: that backplane's own polls bring it back
+    // (restore_nodes_behind()), and a turn would be one certain retry window for nothing.
+    Resume issue_unreachable_turn(uint64_t now_us);
+    // Counts a superframe towards the next turn. A saturating count of its own, not a difference
+    // of superframe_ values, so a wrap of that counter cannot reach it (by construction).
+    void tick_unreachable_turn();
     // Resumes `node`'s read at the bytes its cache entry already holds. Shared by issue_demand()'s
     // two resumption passes — the recovery sweep and the stalled-node retry — so that a node
     // resumed by either is resumed identically; the passes differ only in WHICH nodes they offer.
@@ -460,11 +513,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         // An answer L2 accepted that no reader can make an L3 message of: a buffer shorter than a
         // header, a payload_len that does not match, or an OP_ERROR with no body to hold a code.
         // trunk §6/§7 key every recovery on a "valid response" and this is not one, so it resets
-        // no busy count and ends no back-off; nor is it one of §7's failed transactions (a
-        // timeout, a CRC failure, an exhausted budget), so it is scored as NEITHER. An ERROR whose
-        // code is merely unallocated, or whose detail is over-long, IS an answer and is not this
-        // (rule 7; red team round 2 on #1228) — see account_busy().
+        // no busy count and ends no back-off; nor is it, by itself, one of §7's failed
+        // transactions, so it is scored as NEITHER. An ERROR whose code is merely unallocated, or
+        // whose detail is over-long, IS an answer and is not this (rule 7; red team round 2 on
+        // #1228) — see account_busy().
         Undecodable,
+        // The Undecodable answer that completed a run of TRUNK_suspect_after_failures of them from
+        // this node with no readable answer between: ONE failed transaction (trunk §7 "Undecodable
+        // answers", amended 2026-12-22, #1240).
+        UndecodableRun,
         Untracked,
         WithinBudget,
         Exhausted,
@@ -538,7 +595,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     void release_event_fault_after_hold(NodeRecord& node, uint8_t node_id, uint64_t now_us);
     // Visits every in-use node once per superframe (open_superframe()). The only place a faulted
     // node's recovery can be noticed: while faulted it is drained not at all, so no drain of its
-    // own could ever end its hold.
+    // own could ever end its hold. Then ends the holds of slots that are vacant (#1347,
+    // BackplaneRecord::event_hold_until_us), each reported under its backplane address and slot.
     void tick_event_fault_holds(uint64_t now_us);
 
     // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2/§3.4) ----------------
@@ -806,14 +864,40 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // non_event_demand_pending(), because it is served before the event ring regardless and
     // counting it would defer events for work that is not competing with them.
     Resume drain_channel_switches(uint64_t now_us);
-    // Rotates `ring` until its head is an item whose target is not demoted, at most one full
-    // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose
-    // every item is demoted makes one pass and keeps its original head, so the target is
-    // served late rather than never. Bounded by construction — the artefacts do not bound
-    // "skipped to the back of that ring" at all (docs/OPEN-QUESTIONS.md 2026-10-08).
-    template <typename Ring_> void rotate_past_demoted(Ring_& ring);
+    // Brings to the head of `ring` the first of its `window` leading items whose target is neither
+    // demoted (FR-028) nor unreachable (R-07's #1352 amendment); failing that, the first whose
+    // target is only demoted; failing that, leaves the head where it is. One pass over the window,
+    // so it terminates whatever the ring holds (by construction). Both are PRIORITY, not
+    // exclusion: an item passed over keeps its turn and its order among the others passed over,
+    // and a ring with nothing better keeps its original head.
+    //
+    // Called once per iteration of each drain loop, not once per drain: an item the loop drops or
+    // steps over would otherwise expose whatever stood behind it. `window` is how many items that
+    // loop has not inspected yet, so one it stepped over is not brought forward again.
+    template <typename Ring_> void rotate_past_deferred(Ring_& ring, size_t window);
     // True while this node, or the backplane bridging for it, is demoted.
     bool target_demoted(uint8_t node_id) const;
+    // True while a demand item for this node would only spend trunk §7's retry window: the node is
+    // SUSPECT or OFFLINE itself (R-03), or its backplane is. Total for every uint8_t (rule 7).
+    bool target_unreachable(uint8_t node_id) const;
+    // The two halves of that answer. The second is true only while the backplane is up: the module
+    // no poll of its backplane will bring back, which is the one owed a turn.
+    bool bridge_unreachable(const NodeRecord& node) const;
+    bool unreachable_on_own_account(uint8_t node_id) const;
+    // Whether the item rotate_past_deferred() left at the head must stay in its ring: its target
+    // is unreachable — so nothing better is queued in THIS ring — and either this superframe has
+    // already issued demand traffic, or issue_demand() is still on its first pass, where every
+    // ring and the recovery sweep are offered the slot for a reachable target before any ring's
+    // fallback is (red team PR #1527 round 2, finding 1: answering on demand_issued_ alone made
+    // the fallback per ring, so the first all-unreachable ring consulted took the slot a later
+    // ring's reachable item wanted). During a turn (issue_unreachable_turn()) it is everything but
+    // the turn's own module that must stay. An unreachable target is served only as a superframe's
+    // FIRST demand item, which bounds an outage to one such transaction per superframe across all
+    // four rings and the descriptor recovery sweep, each of which asks this before issuing for such
+    // a target.
+    // Holding is per TARGET and never per pass: a pass withheld on an unreachable target's account
+    // would strand every node it is the only route for (US1 AS3; red team PR #1527, finding 1).
+    bool held_as_unreachable(uint8_t node_id) const;
     // spec FR-028's "fair share of the superframe budget": the superframe PERIOD divided by
     // the number of targets a superframe must serve — the status polls it carries (FR-002 as
     // amended: min(enrolled, P), #1127) plus the demand slot (FR-004). Depends on enrolment and
@@ -838,7 +922,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // called for a transaction that failed: what elapsed then is trunk §7's retry and timeout
     // window, not that target's cost (see complete_request()).
     void account_overrun(uint64_t duration_us, TxKind kind);
-    void set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, bool& demoted, bool over);
+    // Records one charge event in the target's window and applies FR-028's rule to it: demoted on
+    // N overruns within its last M charges, cleared by an honest charge that leaves fewer
+    // than N there (data-model.md §9; N and M are core_engine.cpp's own constants).
+    void set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, uint8_t& history,
+                     bool& demoted, bool over);
 
     link::Master master_;
     link::HealthTracker health_; // constructed with (clock, *this) — R-03
@@ -880,6 +968,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // comparison at that edge can then write past it.
     static constexpr size_t kTrunkAddrCount = static_cast<size_t>(ADDR_backplane_max) + 1u;
     uint32_t discarded_responses_[kTrunkAddrCount + 1u] = {};
+    // The addressee rule's refusals (#1356), laid out the same way.
+    uint32_t misaddressed_answers_[kTrunkAddrCount + 1u] = {};
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe()'s producers
     // enqueue, drain_callbacks() is the only reader.
@@ -957,6 +1047,24 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t event_issued_superframe_ = 0;
     bool probe_issued_ = false;  // this superframe's one enrolment probe (FR-003)
     bool demand_issued_ = false; // whether the first-item exception has been spent
+    // True only while issue_demand()'s SECOND pass runs — the one that releases the hold on
+    // unreachable targets, reached only when the first pass offered the slot to every ring and to
+    // the recovery sweep and none of them had reachable work (#1352). Not reset by
+    // open_superframe(): issue_demand() clears it the moment that pass returns, so it is never
+    // read outside the pass that set it.
+    bool unreachable_fallback_pass_ = false;
+    // Superframes opened since held demand last had a turn, while a module was unreachable on its
+    // own account; holds at kUnreachableTurnSuperframes, where the turn is due (#1352). Restarted
+    // only by a turn that reached the wire, so one that could not be taken stays due.
+    uint8_t turn_wait_ = 0;
+    // Where the next turn starts looking, as an offset from ADDR_module_min, and which of a
+    // module's three kinds of demand goes first there; the second moves on each time the first
+    // wraps. Both persist across superframes, as identify_cursor_ does and for its reason.
+    uint8_t turn_cursor_ = 0;
+    uint8_t turn_source_ = 0;
+    // The module whose turn is being taken; 0, which names no module (trunk §5), at all other
+    // times. issue_unreachable_turn() clears it before returning.
+    uint8_t turn_node_ = 0;
     // The head of the descriptor-chunk queue, popped but not yet admitted by the budget: held
     // HERE rather than pushed back so FR-005's carry-over keeps its FIFO position (a push would
     // send it to the back, behind items queued after it).

@@ -149,14 +149,14 @@ Maximum descriptor size v1: 2048 bytes. Chunk size ≤ 28 bytes on the module bu
 | Type | Name | Value | Req |
 |---|---|---|---|
 | 0x01 | PROTOCOL | u8 major, u8 minor | ✔ |
-| 0x02 | MODULE_TYPE | u8 (enum: Spec §4 classes) | ✔ |
+| 0x02 | MODULE_TYPE | u8 (enum: Spec §4 classes; an unlisted value is admitted as a generic module, §4.2 *(Amended 2026-12-23, #1369)*) | ✔ |
 | 0x03 | NAME | string ≤ 24 | ✔ |
 | 0x04 | MANUFACTURER | string ≤ 24 | ✔ |
 | 0x05 | MODEL_ID | u16 vendor-scoped, u16 hw rev, u16 fw rev | ✔ |
 | 0x06 | SERIAL | string ≤ 16 | – |
 | 0x10 | CHANNEL | u8 index, string name | ✔ (≥1) |
 | 0x11 | SWITCHING | u8 flags (bit0 mute-required, bit1 seamless), u16 settle_ms (max `limits.switching_settle_ms_max` = 5000) | ✔ |
-| 0x20 | PARAM | u8 param_id, u8 scope (0xFF=module, else channel), u8 kind (0=continuous, 1=toggle, 2=enum, 3=momentary, 4=trigger, 5=readonly), u16 default, string name | ✔ per param |
+| 0x20 | PARAM | u8 param_id, u8 scope (0xFF=module, else channel), u8 kind (0=continuous, 1=toggle, 2=enum, 3=momentary, 4=trigger, 5=readonly; an unlisted kind is admitted and exposed raw, §4.2 *(Amended 2026-12-23, #1369)*), u16 default, string name | ✔ per param |
 | 0x21 | PARAM_ENUM | u8 param_id, u8 index, string label | for enum params |
 | 0x30 | AUDIO | u8 io_flags (mono/stereo in/out), u8 input_mode (0=buffered, 1=PICKUP_SENSITIVE), u16 in_max_mVrms, u16 out_max_mVrms (each max `limits.audio_max_mvrms` = 10000) | ✔ |
 | 0x40 | POWER_LV | u16 mA per rail: +15 (max `limits.power_lv_p15_ma_max` = 150), −15 (150), +9 (500), +5 (1000) (3V3_STBY implicit) | ✔ |

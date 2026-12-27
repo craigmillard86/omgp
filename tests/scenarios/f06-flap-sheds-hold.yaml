@@ -1,0 +1,59 @@
+# Scenario: a flooding module cannot shed FR-026's event-fault hold by having its slot reported
+# empty for one BP_SLOT_MAP and occupied again on the next (#1347; found as #1017).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_events.cpp, "FR-026/#1347: a slot flap does not shed the hold ..."
+# (maintainer evidence ruling 2026-12-20). The `flood_events:`, `advance_until:`, `slot_flap:`,
+# `inject_event:`, `expect_request:` and `expect_no_request:` steps below name runner capabilities
+# F4 does not have yet; they are this file's proposal, and runner configuration rather than a
+# host-side code path.
+#
+# Verifies (once the runner exists): FR-026 with ruling R3 (maintainer, 2026-12-22;
+# docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 9): the hold is keyed to
+# (backplane, slot). bp1/slot0's module answers every GET_EVENT with "more pending", so it is
+# faulted on the 256th; its slot is then reported empty for one poll and occupied on the next. The
+# module is rediscovered (FR-010 is unchanged) but is NOT drained again until 512 superframes
+# (1024 ms at the reference T_poll) after the FAULT, and the clear is reported once, not once per
+# flap. The module in the slot beside it is never held.
+name: f06-flap-sheds-hold
+requirement: "#1347 (FR-026 hold keyed to (backplane, slot), ruling R3 2026-12-22; FR-010, FR-015, SC-006; #1017)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 2
+  modules:
+    - {backplane: bp1, slot: 0, module: virtual-modules/dual-drive.json}
+    - {backplane: bp1, slot: 1, module: virtual-modules/ts808.json}
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+
+  # 256 consecutive "more" answers, one per superframe with no other demand work pending.
+  - flood_events: {source: bp1/slot0, remaining_count: 255}
+  - advance_until: {source: bp1/slot0, type: NODE_EVENT_FAULT, max_ms: 1100}
+
+  # The flap: one BP_SLOT_MAP shows the slot empty, the next shows it occupied.
+  - slot_flap: {backplane: bp1, slot: 0, empty_polls: 1}
+  - advance_ms: 100
+  - expect_event: {source: bp1/slot0, type: NODE_REMOVED}
+  - expect_event: {source: bp1/slot0, type: NODE_REDISCOVERED}
+
+  # Still held: nothing is drained from it, while its neighbour is drained as usual.
+  - inject_event: {source: bp1/slot1, type: FAULT_RAISED}
+  - expect_no_request: {node: bp1/slot0, opcode: GET_EVENT, for_ms: 800}
+  - expect_event_count: {source: bp1/slot1, type: FAULT_RAISED, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_EVENT_FAULT_CLEARED, count: 0}
+
+  # The hold runs out on the fault's own clock (124 ms from here): one clear for the episode, and
+  # draining resumes.
+  - advance_ms: 200
+  - expect_event_count: {source: bp1/slot0, type: NODE_EVENT_FAULT, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_EVENT_FAULT_CLEARED, count: 1}
+  - expect_request: {node: bp1/slot0, opcode: GET_EVENT}

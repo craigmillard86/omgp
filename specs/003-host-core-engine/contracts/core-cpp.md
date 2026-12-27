@@ -94,6 +94,14 @@ class CoreEngine {
     uint32_t discarded_responses(uint8_t src) const;
     uint32_t discarded_responses_unattributed() const;
 
+    // protocol-l3 §3 addressee rule (Amended 2026-12-22, #1356): answers to a GET_PARAM,
+    // SET_PARAM, IDENTIFY or BP_SLOT_MAP refused because their node_id (the response's source) is
+    // not the node the request was addressed to, keyed by the answering src as above. Applied
+    // after the receiver rule, so no answer is in both counters. A refused answer is a failed
+    // transaction for the health tracker, and nothing in it is read.
+    uint32_t misaddressed_answers(uint8_t src) const;
+    uint32_t misaddressed_answers_unattributed() const;
+
   private:
     link::Master master_;
     link::HealthTracker health_;   // this engine IS the link::HealthListener (R-03)
@@ -130,6 +138,7 @@ class CoreEngine {
     // #158: one discard counter per trunk address, and the bus-level one as the last entry
     // (fixed size, rule 5).
     uint32_t discarded_responses_[ADDR_backplane_max + 2] = {};
+    uint32_t misaddressed_answers_[ADDR_backplane_max + 2] = {}; // #1356, laid out the same way
 
     SuperframeBudget budget_;
 

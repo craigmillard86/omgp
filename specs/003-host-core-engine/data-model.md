@@ -73,6 +73,13 @@ rejected `FailsValidation` there, since zero bytes carry none of protocol-l3 §4
 records: the ruling is "every descriptor", so there is no empty-descriptor exception (#1257,
 `docs/OPEN-QUESTIONS.md` 2026-12-22).
 
+*(Amended 2026-12-27, #1341.)* Cause (2) reads a `kind` code, so `protocol-l3` §4.2 "Unallocated
+enum codes" bounds it: a `PARAM` whose `kind` is a code this build does not know is exempt, and its
+`PARAM_ENUM` labels are ignored rather than rejected — refusing them would be kind-specific
+behaviour taken from an unallocated code. A label on a **known** non-ENUM kind is still
+`ParamEnumNotEnum`, and one naming no declared `PARAM` is still `DanglingParamEnum`. Which reading
+of #1259 ∩ §4.2 stands is PENDING (`docs/OPEN-QUESTIONS.md` 2026-12-27).
+
 ## 3. Node record (module)
 
 Fixed table, `LIMIT_max_nodes` entries, indexed by `node_id - ADDR_module_min` (R-05):
@@ -133,16 +140,28 @@ struct BusyState {
     bool exhausted = false;   // a budget was spent and no valid answer has come since
     uint32_t interval_us = 0; // TRUNK_busy_backoff_base_ms, doubling, capped at the ceiling
     uint64_t until_us = 0;    // back-off holds while now < until_us
+    uint8_t undecodable_run = 0; // consecutive undecodable answers (amended 2026-12-26, #1240);
+                                 // one failed transaction at TRUNK_suspect_after_failures
 };
 ```
 
 Any valid non-busy answer from the node resets the whole `BusyState` (ruling 2026-12-21). *Valid*
 means an L3 message can be made of the answer at all: a buffer shorter than a header, a
 `payload_len` that does not match the frame, or an `OP_ERROR` with no body to hold an error code
-resets nothing and ends no back-off, and is scored as neither a valid response nor a failed
-transaction for health — trunk §6/§7 key recovery on a "valid response" and §7's failed-transaction
-list is closed (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21, option (a), ruling
-pending).
+resets no busy count and ends no back-off, and by itself is scored as neither a valid response nor a
+failed transaction for health (red team round 1 on PR #1228; docs/OPEN-QUESTIONS.md 2026-12-21,
+option (a), ruled the same day).
+
+A **run** of them is bounded (trunk §7 "Undecodable answers", amended 2026-12-22, #1240). Each one
+advances `undecodable_run`; at `TRUNK_suspect_after_failures` the run is **one** failed transaction
+and starts again from 0, so a backplane that answers nothing else is SUSPECT on its 9th answer (3
+runs of 3) and OFFLINE `TRUNK_offline_after_suspect_ms` later. The run is reset by any answer an L3
+message can be read from: a valid non-busy one, with the rest of the state, and an `ERR_BUSY`, which
+resets the run and nothing else. A timeout or a CRC failure is not an answer and does not reset it;
+it is charged as its own failed transaction, as before. The charge reaches `link::HealthTracker`
+only for a backplane's own requests, as an exhausted busy budget's does. A **bridged** undecodable
+answer charges the backplane nothing and is not a valid response of the backplane's either; what it
+says about the module is unchanged (`Inconclusive`).
 
 Narrower than "the codecs accept it", deliberately (red team round 2; the second 2026-12-21 entry).
 `l3::decode_error_resp()` is closed over the generated `ERROR_CODES` table and caps the detail at
@@ -232,9 +251,11 @@ struct ParamOpItem {
     uint16_t value;        // Set only
     ParamRequestId request_id;  // Get only (R-10); Set carries none — fire-and-forget except
                                  // for its own failure report (FR-023)
-    uint8_t enrol_generation;   // Set only: the target's NodeRecord::enrol_generation when
-                                 // accepted (a Get's result names no node).
-                                 // (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
+    uint8_t enrol_generation;   // both kinds: the target's NodeRecord::enrol_generation when
+                                 // accepted; an item whose id has another one is not issued.
+                                 // (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.
+                                 // Amended 2026-12-26, #1470: was "Set only"; OPEN-QUESTIONS 2026-12-26
+                                 // rulings on eight open design choices, item 7.)
 };
 ```
 
@@ -523,6 +544,44 @@ fixed per-item cost, and never the worst-case bound once a real measurement exis
 corrected 2026-09-21 per spec FR-027). The actual elapsed time of every completed transaction
 (via `Clock`) then updates that target's `last_measured_duration_us` for the next superframe
 that schedules it.
+
+**The demotion window** *(added 2026-12-26, #1322: maintainer ruling 2026-12-22,
+`docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 14)*. FR-028's
+"consistently" is a windowed count: a target is demoted when at least **N = 3** of its last
+**M = 5** charge events measured over its fair share. Both numbers are scheduling policy of this
+engine (`kDemoteAfterOverrunSuperframes` and `kDemoteWindowCharges` in `core/core_engine.cpp`),
+not protocol limits.
+
+- **Charge event.** One completed, *answered* transaction of the target's own, compared with the
+  fair share. For a backplane that is its `GET_STATUS`, on alternate polls of its own (trunk §6;
+  per-backplane alternation since #1127), so a standing overrun demotes within 2 × N of that
+  backplane's own polls. In superframes that is 2 × N while the enrolled count is at most the
+  per-superframe status-poll capacity P, and 2 × N × ⌈enrolled / P⌉ above it, because each
+  backplane's turn then recurs only every ⌈enrolled / P⌉ superframes (`core/core_engine.cpp`'s
+  `issue_next()` rotation note; at the 15 backplanes protocol-l3 §2 allows and P = 3 that is 30
+  superframes, not 6). For a node it is a completed demand
+  transaction, at most one per superframe, however far apart they fall — the node arm's window is
+  not a window of superframes (`docs/OPEN-QUESTIONS.md` 2026-10-08, pending). An unanswered
+  transaction is no charge event and leaves the window as it was.
+- **State.** `uint8_t overrun_history` on both the node record (§3) and the backplane record (§4):
+  the last eight outcomes, newest in bit 0, 1 = over share. The test counts the low M bits.
+- **Demote.** Tested on an overrunning charge only; an honest charge never demotes.
+- **Clear** *(amended 2026-12-27, #1520: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md`
+  "Maintainer rulings on eight open design choices", item 3; one honest charge used to clear)*.
+  `demoted` clears when **fewer than N of the last M** charges are over the share, tested on an
+  honest charge only, since an overrunning one can never lower the count. A target that keeps
+  oscillating therefore stays demoted, and is reported once, while N of its last M charges are
+  over. The accepted cost is that a target recovering from a standing overrun is held for three
+  honest charges, and no target for more than three in a row. The clear does **not** reset
+  `overrun_history`, which advances on every charge event whatever `demoted` is: a history an
+  honest answer could wipe is the consecutive rule again. `consecutive_overrun_superframes` does
+  reset, on every honest charge, whether or not the demotion clears.
+- **`consecutive_overrun_superframes`** keeps its meaning — the length of the current unbroken run
+  of overrunning charges — and no longer decides demotion.
+
+What this bounds is density, in both directions and by construction of the count: a target over
+its share fewer than N times in every M charges is not demoted, and one demoted stays so exactly
+while its last M charges hold at least N overruns.
 
 ## 10. `BP_SLOT_MAP` response payload (R-01, new protocol addition)
 

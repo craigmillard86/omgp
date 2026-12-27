@@ -410,7 +410,12 @@ confirm the application is told it has become unreachable and later told when it
   saturates at 255, an honest queue deep enough to report "more" on N consecutive answers is
   faulted too, and is released when the hold runs out; this is accepted, and N stays 256
   (ruling R2, maintainer, 2026-12-22, #1116; `docs/OPEN-QUESTIONS.md` 2026-12-22 "Maintainer
-  rulings on the f3-core backlog", item 8).
+  rulings on the f3-core backlog", item 8). The hold is keyed to the (backplane, slot) the fault
+  was earned in, not to the node ID FR-010 recycles: it outlives the emptying of that slot and
+  passes to whatever module the backplane next reports there, with the remainder of its original
+  duration. A module its backplane reports in a different slot therefore carries no hold; this is
+  accepted (ruling R3, maintainer, 2026-12-22, #1116, item 9 of the same entry; wording and the
+  different-slot case accepted 2026-12-26, #1347).
 - **FR-016**: The engine MUST deliver every drained event to the application through the
   callback interface, in the order the module reported them.
 - **FR-017**: The engine MUST report node lifecycle transitions — discovered/live,

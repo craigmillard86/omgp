@@ -28,7 +28,10 @@ enum class AdmissionStatus : uint8_t {
     // index of a declared CHANNEL (0x10) record.
     DanglingParamScope,
     // protocol-l3 §4.1 record 0x21, "for enum params": a PARAM_ENUM whose param_id names a declared
-    // PARAM whose kind is not ENUM (#1259, maintainer ruling 2026-12-21: reject).
+    // PARAM whose kind is a code this build KNOWS and that code is not ENUM (#1259, maintainer
+    // ruling 2026-12-21: reject). A kind this build does not know is exempt — §4.2 "Unallocated
+    // enum codes" (#1341) gives it no kind-specific behaviour, so the label is ignored instead
+    // (docs/OPEN-QUESTIONS.md 2026-12-27: which reading stands is PENDING).
     ParamEnumNotEnum,
     // The blob fails l3::validate_descriptor (#1257, maintainer ruling 2026-12-21: the engine
     // validates before admitting). Set by the ENGINE, never by admit_descriptor(), whose scope
@@ -39,7 +42,9 @@ enum class AdmissionStatus : uint8_t {
 // Runs the referential-integrity pass over `blob[0..len)`. Returns the verdict for the FIRST
 // offending record in blob order (a PARAM_ENUM or a PARAM), or Ok when every reference resolves.
 // A PARAM_ENUM must name a declared PARAM whose kind is ENUM (#1259): DanglingParamEnum when no
-// PARAM declares it, ParamEnumNotEnum when one does with another kind. Never FailsValidation:
+// PARAM declares it, ParamEnumNotEnum when one does with another kind this build knows. A declared
+// kind this build does NOT know is admitted with the label ignored (§4.2, #1341). Never
+// FailsValidation:
 // that verdict is the engine's, from l3::validate_descriptor (#1257).
 //
 // Order-independent: a reference may precede the record it names (the pass collects every

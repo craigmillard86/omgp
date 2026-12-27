@@ -1,0 +1,40 @@
+# Scenario: a backplane answers BP_SLOT_MAP as one of its own modules (#1356).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_discovery.cpp, "#1356: a BP_SLOT_MAP answer naming one of
+# the backplane's own modules is not reconciled ..."
+# (maintainer evidence ruling 2026-12-20).
+#
+# Verifies (once the runner exists): slot 1 empties while every BP_SLOT_MAP answer names slot 0's
+# module instead of bp1. No such map is reconciled, so slot 1's module is not removed; the first
+# faithful map removes it.
+name: f09-slot-map-foreign-node-id
+requirement: "#1356 (protocol-l3 §3 node_id is the response's source; FR-010)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  - inject: {source: bp1, opcode: BP_SLOT_MAP, answer_as: bp1/slot0}
+  - remove: {node: bp1/slot1}
+  - advance_ms: 20
+  - expect_event_count: {source: bp1/slot1, type: NODE_REMOVED, count: 0}
+  - clear_inject: {source: bp1}
+  - advance_ms: 20
+  - expect_event_count: {source: bp1/slot1, type: NODE_REMOVED, count: 1}

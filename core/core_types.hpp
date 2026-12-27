@@ -241,7 +241,16 @@ struct BusyState {
     bool exhausted = false; // a budget was exhausted since the last valid non-busy answer
     uint32_t interval_us = 0;
     uint64_t until_us = 0; // while backoff: no host-initiated request to this node before this
+    // trunk §7 "Undecodable answers" (amended 2026-12-22, #1240): consecutive answers from this
+    // node of which no L3 message can be read, with no readable answer between them. Reset by any
+    // readable answer, ERR_BUSY included, and on reaching TRUNK_suspect_after_failures, which is
+    // one failed transaction. Not by a timeout or a CRC failure: those are not answers.
+    uint8_t undecodable_run = 0;
 };
+static_assert(TRUNK_suspect_after_failures > 0 && TRUNK_suspect_after_failures <= UINT8_MAX,
+              "BusyState::undecodable_run is uint8_t and is compared with "
+              "TRUNK_suspect_after_failures: past UINT8_MAX it would wrap and never reach it "
+              "(trunk §7, #1240)");
 
 // --- §3 Node record (module) ---------------------------------------------------------------
 
@@ -384,6 +393,9 @@ struct NodeRecord {
     // (reset by an answer that did not, by EVT_NONE, and on (re)entering Discovered). uint16_t
     // because kEventRunFaultThreshold is UINT8_MAX + 1.
     uint16_t event_more_run = 0;
+    // The hold — the next two fields, not the run above — outlives this record: it belongs to the
+    // slot (#1347, ruling R3; BackplaneRecord::event_hold_until_us), so a module assigned to a slot
+    // whose hold is still running starts out faulted, whatever module it is.
     uint64_t event_fault_start_us = 0; // when event_faulted was set; the hold is measured from here
     bool event_faulted = false; // true from the N-th consecutive "more" answer until the hold ends
     // Whether this node already has an EventDrainItem queued, or a GET_EVENT outstanding for it.
@@ -407,13 +419,20 @@ struct NodeRecord {
     // same node, and a counter advanced twice would reach the threshold in two superframes
     // while claiming three. It does NOT make the counter above a count of consecutive
     // SUPERFRAMES — a node is charged only when it completes a demand transaction, so a
-    // superframe in which it has no demand item neither advances nor resets the counter, and
-    // for a node the threshold therefore counts consecutive CHARGED TRANSACTIONS however far
-    // apart they fall. That diverges from research.md R-11's "consecutive superframes", which
-    // the backplane half does satisfy (its GET_STATUS recurs on alternate superframes);
-    // the divergence and the artefact-level options are in docs/OPEN-QUESTIONS.md 2026-10-08.
-    // Added by T028.
+    // superframe in which it has no demand item neither advances nor resets the counter or the
+    // window below, and for a node both therefore count CHARGED TRANSACTIONS however far apart
+    // they fall. A backplane's GET_STATUS recurs on alternate superframes, so its charges do
+    // keep a cadence; the asymmetry and the artefact-level options are in
+    // docs/OPEN-QUESTIONS.md 2026-10-08. Added by T028.
     uint32_t overrun_charged_superframe = 0;
+    // The outcomes of this node's last eight charge events, newest in bit 0, 1 = over its fair
+    // share. FR-028's demotion test counts the low kDemoteWindowCharges bits (core_engine.cpp),
+    // as ruled 2026-12-22: N overruns within the last M, not N in a row. Advanced by every charge
+    // and never reset by a clear, unlike the counter above — a history an honest answer could
+    // wipe is one an oscillating target could evade (issue #1322). 0 = never over share, which is
+    // also the right reading of "never charged". Specified in data-model.md §9; not in §3's
+    // listing.
+    uint8_t overrun_history = 0;
     bool demoted = false; // demand items drop to the back of their FIFO (R-07)
 };
 
@@ -453,6 +472,21 @@ struct BackplaneRecord {
     // slot_count. NOT a data-model.md §4 field — added with LifecycleKind::NodeIdPoolExhausted,
     // which cannot be reported at a bounded rate without it (docs/OPEN-QUESTIONS.md 2026-09-28).
     uint8_t exhaustion_reported[(LIMIT_bp_slot_map_max_slots + 7) / 8] = {};
+    // FR-026's event-flood hold for a slot that is VACANT: the instant it ends, 0 for none (an end
+    // is never 0: it is a fault's start plus kEventFaultHoldUs). Ruling R3 (maintainer 2026-12-22,
+    // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 9; #1347) keys the
+    // hold to (backplane, slot), and NodeRecord is keyed to the node id FR-010 recycles — so
+    // reconcile_slot_map() moves a held module's hold HERE when its slot is released and back into
+    // the slot's next NodeRecord when an id is assigned to it. A hold therefore lives in exactly
+    // one of the two places, which is what makes its clear report once per episode by construction.
+    // One entry per representable slot rather than a small shared table: a table needs an argument
+    // that it cannot overflow, and this is a defence against the peer that would be filling it. It
+    // costs 8 x 232 bytes a backplane. NOT a data-model.md §4 field.
+    uint64_t event_hold_until_us[LIMIT_bp_slot_map_max_slots] = {};
+    // Some entry above may be nonzero. Pure optimisation, as bridged_silence_outstanding below is:
+    // it spares tick_event_fault_holds() the walk on a healthy rig. May read true with nothing
+    // left (the slot was re-occupied) — that costs one idle walk, never a wrong report.
+    bool event_hold_vacant = false;
     // Where this backplane's next event-attribution sweep step resumes: the module id to start
     // looking from, never a slot index. v1 carries no per-slot event attribution on the wire, so
     // a backplane's nonzero `event_pending` is resolved by asking the modules behind it
@@ -492,6 +526,9 @@ struct BackplaneRecord {
     bool polled_before = false;
     bool last_poll_slot_map = false;
     uint8_t consecutive_overrun_superframes = 0;
+    // This backplane's own demotion window, exactly as NodeRecord::overrun_history: one bit per
+    // charged GET_STATUS, so one per alternate superframe (trunk §6) while it answers.
+    uint8_t overrun_history = 0;
     bool demoted = false; // demotes only this backplane's MODULES' demand-item priority
                           // (R-07); the backplane's own status poll (FR-002) and the
                           // enrolment probe (FR-003) are never affected — see FR-028
@@ -657,9 +694,9 @@ struct ParamOpItem {
     // LifecycleEvent::slot already stands in for §7). Recorded for ruling in
     // docs/OPEN-QUESTIONS.md (2026-12-19).
     bool retired = false;
-    // #1355, Set only: the target's NodeRecord::enrol_generation when the Set was accepted.
-    // A Get's outcome is a ParamResult naming a request id, not a node, so nothing reads
-    // it for a Get and get_param() leaves it 0.
+    // #1355/#1470: the target's NodeRecord::enrol_generation when the operation was accepted.
+    // Read at issue for both kinds (drain_params() refuses an item whose id now has another one),
+    // and again at delivery for a Set's failure report, which names a node where a Get's does not.
     uint8_t enrol_generation = 0;
 };
 
@@ -693,7 +730,10 @@ enum class LifecycleKind : uint8_t {
     // Spec FR-023 (Set only; a Get failure is a ParamResult, R-10).
     ParamSetFailed,
     // Spec FR-026: a node's event-delivery rate exceeded budget / recovered
-    // (research.md R-07 correction).
+    // (research.md R-07 correction). The clear is reported once per fault EPISODE, naming the node
+    // id the held slot has when the hold ends — after a slot flap that may not be the id the fault
+    // named (#1347, ruling R3). If the slot is empty at that instant no node id names it, so
+    // `node_id` carries the BACKPLANE address and `slot` the slot, as for NodeIdPoolExhausted.
     NodeEventFault,
     NodeEventFaultCleared,
     // Spec FR-028: a node's, or a backplane's own modules', demand-traffic priority reduced /
@@ -842,7 +882,8 @@ struct LifecycleEvent {
     uint8_t failed_generation = 0;
     // The slot within node_id's backplane, for the two presence outcomes that are about a SLOT
     // rather than only about an id: NodeRemoved (which slot emptied) and NodeIdPoolExhausted
-    // (which slot got no id at all, and so has no id to name it by). Meaningless for every
+    // (which slot got no id at all, and so has no id to name it by). Also NodeEventFaultCleared
+    // when node_id is a backplane address (the hold ended on an empty slot). Meaningless for every
     // other kind. Not a data-model.md §7 field — added with NodeIdPoolExhausted, which cannot
     // be reported at all without it (see the enumerator's own note).
     uint8_t slot = 0;
@@ -931,11 +972,25 @@ template <typename T, size_t N> class Ring {
     // The i-th item from the front, in insertion order; i < size(). Read-only and index-safe
     // by its own bound: an out-of-range index returns the front rather than reading past the
     // buffer, because its callers inspect the head of a ring they are mid-pass over
-    // (CoreEngine::rotate_past_demoted(), drain_events() and drain_params()) and must not be
+    // (CoreEngine::rotate_past_deferred(), drain_events() and drain_params()) and must not be
     // able to turn a counting slip into an out-of-bounds read. Added by T029; no mutation, so
     // it cannot reorder a FIFO.
     const T& at(size_t i) const {
         return storage_[(head_ + (i < count_ ? i : 0)) % N];
+    }
+
+    // Moves the i-th item from the front to the front; every other item keeps its order. No-op
+    // when i is 0 or out of range. The items it passes are shifted one place rather than sent to
+    // the back one by one, because the latter reorders them against any left behind (#1352).
+    void bring_to_front(size_t i) {
+        if (i >= count_) {
+            return;
+        }
+        const T item = storage_[(head_ + i) % N];
+        for (; i > 0; --i) {
+            storage_[(head_ + i) % N] = storage_[(head_ + i - 1) % N];
+        }
+        storage_[head_] = item;
     }
 
     size_t size() const {

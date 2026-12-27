@@ -55,7 +55,7 @@ Direction: H→N request, N→H response. "empty" = `payload_len` 0.
 | Opcode | Code | Request payload | Response payload |
 |---|---|---|---|
 | PING | 0x01 | empty | empty (seq echoed in header) |
-| IDENTIFY | 0x02 | empty | `major u8, minor u8, module_type u8, desc_len u16, desc_crc u16` — 7 B; `desc_len ≤ 2048`, `module_type` ∈ `module_types` else `OutOfRange` |
+| IDENTIFY | 0x02 | empty | `major u8, minor u8, module_type u8, desc_len u16, desc_crc u16` — 7 B; `desc_len ≤ 2048` else `OutOfRange`; `module_type` any code (amended #1341: `protocol-l3` §4.2 "Unallocated enum codes") |
 | READ_DESC | 0x03 | `offset u16, max_len u8` — 3 B; `offset < 2048` | `offset u16, len u8, bytes[len]` — 3+len B; `len ≤ 61`; `len` must equal remaining bytes |
 | SELECT_CHANNEL | 0x10 | `channel u8` — 1 B | empty = accepted (R-11) |
 | SET_BYPASS | 0x11 | `bypass u8` — 1 B; value ∈ {0,1} | empty (R-11) |
@@ -98,14 +98,14 @@ crc16_ccitt_false(blob, len)` (FR-034).
 | Type | Name | Layout (in order) | len | Req | Rep | Value rules |
 |---|---|---|---|---|---|---|
 | 0x01 | PROTOCOL | `major u8, minor u8` | =2 | ✔ | – | — |
-| 0x02 | MODULE_TYPE | `type u8` | =1 | ✔ | – | ∈ `module_types` |
+| 0x02 | MODULE_TYPE | `type u8` | =1 | ✔ | – | any code; `module_types` lists the known ones (amended #1341: `protocol-l3` §4.2) |
 | 0x03 | NAME | `string` | 0..24 | ✔ | – | `max_len` 24 |
 | 0x04 | MANUFACTURER | `string` | 0..24 | ✔ | – | `max_len` 24 |
 | 0x05 | MODEL_ID | `vendor_model u16, hw_rev u16, fw_rev u16` | =6 | ✔ | – | — |
 | 0x06 | SERIAL | `string` | 0..16 | – | – | `max_len` 16 |
 | 0x10 | CHANNEL | `index u8, name string` | ≥1 | ✔ (≥1) | ✔ | — |
 | 0x11 | SWITCHING | `flags u8, settle_ms u16` | =3 | ✔ | – | bits 2–7 of flags reserved: preserved |
-| 0x20 | PARAM | `param_id u8, scope u8, kind u8, default u16, name string` | ≥5 | ✔ (≥1) | ✔ | `kind` 0..5; `default ≤ 4095` |
+| 0x20 | PARAM | `param_id u8, scope u8, kind u8, default u16, name string` | ≥5 | ✔ (≥1) | ✔ | `kind` any code, 0..5 known (amended #1341: `protocol-l3` §4.2); `default ≤ 4095` |
 | 0x21 | PARAM_ENUM | `param_id u8, index u8, label string` | ≥2 | – | ✔ | — |
 | 0x30 | AUDIO | `io_flags u8, input_mode u8, in_max_mVrms u16, out_max_mVrms u16` | =6 | ✔ | – | `input_mode` ∈ {0,1} |
 | 0x40 | POWER_LV | `p15 u16, n15 u16, p9 u16, p5 u16` (mA) | =8 | ✔ | – | — |

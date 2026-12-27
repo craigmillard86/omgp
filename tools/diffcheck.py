@@ -210,8 +210,11 @@ def random_payload(rng: random.Random, name: str, direction: str):
     vmax = G.LIMIT_param_value_max
     pick = lambda hi: rng.choice([0, hi, rng.randint(0, hi)])  # noqa: E731
     if cls is l3.IdentifyResp:
-        return cls(_u8(rng), _u8(rng), rng.choice(list(G.MODULE_TYPE_NAMES)), pick(G.LIMIT_max_descriptor_bytes),
-                   pick(0xFFFF))
+        # module_type over the whole u8, biased to the allocated codes: protocol-l3 §4.2
+        # "Unallocated enum codes" (#1341) makes an unknown code readable, not a fault, so the
+        # space the two implementations are compared over is all 256. Same mix as `evt` below.
+        mt = rng.choice(list(G.MODULE_TYPE_NAMES) + [rng.randrange(256), rng.randrange(256)])
+        return cls(_u8(rng), _u8(rng), mt, pick(G.LIMIT_max_descriptor_bytes), pick(0xFFFF))
     if cls is l3.ReadDescReq:
         return cls(pick(G.LIMIT_max_descriptor_bytes - 1), _u8(rng))
     if cls is l3.ReadDescResp:

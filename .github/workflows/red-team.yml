@@ -256,9 +256,10 @@ jobs:
               (falsification is your job), under a "## FOLLOW-UPS" section,
               but it does NOT block; it is a proposed issue. Write each
               bullet as "[HIGH|MEDIUM|LOW] TITLE — one line of why" and tag
-              EVERY follow-up bullet: a [LOW] bullet is noted and not filed
-              by review-followups.yml, and an untagged one is filed as
-              MEDIUM, so the tag is how you keep nits out of the backlog.
+              EVERY follow-up bullet: review-followups.yml files ONLY a
+              [HIGH] bullet as a task issue. Every other bullet, an untagged
+              one included, stays in this comment and is not filed, so a
+              serious gap without its tag is never scheduled.
             NEVER route a weakness the change introduced, a security hole,
             a weakened test or a spec divergence to FOLLOW-UP. When unsure,
             BLOCK. List BLOCKING findings first; then "## FOLLOW-UPS".
@@ -282,9 +283,9 @@ jobs:
             wrong line range and was itself false; a false-claim finding you
             have not personally re-verified is not ready to post). Everything
             else — including a real weakness you would otherwise block on —
-            goes to "## FOLLOW-UPS", where review-followups.yml files it as
-            a `task` issue: it is scheduled, not dropped. Attack no less
-            hard; only the routing changes. Say plainly in the comment that
+            goes to "## FOLLOW-UPS": it is recorded in this comment, not
+            filed as an issue, because only a `[HIGH]` follow-up is. Attack
+            no less hard; only the routing changes. Say plainly in the comment that
             the budget applied and name every finding it moved, so the human
             sees what was deferred and can rule otherwise.
             INCREMENTAL SCOPE (ruling 2026-09-14, GOVERNANCE §4): the last
@@ -295,7 +296,8 @@ jobs:
             if and only if BOTH hold: (1) that value is exactly `clean`;
             (2) every file in `git diff --name-only <previous head>..HEAD`
             is docs- or tests-only: under docs/**, specs/**, tests/**, or a
-            *.md file. Then say in the comment that the scope was
+            *.md file — except a Spec Kit `spec.md` or anything under a
+            `contracts/` directory, which are T3. Then say in the comment that the scope was
             incremental and name the head it rests on. If either condition
             fails — any source, workflow, tool, CMake or protocol file in
             the delta, a previous verdict of findings, or no previous head

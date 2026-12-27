@@ -138,6 +138,9 @@ struct CoreEngineTestSeam {
     // case can pin a field a rig-level run only reaches by coincidence (a stored value that every
     // downstream read happens to tolerate). Test-only for the same reason the seam above is: this
     // type is defined by this binary alone, so no other build carries any of it.
+    static uint8_t& turn_wait(CoreEngine& engine) { // #1352
+        return engine.turn_wait_;
+    }
     static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
         return engine.nodes_[CoreEngine::node_index(node_id)];
     }
@@ -1115,6 +1118,65 @@ TEST_CASE("AS3: a backplane that goes silent at the trunk level holds up no othe
     REQUIRE(rig.engine().backplane_enrolled(0x01));
     REQUIRE(rig.engine().backplane_enrolled(0x02));
     REQUIRE(!rig.engine().backplane_enrolled(0x03));
+}
+
+// --- #1341: an unknown module type is an ANSWER, not a silence ----------------------------------
+
+TEST_CASE("#1341: a node whose IDENTIFY answer carries a module_type this build does not know "
+          "leaves Identifying on that answer and is discovered [discovery][us1]") {
+    // protocol-l3 §4.2 "Unallocated enum codes" (maintainer ruling 2026-12-22,
+    // docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 16): "The IDENTIFY
+    // response stays readable". An answer that does not decode leaves the node Identifying,
+    // retried for ever (AS3 above) — right for a module that says nothing, wrong for this one.
+    constexpr uint8_t kFutureType = 0x7F;
+    for (uint8_t code : omgp::MODULE_TYPE_CODES) {
+        REQUIRE(code != kFutureType);
+    }
+    const Descriptor desc = make_descriptor(0x7F01, 1, 1, kFutureType, 2u * kDescChunkMax);
+    Rig rig;
+    rig.install(BackplaneScript{0x01, 1, 0b1u, kFutureType, &desc, false, false});
+    rig.run_to_superframe(kConvergeSuperframes, byte_us());
+
+    const uint8_t id = omgp::ADDR_module_min;
+    REQUIRE(rig.engine().discovery_state(id) == DiscoveryState::Discovered);
+    // Recorded verbatim, not mapped to a known class.
+    REQUIRE(omgp::core::CoreEngineTestSeam::node(rig.engine(), id).module_type == kFutureType);
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, id) == 1u);
+    REQUIRE(rig.transcript().count_for(omgp::OP_READ_DESC, id) == 2u);
+
+    // Not re-IDENTIFYed on later superframes, and reported once.
+    rig.run_to_superframe(rig.transcript().last_superframe() + kSettleSuperframes, byte_us());
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, id) == 1u);
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeDescriptorRejected) == 0u);
+}
+
+TEST_CASE("#1341: an unknown module_type is still a component of the descriptor cache key "
+          "[discovery][us1]") {
+    // spec FR-008. Two modules serving the SAME bytes (so the same desc_len and desc_crc), whose
+    // IDENTIFY answers differ in module_type alone, do not share an entry: each reads its own.
+    constexpr uint8_t kFutureType = 0x7F;
+    const Descriptor desc = make_descriptor(0x7F02, 1, 1, kFutureType, 2u * kDescChunkMax);
+    const uint16_t len = static_cast<uint16_t>(desc.bytes.size());
+    for (uint8_t other : {omgp::MODULE_TYPE_CODES[0], uint8_t{0x80}, kFutureType}) {
+        INFO("the other module's type " << static_cast<int>(other));
+        Rig rig;
+        rig.install(BackplaneScript{0x01, 1, 0b1u, kFutureType, &desc, false, false});
+        rig.install(BackplaneScript{0x02, 1, 0b1u, other, &desc, false, false});
+        rig.run_to_superframe(kConvergeSuperframes, byte_us());
+        REQUIRE(rig.discovered_count() == 2u);
+
+        using Seam = omgp::core::CoreEngineTestSeam;
+        const auto* a = Seam::find(rig.engine(), kFutureType, len, desc.crc);
+        const auto* b = Seam::find(rig.engine(), other, len, desc.crc);
+        REQUIRE(a != nullptr);
+        REQUIRE(b != nullptr);
+        // The third value is the control: with the types equal, one entry and one read serve both.
+        const bool same_key = other == kFutureType;
+        REQUIRE((a == b) == same_key);
+        REQUIRE(rig.transcript().count(omgp::OP_READ_DESC) == (same_key ? 2u : 4u));
+    }
 }
 
 // --- AS4: a backplane attached after cold boot --------------------------------------------------
@@ -3351,6 +3413,112 @@ TEST_CASE("issue_demand: the recovery sweep reaches ADDR_module_max, stops at th
     }
 }
 
+TEST_CASE("issue_demand: a chunk HELD for an unreachable target does not withhold the recovery "
+          "sweep from another node whose read was interrupted [discovery][mutation]") {
+    // #1352, red team PR #1527 round 1, finding 1. The hold keeps an unreachable module's own
+    // chunk off the trunk; it must not keep the sweep — the ONLY pass that serves a node left in
+    // ReadingDescriptor with NOTHING queued — from every other node, which is User Story 1 AS3's
+    // "does not block the discovery of any other slot or backplane".
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    const uint8_t down = omgp::ADDR_module_min;
+    const uint8_t up = static_cast<uint8_t>(omgp::ADDR_module_min + 1u);
+    // `down`: unreachable on its own account, its chunk queued and its entry incomplete — so the
+    // sweep WOULD resume it, and the assertions below can tell the skip from a sweep that simply
+    // found nothing to do.
+    reading(engine, down, 0x05, 100, 0x1111).received = 7;
+    Bk::node(engine, down).suspect_or_worse = true;
+    Bk::node(engine, down).last_measured_duration_us = 10;
+    REQUIRE(Bk::push_desc(engine, down, 7));
+    // `up`: reachable, in ReadingDescriptor with no entry of its own and nothing queued — what an
+    // abandoned read leaves behind (resume_desc_read() sends such a node back to IDENTIFY).
+    Bk::put_reading(engine, up, 0x06, 100, 0x2222);
+    Bk::node(engine, up).last_measured_duration_us = 10;
+    // Room for either node's transaction, so it is the hold and not the budget that decides.
+    Bk::budget(engine).remaining_us = 1000;
+
+    SECTION("this superframe has already issued demand traffic, so the hold is in force") {
+        Bk::demand_issued(engine) = true;
+
+        (void)Bk::issue_demand(engine, kT0);
+
+        CHECK(Bk::node(engine, up).discovery == DiscoveryState::Identifying);
+        // And the held module was still not addressed: the sweep skips it exactly as the ring
+        // does, rather than being withheld on its account.
+        CHECK_FALSE(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::desc_queue_size(engine) == 1u);
+        CHECK(Bk::node(engine, down).discovery == DiscoveryState::ReadingDescriptor);
+    }
+    SECTION("CONTROL 1: with nothing issued yet, the REACHABLE node's own work still goes first") {
+        // The same fixture with the one input that differs, so a sweep that never ran for any
+        // other reason cannot be read as the finding above. Reachable work of ANY pass outranks
+        // the fallback, not only an earlier RING's (#1352, red team PR #1527 round 2, finding 1):
+        // the sweep sends `up`'s abandoned read back to IDENTIFY and that IDENTIFY is this
+        // superframe's one demand item, with the chunk held exactly as above.
+        Bk::demand_issued(engine) = false;
+
+        REQUIRE(Bk::issue_demand(engine, kT0));
+
+        CHECK(Bk::tx_node(engine) == up);
+        CHECK_FALSE(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::desc_queue_size(engine) == 1u);
+        CHECK(Bk::node(engine, down).discovery == DiscoveryState::ReadingDescriptor);
+    }
+    SECTION("CONTROL 2: with nothing issued yet and no reachable work anywhere, the held chunk "
+            "takes its fallback turn") {
+        // The second input: `up` already identified and discovered, so the sweep and the IDENTIFY
+        // scan both have nothing, and the hold is the only thing that was keeping the chunk back.
+        // Together with CONTROL 1 this isolates both of the engine's inputs, and it is what makes
+        // the section above a HOLD rather than a ring the engine never reached.
+        Bk::demand_issued(engine) = false;
+        Bk::node(engine, up).discovery = DiscoveryState::Discovered;
+
+        REQUIRE(Bk::issue_demand(engine, kT0));
+
+        CHECK(Bk::tx_node(engine) == down);
+        CHECK(Bk::read_desc_outstanding(engine));
+    }
+}
+
+TEST_CASE("issue_demand: a turn goes to the unreachable module's own demand, the interrupted read "
+          "the recovery sweep serves included, and to nobody else's [discovery][mutation]") {
+    // #1352, maintainer ruling 2026-12-27. `down` unreachable on its own account, `up` owed an
+    // IDENTIFY that would otherwise take every superframe's slot.
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    const uint8_t down = omgp::ADDR_module_min;
+    const uint8_t up = static_cast<uint8_t>(omgp::ADDR_module_min + 1u);
+    reading(engine, down, 0x05, 100, 0x1111).received = 7;
+    Bk::node(engine, down).suspect_or_worse = true;
+    undiscovered(engine, up);
+    Bk::turn_wait(engine) = omgp::core::kUnreachableTurnSuperframes;
+
+    SECTION("an interrupted read with nothing queued is resumed") {
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == down);
+        CHECK(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::turn_wait(engine) == 0u);
+    }
+    SECTION("and so is one whose last chunk made no progress, which a failed turn leaves") {
+        Bk::node(engine, down).desc_stalled_superframe = 5;
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == down);
+        CHECK(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::turn_wait(engine) == 0u);
+    }
+    SECTION("CONTROL: before the turn is due, the reachable module's IDENTIFY goes out") {
+        Bk::turn_wait(engine) = omgp::core::kUnreachableTurnSuperframes - 1u;
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == up);
+    }
+    SECTION("with nothing owed to it, the slot is the reachable module's and the turn stays due") {
+        Bk::node(engine, down).discovery = DiscoveryState::Discovered;
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == up);
+        CHECK(Bk::turn_wait(engine) == omgp::core::kUnreachableTurnSuperframes);
+    }
+}
+
 TEST_CASE("issue_demand: IDENTIFY and the stalled-read retry alternate by superframe parity, and "
           "the second is tried when the first has nothing [discovery][mutation]") {
     auto stalled_and_undiscovered = [](Seam4& rig, uint32_t superframe) {
@@ -3476,4 +3644,121 @@ TEST_CASE("begin_desc_chunk: the offset asked for is the offset recorded for the
     REQUIRE(Bk::tx_offset(engine) == 17u);
     REQUIRE(Bk::tx_node(engine) == 0x10);
     REQUIRE(Bk::demand_issued(engine));
+}
+
+// =================================================================================================
+// #1356: IDENTIFY and BP_SLOT_MAP answers are accepted only from the node that was asked
+// =================================================================================================
+//
+// protocol-l3 §3: a response's node_id is its source. Both forged ids below name a module in the
+// answering backplane's own slots, which #158's receiver rule (trunk §5) accepts.
+
+namespace {
+
+constexpr uint32_t kForgedSuperframes = 12;
+
+} // namespace
+
+TEST_CASE("#1356: an IDENTIFY answer naming another slot's module teaches the asked node nothing; "
+          "the node stays Identifying, is asked again, and a faithful answer then identifies it") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    // Two DIFFERENT descriptors, so a foreign identity would start a read rather than hit the
+    // cache.
+    const Descriptor first = make_descriptor(0x1356, 1, 1, omgp::MODULE_TYPE_CODES[0], 80);
+    const Descriptor second = make_descriptor(0x1357, 1, 1, omgp::MODULE_TYPE_CODES[1], 90);
+    BackplaneScript script{bp, 2, 0b01u, omgp::MODULE_TYPE_CODES[0], &first, false, false};
+    rig.install(script);
+    rig.run_until([&] { return rig.discovered_count() == 1u; }, kConvergeSuperframes, byte_us());
+    const uint8_t other = rig.in_use_ids().at(0);
+
+    // The module in slot 1 arrives; every answer from here names slot 0's module.
+    script.module_type = omgp::MODULE_TYPE_CODES[1];
+    script.descriptor = &second;
+    rig.reoccupy(script, 0b11u, 0b10u);
+    const uint8_t bits[1] = {0b11u};
+    omgp::l3::BpSlotMapResp map{};
+    map.slot_count = 2;
+    map.occupied.data = bits;
+    map.occupied.len = 1;
+    map.changed.data = bits;
+    map.changed.len = 1;
+    engine.reconcile_slot_map(bp, map, rig.now_us());
+    REQUIRE(rig.in_use_count() == 2u);
+    const uint8_t asked = rig.in_use_ids().at(1);
+    REQUIRE(asked != other);
+    rig.node().set_answer_node_id(bp, other);
+
+    rig.run_to_superframe(rig.transcript().last_superframe() + kForgedSuperframes, byte_us());
+
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, asked) >= 2u); // asked, and asked again
+    const NodeRecord& node = Bk::node(engine, asked);
+    CHECK(engine.discovery_state(asked) == DiscoveryState::Identifying);
+    CHECK(node.module_type == 0u);
+    CHECK(node.desc_len == 0u);
+    CHECK(node.desc_crc == 0u);
+    CHECK_FALSE(node.attach_crc_known);
+    CHECK(node.attach_crc == 0u);
+    CHECK(Bk::find(engine, omgp::MODULE_TYPE_CODES[1], static_cast<uint16_t>(second.bytes.size()),
+                   second.crc) == nullptr);
+    CHECK(rig.transcript().count_for(omgp::OP_READ_DESC, asked) == 0u);
+    CHECK(engine.discarded_responses(bp) == 0u); // #158's rule refused none of them
+
+    // The accepted-path twin: the same rig, answering faithfully.
+    rig.node().clear_answer_node_id(bp);
+    rig.run_until([&] { return engine.discovery_state(asked) == DiscoveryState::Discovered; },
+                  kConvergeSuperframes, byte_us());
+    CHECK(node.module_type == omgp::MODULE_TYPE_CODES[1]);
+    CHECK(node.desc_crc == second.crc);
+}
+
+TEST_CASE("#1356: a BP_SLOT_MAP answer naming one of the backplane's own modules is not reconciled "
+          "— it assigns no slot and releases none; the faithful answer then does") {
+    // What the forged map says, and how many ids are in use once a faithful one is believed.
+    struct Case {
+        uint32_t occupied;
+        size_t in_use_after;
+    };
+    const Case c = GENERATE(Case{0b11u, 2u}, Case{0b00u, 0u});
+    INFO("forged occupancy " << c.occupied);
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const Descriptor desc = make_descriptor(0x1356, 1, 1, omgp::MODULE_TYPE_CODES[0], 80);
+    const BackplaneScript script{bp, 2, 0b01u, omgp::MODULE_TYPE_CODES[0], &desc, false, false};
+    rig.install(script);
+    rig.run_until([&] { return rig.discovered_count() == 1u; }, kConvergeSuperframes, byte_us());
+    const uint8_t module = rig.in_use_ids().at(0);
+
+    rig.reoccupy(script, c.occupied, 0b11u);
+    rig.node().set_answer_node_id(bp, module);
+    const size_t polls_before = rig.transcript().count_for(omgp::OP_BP_SLOT_MAP, bp);
+    rig.run_to_superframe(rig.transcript().last_superframe() + kForgedSuperframes, byte_us());
+
+    REQUIRE(rig.transcript().count_for(omgp::OP_BP_SLOT_MAP, bp) >= polls_before + 2u);
+    CHECK(rig.in_use_count() == 1u);
+    CHECK(engine.node_in_use(module));
+    CHECK(engine.discovery_state(module) == DiscoveryState::Discovered);
+    CHECK(engine.discarded_responses(bp) == 0u);
+
+    rig.node().clear_answer_node_id(bp); // the accepted-path twin
+    rig.run_until([&] { return rig.in_use_count() == c.in_use_after; }, kConvergeSuperframes,
+                  byte_us());
+}
+
+TEST_CASE("#1356: scope boundary — a READ_DESC answer naming the backplane, not the module asked, "
+          "is still accepted") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const Descriptor desc = make_descriptor(0x1, 0x2, 0x3, 0x01, 100);
+    const uint16_t len = static_cast<uint16_t>(desc.bytes.size());
+    Bk::put_reading(engine, omgp::ADDR_module_min, 0x01, len, desc.crc);
+    DescriptorCacheEntry* e = Bk::claim(engine, 0x01, len, desc.crc);
+    REQUIRE(e != nullptr);
+    ForgedAnswer chunk;
+    chunk.set_chunk(omgp::ADDR_backplane_min, 0, desc.bytes.data(), 40);
+    Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, omgp::ADDR_module_min, 0, 0);
+    Bk::complete_request(engine, chunk.ev, 20);
+    CHECK(e->received == 40u);
 }

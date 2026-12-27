@@ -76,7 +76,9 @@ TEST_CASE("random valid payloads are stable under encode-decode-encode", "[prope
             break;
         }
         case 3: {
-            IdentifyResp r{u8(0, 255), u8(0, 255), omgp::MODULE_TYPE_CODES[u8(0, 12)],
+            // module_type over the whole u8 range, unallocated codes included (protocol-l3 §4.2,
+            // #1341).
+            IdentifyResp r{u8(0, 255), u8(0, 255), u8(0, 255),
                            u16(0, omgp::LIMIT_max_descriptor_bytes), u16(0, 65535)},
                 d;
             round_trip(
@@ -209,7 +211,9 @@ struct DescGen {
 size_t random_descriptor(DescGen& g, uint8_t* buf, size_t cap) {
     DescriptorWriter w(buf, cap);
     REQUIRE(w.add_protocol(ProtocolRec{g.u8(0, 255), g.u8(0, 255)}) == Status::Ok);
-    REQUIRE(w.add_module_type(ModuleTypeRec{omgp::MODULE_TYPE_CODES[g.u8(0, 12)]}) == Status::Ok);
+    // MODULE_TYPE and PARAM.kind over the whole u8 range, unallocated codes included (protocol-l3
+    // §4.2, #1341).
+    REQUIRE(w.add_module_type(ModuleTypeRec{g.u8(0, 255)}) == Status::Ok);
     REQUIRE(w.add_name(g.s(24)) == Status::Ok);
     REQUIRE(w.add_manufacturer(g.s(24)) == Status::Ok);
     REQUIRE(w.add_model_id(ModelIdRec{g.u16(0, 65535), g.u16(0, 65535), g.u16(0, 65535)}) ==
@@ -225,9 +229,9 @@ size_t random_descriptor(DescGen& g, uint8_t* buf, size_t cap) {
                 g.u8(0, 3), g.u16(0, omgp::LIMIT_switching_settle_ms_max)}) == Status::Ok);
     const int params = g.u8(1, 12);
     for (int i = 0; i < params; ++i) {
-        REQUIRE(w.add_param(ParamRec{
-                    static_cast<uint8_t>(i), g.u8(0, 255), omgp::PARAM_KIND_CODES[g.u8(0, 5)],
-                    g.u16(0, omgp::LIMIT_param_value_max), g.s(20)}) == Status::Ok);
+        REQUIRE(w.add_param(ParamRec{static_cast<uint8_t>(i), g.u8(0, 255), g.u8(0, 255),
+                                     g.u16(0, omgp::LIMIT_param_value_max), g.s(20)}) ==
+                Status::Ok);
         if (g.u8(0, 3) == 0)
             REQUIRE(w.add_param_enum(ParamEnumRec{static_cast<uint8_t>(i), g.u8(0, 7), g.s(12)}) ==
                     Status::Ok);
