@@ -479,8 +479,11 @@ maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on th
 backlog", item 14. This clause read "for more than a configured number of consecutive
 superframes", which a target answering honestly once in every three polls evaded for ever and
 which contradicted alternative (c) below)* —
-its own demand items drop to the back of their FIFO (R-07) until its measured cost returns to
-normal — and the demotion itself is one `LifecycleEvent`, so the application is told, not left
+its own demand items drop to the back of their FIFO (R-07) until fewer than N of its last M
+charges exceed the share *(Amended 2026-12-27, #1520: maintainer ruling 2026-12-26,
+`docs/OPEN-QUESTIONS.md` "Maintainer rulings on eight open design choices", item 3. This clause
+read "until its measured cost returns to normal", which one honest charge satisfied)* — and the
+demotion itself is one `LifecycleEvent`, so the application is told, not left
 to infer it from slower service.
 
 **Alternatives considered (this correction)**: (a) keep the worst-case bound and add demotion
