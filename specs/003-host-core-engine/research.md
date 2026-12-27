@@ -389,6 +389,18 @@ per superframe on unreachable targets. Items passed over keep their order among 
 writes to one parameter are never swapped. FR-002's status poll and FR-003's enrolment probe are not
 demand items and are untouched, and FR-010 remains the only drop.
 
+That fallback is asked once per SUPERFRAME and not once per ring (amended 2026-12-27 by the same
+issue, red team PR #1527 round 2, finding 1). The rings are consulted in a fixed order, so a ring
+that answered for itself handed the superframe's slot to whichever all-unreachable ring came first
+and left a reachable module's item in a later ring unserved for the whole outage.
+`CoreEngine::issue_demand()` therefore makes TWO passes over the demand sequence in a superframe
+that has issued nothing: the first holds every unreachable target, so all four rings and the
+recovery sweep are offered the slot for a reachable target; the second runs only if the first
+neither issued nor refused, with the hold released, and the ring order then decides which single
+unreachable item takes the slot. A pass the BUDGET refused is not a superframe with nothing
+reachable to do, so it ends the phase as before. The two discovery passes are not re-run on the
+fallback pass: neither consults the hold, and the recovery sweep changes the node state they read.
+
 The descriptor recovery sweep — which is not a ring, and serves a node left in `ReadingDescriptor`
 with nothing queued at all — holds the same way, per node: it passes over a node whose demand is
 held and serves every other one regardless (red team PR #1527, finding 1). Holding is never applied

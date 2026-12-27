@@ -9962,3 +9962,52 @@ read from `on_status_block()` and `drain_events()`, not demonstrated by a run.
 **Amends:** none by itself; the R-07 amendment rides with this entry's PR. **Supersedes:** none.
 **Related:** #1352, #1067, #1114, item 4 of the 2026-12-22 f3-core rulings, spec FR-004, FR-005,
 FR-010, FR-028, `research.md` R-03 and R-07.
+
+---
+
+## 2026-12-27 — #1352: the unreachable fallback is asked once per SUPERFRAME, not once per ring
+
+**Context:** the entry immediately above left a question open — "should an unreachable module's
+fallback wait while a DIFFERENT ring holds reachable work?" — recommending that it be left until
+the deferred liveness re-probe is ruled on. Red team on PR #1527 (round 2, finding 1) showed what
+leaving it costs, which that recommendation understated: with the four rings consulted in R-07's
+fixed order and each ring answering the fallback for itself, the FIRST all-unreachable ring takes
+the superframe's demand slot outright, and a reachable module's item in a later ring is not served
+at all — not merely delayed. Measured over 8 consecutive superframes on the benchmark rig: 8
+transactions to a module behind an OFFLINE backplane, 0 to the reachable module beside it.
+
+**Resolution, built in the same PR:** the fallback is now asked once per superframe.
+`CoreEngine::issue_demand()` runs the whole demand sequence TWICE in a superframe that has issued
+nothing. The first pass holds every unreachable target, so all four rings and the descriptor
+recovery sweep are offered the slot for a reachable target first; the second pass runs only if the
+first neither issued nor refused, with the hold released, and R-07's ring order then picks the one
+unreachable item that takes the slot nothing reachable wanted. The bound the entry above states is
+unchanged (at most one unreachable transaction per superframe, from the rings and the sweep alike),
+and the fallback itself is NOT removed: a module unreachable on its own account still has its own
+held item as its only route back (`note_module_outcome()`); it is simply no longer taken ahead of
+another module's reachable work.
+
+The recommendation above — that deferring the fallback to every other ring would let a steady
+parameter stream keep such a module from ever proving itself live again — stands as a RISK, and is
+why the fallback was not instead gated on the module's own arm of `target_unreachable()`. It is
+bounded, not removed: the fallback is deferred only while some ring holds work the engine can
+actually issue, so the module recovers on the first superframe with nothing reachable to serve.
+Whether that bound is tight enough on a busy rig is what the deferred liveness re-probe
+(2026-12-20) decides, and this entry does not pre-empt it.
+
+**Claim labels:** the per-superframe behaviour is **demonstrated by**
+`tests/unit/test_core_scheduler.cpp`, `#1352/FR-004: a ring whose every target is unreachable does
+not take the demand slot a LATER ring's reachable item wants` — four sections (the event ring ahead
+of the parameter ring, the channel ring ahead of all three, eight consecutive superframes, and the
+fallback still being spent once nothing reachable is left), red at `cd2e4a9` and green at
+`512b619`. That the sweep still reaches the fallback per node is **demonstrated by** `issue_demand:
+a chunk HELD for an unreachable target does not withhold the recovery sweep ...` (CONTROL 2). The
+risk above is **assumed**, not measured.
+
+**Ruling:** PENDING — human, as above. This entry records what was built in answer to the red
+team's measurement, which is a defect fix and not a ruling on the question.
+**Amends:** `research.md` R-07's 2026-12-27 amendment, in the same PR. **Supersedes:** the
+"Question: should an unreachable module's fallback wait while a DIFFERENT ring holds reachable
+work?" paragraph of the entry above — the answer built is now "yes, while any ring holds reachable
+work the engine can issue". **Related:** #1352, #1067, PR #1527, spec FR-004, FR-005, FR-020,
+FR-028, `research.md` R-03 and R-07, CLAUDE.md rule 11.
