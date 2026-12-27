@@ -2217,8 +2217,11 @@ TEST_CASE("#1352/FR-005: a turn the superframe has no room for stays due and is 
           "one [scheduler][us2]") {
     Rig rig;
     const OwnAccount o = bring_up_own_account(rig);
-    // The dearest item there is: admitted only as a superframe's first demand item.
-    Bk::node(rig.engine(), o.down).last_measured_duration_us = omgp::TRUNK_T_poll_us * 4u;
+    // The dearest item there is, admitted only as a superframe's first demand item; and one that
+    // fits easily, which the rule must keep back all the same.
+    const uint64_t cost = GENERATE(as<uint64_t>{}, omgp::TRUNK_T_poll_us * 4u, 1u);
+    CAPTURE(cost);
+    Bk::node(rig.engine(), o.down).last_measured_duration_us = cost;
     const uint32_t sf = open_next_superframe(rig);
     REQUIRE(rig.engine().set_param(o.down, 1, 0, 1) == CoreStatus::Ok);
     for (uint8_t i = 0; i < 6u; ++i) {
@@ -2319,6 +2322,25 @@ TEST_CASE("#1352/FR-020: turns leave the event floor its alternation, and cost e
     };
     CHECK(widest(events) <= 3u);
     CHECK(widest(writes) <= 3u);
+}
+
+TEST_CASE(
+    "#1352/FR-020: a held operation does not make the event floor idle a superframe that only "
+    "events could use [scheduler][us2]") {
+    // The floor defers events while non-event work is PENDING, and a held item is pending without
+    // being servable, so the slot must go back to the event ring in the same superframe.
+    Rig rig;
+    const Outage o = bring_up_outage(rig, HealthState::OFFLINE);
+    open_next_superframe(rig);
+    REQUIRE(rig.engine().set_param(o.down[0], 1, 0, 1) == CoreStatus::Ok);
+    for (unsigned i = 0; i < 4u; ++i) {
+        CAPTURE(i);
+        const uint32_t sf = rig.transcript().last_superframe();
+        REQUIRE(Bk::push_event(rig.engine(), o.up[0]));
+        finish_superframe(rig, sf);
+        CHECK(issued_to(rig, sf, o.up[0], omgp::OP_GET_EVENT) == 1u);
+        CHECK(issued_to(rig, sf, o.down[0]) == 0u);
+    }
 }
 
 TEST_CASE("#1352: the turn comes round across a wrap of the superframe counter "
