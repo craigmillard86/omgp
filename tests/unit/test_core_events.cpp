@@ -1914,8 +1914,14 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
     REQUIRE(Bk::event_queued(rig.engine()) == kOthers + 1u);
     bool asked = false;
     uint32_t sf = rig.transcript().last_superframe();
+    size_t seen = 0;
     rig.run_until(
         [&] {
+            // Everything below changes only when a transaction or a superframe has been recorded.
+            if (rig.transcript().lines.size() == seen && rig.transcript().last_superframe() == sf) {
+                return false;
+            }
+            seen = rig.transcript().lines.size();
             if (!asked &&
                 rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, refused) == 1u) {
                 REQUIRE(rig.engine().select_channel(refused, 0u) == CoreStatus::Ok);
@@ -1962,37 +1968,42 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
     return out;
 }
 
+// Bounds in superframes: a superframe always admits one demand item, so 112 drains, the others' 111
+// switches where there are any, and then the retry. The microseconds are reported, not asserted.
+void check_longest_wait(size_t detail, uint64_t delay_us, bool switches, uint32_t bound_sf) {
+    const RetryWait w = retry_behind_events(detail, delay_us, switches);
+    INFO("the retry waited " << w.superframes << " superframes, " << w.us << " us, behind "
+                             << w.drains << " event drains and " << w.switches << " switches");
+    CHECK(w.drains == 112u); // one for each event queued at the refusal, none for a later one
+    CHECK(w.switches == (switches ? 111u : 0u));
+    CHECK(w.superframes <= bound_sf);
+}
+
+// As late as a trunk answer may start (trunk §9's T_resp), less two byte times so that it is late
+// and not lost.
+uint64_t slowest_answer_us() {
+    return omgp::TRUNK_T_resp_us - omgp::TRUNK_T_turn_min_us - 2u * byte_us();
+}
+
 } // namespace
 
-TEST_CASE("#1431: the retry's longest wait — every module had an event queued at the refusal "
-          "[events][us4]") {
-    // As large as a trunk answer gets, and as late as it may start (trunk §9's T_resp, less two
-    // byte times so that the answer is late and not lost).
-    // Bounds in superframes: a superframe always admits one demand item, so 112 drains, the
-    // others' 111 switches where there are any, and then the retry. Measured 2026-12-27: 56, 112,
-    // 113 and 224. The microseconds are reported, not asserted.
-    const uint64_t slowest = omgp::TRUNK_T_resp_us - omgp::TRUNK_T_turn_min_us - 2u * byte_us();
-    struct Arm {
-        const char* name;
-        size_t detail;
-        uint64_t delay_us;
-        bool switches;
-        uint32_t bound_sf;
-    };
-    for (const Arm& arm :
-         {Arm{"empty answers", 0u, 0u, false, 113u},
-          Arm{"longest answers", kMaxEventDetailBytes, 0u, false, 113u},
-          Arm{"longest and slowest answers", kMaxEventDetailBytes, slowest, false, 113u},
-          Arm{"the same, and a switch for every other module", kMaxEventDetailBytes, slowest, true,
-              224u}}) {
-        const RetryWait w = retry_behind_events(arm.detail, arm.delay_us, arm.switches);
-        INFO(arm.name << ": the retry waited " << w.superframes << " superframes, " << w.us
-                      << " us, behind " << w.drains << " event drains and " << w.switches
-                      << " switches");
-        CHECK(w.drains == 112u); // one for each event queued at the refusal, none for a later one
-        CHECK(w.switches == (arm.switches ? 111u : 0u));
-        CHECK(w.superframes <= arm.bound_sf);
-    }
+// Every module had an event queued at the refusal. One case per answer shape, because the mutation
+// run gives a single case 20 s. Measured 2026-12-27: 56, 112, 113 and 224 superframes.
+TEST_CASE("#1431: the retry's longest wait — empty answers [events][us4]") {
+    check_longest_wait(0u, 0u, false, 113u);
+}
+
+TEST_CASE("#1431: the retry's longest wait — the longest answers [events][us4]") {
+    check_longest_wait(kMaxEventDetailBytes, 0u, false, 113u);
+}
+
+TEST_CASE("#1431: the retry's longest wait — the longest and slowest answers [events][us4]") {
+    check_longest_wait(kMaxEventDetailBytes, slowest_answer_us(), false, 113u);
+}
+
+TEST_CASE("#1431: the retry's longest wait — the longest and slowest answers, and a switch for "
+          "every other module [events][us4]") {
+    check_longest_wait(kMaxEventDetailBytes, slowest_answer_us(), true, 224u);
 }
 
 TEST_CASE("FR-026: a flooder is faulted by its run of 'more' answers, at the 256th, even while the "
@@ -2528,9 +2539,11 @@ class Bare {
         n.backplane_addr = backplane_addr;
         n.discovery = state;
     }
-    void finish_transaction() {
+    // `step_us`: how far time moves between two looks at the wire. A longer one is for a case that
+    // only needs the transaction over, not when.
+    void finish_transaction(uint64_t step_us = byte_us()) {
         do {
-            now_us_ += byte_us();
+            now_us_ += step_us;
             node_.advance_to(now_us_);
         } while (Bk::wire_busy_after_poll(*engine_, now_us_));
     }
@@ -3697,8 +3710,13 @@ TEST_CASE("#1431/FR-028: a DEMOTED refused module's retry is still passed only o
     CHECK(retry_phase == (pending ? 3u : (demoted ? 2u : 1u)));
 }
 
-TEST_CASE("#1431: the bound on every retry's wait, over combinations of demotion, FR-026 fault, "
-          "back-off, the FR-020 floor, the budget and several refused modules [events][us4]") {
+namespace {
+
+enum class EventNode { Honest, Faulted, BackedOff };
+
+// The bound on every retry's wait, over combinations of demotion, the FR-020 floor, the budget and
+// several refused modules, for one state of the first event's module.
+void check_every_retry_is_bounded(EventNode kind) {
     // One item is sent per demand phase. Every refused module is refused again whenever its retry
     // goes out, every other module's switch settles at once, and both are asked again at once: the
     // refill that never ends. What is counted for each retry is the items sent while it waits.
@@ -3709,122 +3727,150 @@ TEST_CASE("#1431: the bound on every retry's wait, over combinations of demotion
     constexpr uint8_t kNeverAnswers = 0x3F; // keeps the FR-020 floor engaged
     constexpr size_t kOthers = 2;           // modules whose switches settle
     constexpr size_t kEventNodes = 3;
-    enum class EventNode { Honest, Faulted, BackedOff };
     size_t retries = 0;
     for (unsigned mask = 0; mask < 32u; ++mask) {
-        for (const EventNode kind : {EventNode::Honest, EventNode::Faulted, EventNode::BackedOff}) {
-            for (unsigned opt = 0; opt < 8u; ++opt) {
-                for (size_t refusing = 1; refusing <= 3u; ++refusing) {
-                    const bool floor = (opt & 1u) != 0u;
-                    const bool late = (opt & 2u) != 0u;  // events keep arriving
-                    const bool tight = (opt & 4u) != 0u; // each phase follows one with no budget
-                    Bare b;
-                    CoreEngine& e = b.engine();
-                    const auto demote = [&](uint8_t id, unsigned bit) {
-                        b.module(id, kBp);
-                        Bk::node(e, id).demoted = (mask & (1u << bit)) != 0u;
-                        Bk::node(e, id).last_measured_duration_us = 1000u;
-                    };
-                    for (size_t i = 0; i < refusing; ++i) {
-                        demote(static_cast<uint8_t>(kRefused + i), i == 0u ? 0u : 1u);
-                    }
+        for (unsigned opt = 0; opt < 8u; ++opt) {
+            for (size_t refusing = 1; refusing <= 3u; ++refusing) {
+                const bool floor = (opt & 1u) != 0u;
+                const bool late = (opt & 2u) != 0u;  // events keep arriving
+                const bool tight = (opt & 4u) != 0u; // each phase follows one with no budget
+                Bare b;
+                CoreEngine& e = b.engine();
+                const auto demote = [&](uint8_t id, unsigned bit) {
+                    b.module(id, kBp);
+                    Bk::node(e, id).demoted = (mask & (1u << bit)) != 0u;
+                    Bk::node(e, id).last_measured_duration_us = 1000u;
+                };
+                for (size_t i = 0; i < refusing; ++i) {
+                    demote(static_cast<uint8_t>(kRefused + i), i == 0u ? 0u : 1u);
+                }
+                for (size_t i = 0; i < kEventNodes; ++i) {
+                    demote(static_cast<uint8_t>(kEvents + i), i == 0u ? 2u : 3u);
+                }
+                for (size_t i = 0; i < kOthers; ++i) {
+                    demote(static_cast<uint8_t>(kAccepting + i), 4u);
+                }
+                if (floor) {
+                    b.module(kNeverAnswers, kBp, DiscoveryState::Undiscovered);
+                }
+                omgp::core::NodeRecord& first = Bk::node(e, kEvents);
+                first.event_faulted = kind == EventNode::Faulted;
+                first.busy.backoff = kind == EventNode::BackedOff;
+                first.busy.until_us = UINT64_MAX;
+                const auto arrive = [&] {
                     for (size_t i = 0; i < kEventNodes; ++i) {
-                        demote(static_cast<uint8_t>(kEvents + i), i == 0u ? 2u : 3u);
+                        const uint8_t id = static_cast<uint8_t>(kEvents + i);
+                        bool queued = false;
+                        for (size_t q = 0; q < Bk::event_queued(e); ++q) {
+                            queued = queued || Bk::queued_at(e, q) == id;
+                        }
+                        Bk::node(e, id).event_drain_pending = queued;
+                        Bk::queue_drain(e, id);
                     }
+                };
+                uint32_t sf = 1;
+                uint32_t anchor = 0;
+                Bk::set_floor_anchor(e, 0u, sf);
+                arrive();
+                size_t waited[3] = {};
+                size_t bound[3] = {};
+                const auto ask_again = [&](size_t i) {
+                    const uint8_t id = static_cast<uint8_t>(kRefused + i);
+                    answer_busy(b, id);
+                    // The events queued at the refusal, and one switch of each other module.
+                    bound[i] = Bk::event_queued(e) + (refusing - 1u) + kOthers;
+                    waited[i] = 0;
+                    Bk::node(e, id).switch_issued = false;
+                    REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
+                };
+                for (size_t i = 0; i < refusing; ++i) {
+                    REQUIRE(e.select_channel(static_cast<uint8_t>(kRefused + i), 0u) ==
+                            CoreStatus::Ok);
+                    ask_again(i);
+                }
+                INFO("demoted mask " << mask << ", event node " << static_cast<int>(kind)
+                                     << ", floor " << floor << ", late events " << late
+                                     << ", no budget first " << tight << ", refused modules "
+                                     << refusing);
+                // One flag each, checked once below: this is the inner loop of 768 runs a case,
+                // and the mutation run gives one case 20 s in all.
+                bool within = true;
+                bool accepted = true; // every switch the case asked for
+                bool one_sent = true; // one event or switch per phase, nothing behind them
+                bool kept = true;     // a phase with no budget loses nothing
+                for (size_t phase = 0; phase < 24u && within; ++phase) {
                     for (size_t i = 0; i < kOthers; ++i) {
-                        demote(static_cast<uint8_t>(kAccepting + i), 4u);
+                        const uint8_t id = static_cast<uint8_t>(kAccepting + i);
+                        omgp::core::NodeRecord& n = Bk::node(e, id);
+                        if (n.switch_issued || !n.switch_outstanding) {
+                            n.switch_outstanding = false;
+                            n.switch_issued = false;
+                            accepted = e.select_channel(id, 0u) == CoreStatus::Ok && accepted;
+                        }
                     }
-                    if (floor) {
-                        b.module(kNeverAnswers, kBp, DiscoveryState::Undiscovered);
+                    if (late) {
+                        arrive();
                     }
-                    omgp::core::NodeRecord& first = Bk::node(e, kEvents);
-                    first.event_faulted = kind == EventNode::Faulted;
-                    first.busy.backoff = kind == EventNode::BackedOff;
-                    first.busy.until_us = UINT64_MAX;
-                    const auto arrive = [&] {
-                        for (size_t i = 0; i < kEventNodes; ++i) {
-                            const uint8_t id = static_cast<uint8_t>(kEvents + i);
-                            bool queued = false;
-                            for (size_t q = 0; q < Bk::event_queued(e); ++q) {
-                                queued = queued || Bk::queued_at(e, q) == id;
-                            }
-                            Bk::node(e, id).event_drain_pending = queued;
-                            Bk::queue_drain(e, id);
-                        }
-                    };
-                    uint32_t sf = 1;
-                    uint32_t anchor = 0;
-                    Bk::set_floor_anchor(e, 0u, sf);
-                    arrive();
-                    size_t waited[3] = {};
-                    size_t bound[3] = {};
-                    const auto ask_again = [&](size_t i) {
-                        const uint8_t id = static_cast<uint8_t>(kRefused + i);
-                        answer_busy(b, id);
-                        // The events queued at the refusal, and one switch of each other module.
-                        bound[i] = Bk::event_queued(e) + (refusing - 1u) + kOthers;
-                        waited[i] = 0;
-                        Bk::node(e, id).switch_issued = false;
-                        REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
-                    };
-                    for (size_t i = 0; i < refusing; ++i) {
-                        REQUIRE(e.select_channel(static_cast<uint8_t>(kRefused + i), 0u) ==
-                                CoreStatus::Ok);
-                        ask_again(i);
-                    }
-                    INFO("demoted mask " << mask << ", event node " << static_cast<int>(kind)
-                                         << ", floor " << floor << ", late events " << late
-                                         << ", no budget first " << tight << ", refused modules "
-                                         << refusing);
-                    bool within = true;
-                    for (size_t phase = 0; phase < 40u && within; ++phase) {
-                        for (size_t i = 0; i < kOthers; ++i) {
-                            const uint8_t id = static_cast<uint8_t>(kAccepting + i);
-                            omgp::core::NodeRecord& n = Bk::node(e, id);
-                            if (n.switch_issued || !n.switch_outstanding) {
-                                n.switch_outstanding = false;
-                                n.switch_issued = false;
-                                REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
-                            }
-                        }
-                        if (late) {
-                            arrive();
-                        }
-                        if (tight) {
-                            Bk::spend_budget(e, 0u);
-                            const size_t before = Bk::switches_queued(e);
-                            REQUIRE_FALSE(Bk::issue_demand(e, b.now_us()));
-                            REQUIRE(Bk::switches_queued(e) == before);
-                            b.finish_transaction();
-                            Bk::set_floor_anchor(e, anchor, ++sf);
-                        }
-                        const size_t switches = Bk::switches_queued(e);
-                        const size_t events = Bk::event_queued(e);
-                        REQUIRE(Bk::issue_demand(e, b.now_us()));
-                        // An event or a switch, never the non-event work behind them.
-                        REQUIRE(Bk::switches_queued(e) + Bk::event_queued(e) + 1u ==
-                                switches + events);
-                        if (floor && Bk::event_queued(e) < events) {
-                            anchor = sf;
-                        }
-                        b.finish_transaction();
-                        for (size_t i = 0; i < refusing; ++i) {
-                            if (Bk::node(e, static_cast<uint8_t>(kRefused + i)).switch_issued) {
-                                ++retries;
-                                ask_again(i);
-                            } else {
-                                ++waited[i];
-                                within = within && waited[i] <= bound[i];
-                            }
-                        }
+                    if (tight) {
+                        Bk::spend_budget(e, 0u);
+                        const size_t before = Bk::switches_queued(e);
+                        kept = !Bk::issue_demand(e, b.now_us()) &&
+                               Bk::switches_queued(e) == before && kept;
+                        b.finish_transaction(omgp::TRUNK_T_resp_us);
                         Bk::set_floor_anchor(e, anchor, ++sf);
                     }
-                    CHECK(within);
+                    const size_t switches = Bk::switches_queued(e);
+                    const size_t events = Bk::event_queued(e);
+                    // An event or a switch, never the non-event work behind them.
+                    one_sent =
+                        Bk::issue_demand(e, b.now_us()) &&
+                        Bk::switches_queued(e) + Bk::event_queued(e) + 1u == switches + events &&
+                        one_sent;
+                    if (floor && Bk::event_queued(e) < events) {
+                        anchor = sf;
+                    }
+                    b.finish_transaction(omgp::TRUNK_T_resp_us);
+                    for (size_t i = 0; i < refusing; ++i) {
+                        if (Bk::node(e, static_cast<uint8_t>(kRefused + i)).switch_issued) {
+                            ++retries;
+                            ask_again(i);
+                        } else {
+                            ++waited[i];
+                            within = within && waited[i] <= bound[i];
+                        }
+                    }
+                    Bk::set_floor_anchor(e, anchor, ++sf);
                 }
+                CHECK(within);
+                CHECK(accepted);
+                CHECK(one_sent);
+                CHECK(kept);
             }
         }
     }
     CHECK(retries > 0u);
+}
+
+} // namespace
+
+TEST_CASE(
+    "#1431: the bound on every retry's wait, over combinations of demotion, the FR-020 floor, "
+    "the budget and several refused modules — the first event's module honest [events][us4]") {
+    check_every_retry_is_bounded(EventNode::Honest);
+}
+
+TEST_CASE(
+    "#1431: the bound on every retry's wait, over combinations of demotion, the FR-020 floor, "
+    "the budget and several refused modules — the first event's module held by an FR-026 fault "
+    "[events][us4]") {
+    check_every_retry_is_bounded(EventNode::Faulted);
+}
+
+TEST_CASE(
+    "#1431: the bound on every retry's wait, over combinations of demotion, the FR-020 floor, "
+    "the budget and several refused modules — the first event's module held by a busy back-off "
+    "[events][us4]") {
+    check_every_retry_is_bounded(EventNode::BackedOff);
 }
 
 TEST_CASE("#1431/FR-005: a waiting retry and the superframe budget — nothing is lost, and each "
