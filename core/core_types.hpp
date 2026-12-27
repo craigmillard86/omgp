@@ -389,6 +389,18 @@ struct NodeRecord {
     // issued AND both the channel and the `seq` byte match. Fixed storage in the record (rule 5).
     bool switch_issued = false;
     uint8_t switch_seq = 0;
+    // #1431: this module's next switch gives way to the queued events OLDER than this, by
+    // EventDrainItem::order. Set by CoreEngine::on_select_channel_answer() on a REFUSED switch, to
+    // the order the next event will get, so it names exactly the events queued at that instant
+    // (ruling 2026-12-27, "Maintainer rulings on five design choices", item 4). 0 means that the
+    // last switch was not refused.
+    // Cleared when that next switch is issued. A settled or timed-out switch leaves it 0. Per
+    // enrolment: the record reset on a slot's release and assignment clears it (FR-010).
+    uint64_t switch_yields_to_before = 0;
+    // #1431: this module's last switch went on the wire after every switch with a lower
+    // ChannelSwitchItem::order was accepted. 0 for none yet. It answers whether this module has
+    // already gone past a retry that is still waiting.
+    uint64_t switch_sent_before = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
@@ -635,6 +647,9 @@ static_assert(!is_l3_error_code(kParamFailureNoErrorCode),
 // drain per its own superframe turn (spec FR-025, R-07 correction).
 struct EventDrainItem {
     uint8_t node_id = 0;
+    // #1431: when this event was queued, counted in events queued by this engine. An item that is
+    // rotated keeps it. 64 bits, so that it never wraps: a refusal's mark may be read much later.
+    uint64_t order = 0;
 };
 
 // SELECT_CHANNEL to node_id (spec FR-011, protocol-l3 §3.1/§3.2), queued by
@@ -672,6 +687,9 @@ struct ChannelSwitchItem {
     // one"), carried so the request encodes from the item rather than being recomputed from state
     // that may have moved while it waited.
     uint8_t channel = 0;
+    // #1431: when this switch was accepted, counted in switches accepted by this engine. 64 bits,
+    // so that it never wraps.
+    uint64_t order = 0;
 };
 
 // Next READ_DESC chunk for node_id, starting at offset (R-09).
@@ -783,6 +801,69 @@ enum class LifecycleKind : uint8_t {
     // names which reference dangled. A host-side fault in the 2026-12-20 sense (#1136). APPENDED.
     NodeDescriptorRejected,
 };
+
+// --- §8a's reserve (#1348; maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer
+// rulings on the f3-core backlog", item 15) -------------------------------------------------
+// One ring carries every lifecycle kind, and a chatty module's events could fill it before the
+// notice that a module has gone away. The ring's last kLifecycleReserveSlots slots are therefore
+// refused to every kind for which this returns false (CoreEngine::lifecycle_admissible()).
+//
+// Reserved: presence (spec FR-017), health and bus state (FR-022, research.md R-03), and the event
+// fault with its clearing. The fault is a judgement: FR-026 calls it separate from FR-022's health
+// transitions, but a flood must not suppress the report that it is a flood (#1348 names it among
+// the notices crowded out).
+//
+// No default label, so under -Wall -Werror a kind appended without being classified here does not
+// compile. The return after the switch is reached only by a value that names no enumerator.
+constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
+    switch (kind) {
+    case LifecycleKind::NodeDiscovered:
+    case LifecycleKind::NodeRemoved:
+    case LifecycleKind::NodeRediscovered:
+    case LifecycleKind::NodeSuspect:
+    case LifecycleKind::NodeOffline:
+    case LifecycleKind::NodeRecovered:
+    case LifecycleKind::BackplaneSuspect:
+    case LifecycleKind::BackplaneOffline:
+    case LifecycleKind::BackplaneRecovered:
+    case LifecycleKind::BusFault:
+    case LifecycleKind::BusRecovered:
+    case LifecycleKind::NodeEventFault:
+    case LifecycleKind::NodeEventFaultCleared:
+        return true;
+    case LifecycleKind::ChannelSettled:
+    case LifecycleKind::ChannelSwitchTimedOut:
+    case LifecycleKind::ModuleEvent:
+    case LifecycleKind::ParamSetFailed:
+    case LifecycleKind::Demoted:
+    case LifecycleKind::DemotionCleared:
+    case LifecycleKind::NodeIdPoolExhausted:
+    case LifecycleKind::ChannelSwitchRefused:
+    case LifecycleKind::NodeDescriptorUnreadable:
+    case LifecycleKind::NodeDescriptorChanged:
+    case LifecycleKind::NodeBusyBackoff:
+    case LifecycleKind::NodeBusyBackoffCleared:
+    case LifecycleKind::NodeDescriptorRejected:
+        return false;
+    }
+    return false;
+}
+
+// How many slots that is. Host-core delivery policy with no wire meaning, so it is not a YAML limit
+// (CLAUDE.md rule 1), and it is a fraction of LIMIT_max_nodes so it tracks the ring it divides.
+//
+// A sixteenth (8 of 128) rather than the eighth #1348 suggested: R-06's exhaustion notices are not
+// reserved, one sweep can owe LIMIT_bp_slot_map_max_slots less the 112-id pool = 120 of them, and
+// two cases in tests/unit/test_core_discovery.cpp (`R-06: a standing node-id shortage ...` is one)
+// require all 120 to be delivered. 8 is the deepest reserve that leaves room for them. The value
+// was ratified on 2026-12-27; docs/OPEN-QUESTIONS.md 2026-12-26 (#1348) records that, and
+// what no depth can buy: a burst of reserved notices still overflows the ring.
+constexpr size_t kLifecycleReserveSlots =
+    static_cast<size_t>(LIMIT_max_nodes) / 16u; // literal-ok: a fraction, not a protocol value
+static_assert(kLifecycleReserveSlots > 0,
+              "an empty reserve lets module events fill the lifecycle ring (data-model.md §8a)");
+static_assert(kLifecycleReserveSlots < static_cast<size_t>(LIMIT_max_nodes),
+              "a reserve as deep as the ring would refuse every module event (spec FR-016)");
 
 // LIFETIME of module_event_detail (ASSUMED here, not established by this header — this file
 // declares the shape data-model.md §7 fixes and owns no bytes). The field is a NON-OWNING view,
@@ -922,18 +1003,20 @@ template <typename T, size_t N> class Ring {
         return storage_[(head_ + (i < count_ ? i : 0)) % N];
     }
 
-    // Moves the i-th item from the front to the front; every other item keeps its order. No-op
-    // when i is 0 or out of range. The items it passes are shifted one place rather than sent to
-    // the back one by one, because the latter reorders them against any left behind (#1352).
-    void bring_to_front(size_t i) {
-        if (i >= count_) {
+    // Moves the i-th item from the front to place `to`, at the front unless given; every other item
+    // keeps its order. No-op when i is `to` or nearer the front, or out of range. The items it
+    // passes are shifted one place rather than sent to the back one by one, because the latter
+    // reorders them against any left behind (#1352).
+    void bring_to_front(size_t i, size_t to = 0) {
+        // mutant-ok(equivalent, cxx_lt_to_le): i == to would write the item back where it is.
+        if (i >= count_ || i < to) {
             return;
         }
         const T item = storage_[(head_ + i) % N];
-        for (; i > 0; --i) {
+        for (; i > to; --i) {
             storage_[(head_ + i) % N] = storage_[(head_ + i - 1) % N];
         }
-        storage_[head_] = item;
+        storage_[(head_ + to) % N] = item;
     }
 
     size_t size() const {

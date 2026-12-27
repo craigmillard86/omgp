@@ -368,6 +368,32 @@ committed case, and not an extrapolation from the pins). That is 13970 us and 16
 simulated time against SC-002's 8000 us (111 superframes and 514680 us for the second until #1127
 capped the status polls of a superframe at P). SC-002 excepts a delivery behind a queued switch burst (amended 2026-12-23, #1407).
 
+**Amendment (2026-12-27, #1431): a refused module's next switch yields to pending events.**
+Maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on eight open design
+choices", item 5. "The ring cannot hold the demand phase" above is true of what the ring holds at
+one instant, not of its refill: a refusal clears the switch at once (#1123), so an application that
+retries on every `ERR_BUSY` can keep the ring non-empty. **Demonstrated** before the change: two
+modules retried this way left a pending event with no GET_EVENT for 64 superframes. After a refusal,
+that module's next switch now waits for the events that were already queued at the refusal, and for no
+later one (maintainer ruling 2026-12-27, "Maintainer rulings on five design choices", item 4;
+`data-model.md` §6). It never waits for non-event work: in a superframe where the FR-020 floor defers
+the event ring, the switch goes out. Switches for other modules keep the order above, except that a
+module sends at most one switch ahead of a queued retry. Accepted costs: a retry after a refusal is slower,
+by at most one demand item for each event queued at the refusal and one for each other module
+(**measured** at the worst, 112 events queued on a full rig: 113 superframes, 429190 us;
+224 and 787400 us if all 111 other modules are also asked to switch; both accepted by the maintainer,
+2026-12-27), and an event
+that arrives after the refusal can go after the retry (**measured**: 1 superframe behind 2 looping
+modules, 56 behind 111, with no floor and no demotion). With no retry queued, a module whose switches
+keep settling still goes ahead of every event, as before.
+
+With #1352's hold (below) the same rules read what can go out in that pass. A retry gives way only to an
+event that is not held, and a retry held with its unreachable module holds no other module back. In a
+fallback or a turn it can still give way, in a turn only to its own module's event, so no turn is lost.
+The wait above then counts only while the retry's module is reachable, plus the turns of unreachable
+modules, at most one in 10 superframes. **By construction**; **demonstrated by** the `#1431/#1352: ...`
+cases for what they list.
+
 **Amendment (2026-12-27, #1352): demand for an unreachable target is held and rotated past.**
 Maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core
 backlog", item 4. In every one of the four rings, an item whose target is unreachable loses its
