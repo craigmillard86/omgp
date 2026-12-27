@@ -444,6 +444,8 @@ const said = (w, re) => w.log.some(l => re.test(l));
   for (const id of [undefined, null]) {
     w = await withRuns([job(9, 'score', 'success'), job(id, 'native', 'failure'), job(2, 'native', 'success')], [wfRun(id, 10, 'cancelled'), wfRun(2, 11, 'success')]);
     check(`a check and a run that share the suite id ${id} -> not merged`, !mergedIt(w));
+    w = await withRuns([job(9, 'score', 'success'), job(1, 'native', 'failure'), job(id, 'native', 'success')], [wfRun(1, 10, 'cancelled'), wfRun(id, 11, 'success')]);
+    check(`a NEWER run whose suite id is ${id} -> not merged`, !mergedIt(w));
   }
   w = await withRuns([job(9, 'score', 'success'), {name: 'external', status: 'completed', conclusion: 'cancelled'}], [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success')]);
   check('a cancelled check that belongs to no workflow run blocks', !mergedIt(w));
