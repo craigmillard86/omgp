@@ -283,6 +283,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t discarded_responses(uint8_t src) const;
     uint32_t discarded_responses_unattributed() const;
 
+    // protocol-l3 §3 addressee rule (#1356): how many answers to a GET_PARAM, SET_PARAM, IDENTIFY
+    // or BP_SLOT_MAP this engine REFUSED because their node_id (the response's source) was not the
+    // node the request was addressed to, keyed by the answering `src`. Counts only answers the
+    // receiver rule above let through, so no answer is in both counters. Total for any uint8_t in
+    // the same way, with the same bus-level counter for a `src` that has no entry.
+    uint32_t misaddressed_answers(uint8_t src) const;
+    uint32_t misaddressed_answers_unattributed() const;
+
     // --- channel switching (spec FR-011/FR-012/FR-013, protocol-l3 §3.2) --------------------
 
     // Requests a channel switch on `node_id` and does NOTHING else: the request is queued as a
@@ -408,6 +416,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         ParamGet,
         SelectChannel
     };
+
+    // protocol-l3 §3 addressee rule (#1356), applied after screen_response(): false means the
+    // answer to this `kind` of request does not come from tx_node_ and was counted as refused.
+    bool screen_addressee(TxKind kind, const link::FrameFields& response);
 
     void open_superframe(uint64_t now_us);
     // Issues the next request this superframe's plan calls for; false when the plan is spent.
@@ -943,6 +955,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // comparison at that edge can then write past it.
     static constexpr size_t kTrunkAddrCount = static_cast<size_t>(ADDR_backplane_max) + 1u;
     uint32_t discarded_responses_[kTrunkAddrCount + 1u] = {};
+    // The addressee rule's refusals (#1356), laid out the same way.
+    uint32_t misaddressed_answers_[kTrunkAddrCount + 1u] = {};
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe()'s producers
     // enqueue, drain_callbacks() is the only reader.

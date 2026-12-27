@@ -10224,3 +10224,33 @@ readable bridged answer. **Amends:** none.
 **Supersedes:** the "still open" paragraphs of the three 2026-12-21 entries named above, whose text
 otherwise stands. **Related:** #1240, #157, #1132, #1368, #1521, PR #1228, PR #1365,
 `docs/trunk-link-layer.md` §5/§6/§7/§8, `specs/003-host-core-engine/data-model.md` §3.
+
+---
+
+## 2026-12-27 — Maintainer ruling on #1356: a backplane that misaddresses its answers is not marked as failing
+
+**Context:** item 3 of the 2026-12-27 "Maintainer rulings on five design choices" entry accepts, as a
+cost, that a backplane answering for its modules under its own address "is marked as failing after
+three such answers in a row". The red team on PR #1528 (at `a6fdcf6`) showed that this holds only when
+nothing else is answered in between. In service the backplane's own status polls are, and each one
+resets its run of failures (trunk §7), so neither the backplane nor the module is ever reported.
+
+**Choices put to the maintainer:** (a) leave the backplane's state alone and cover the fault with the
+warning #1534 plans; (b) stop counting its own polls as proof that it works, so that it is marked;
+(c) charge the module.
+
+**Ruling:** human, 2026-12-27: (a). It matches the ruling of the same day on #1240, where a backplane
+whose own answers are unreadable is left in its state too. (b) departs from trunk §7, where a valid
+response ends the run. (c) blames a module that is not at fault. **Accepted cost:** until #1534, the
+application sees each refused Get or Set fail and `misaddressed_answers(src)` rise, and no
+`LifecycleEvent` names a device. A module whose `IDENTIFY` answers are refused is not discovered, and
+that is not reported either.
+
+**Claim labels:** no report of either party over nine refusals with answered polls between is
+**demonstrated by** `#1356: a refused answer is no silence of the module's ...`. Refusals with nothing
+answered between them do reach SUSPECT: **demonstrated by** `#1356: refused answers are failed
+transactions ...`.
+
+**Amends:** the "Accepted cost" sentence of item 3 of the 2026-12-27 "Maintainer rulings on five design
+choices" entry. The rest of item 3 stands. **Supersedes:** none. **Related:** #1356, #1534, #1240,
+#1074, PR #1528, `docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3.
