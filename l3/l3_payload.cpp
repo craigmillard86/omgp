@@ -53,9 +53,10 @@ inline Status copy_tail(const uint8_t* src, size_t n, uint8_t* dst) {
 
 namespace {
 constexpr size_t kIdentifyLen = 7;
+// protocol-l3 §4.2 "Unallocated enum codes" (#1341): module_type is not checked against
+// MODULE_TYPE_CODES — the response stays readable, so a host can tell a newer module from a
+// silent one.
 inline Status check_identify(const IdentifyResp& r) {
-    if (!in_codes(MODULE_TYPE_CODES, r.module_type))
-        return Status::OutOfRange;
     if (r.desc_len > LIMIT_max_descriptor_bytes)
         return Status::OutOfRange;
     return Status::Ok;

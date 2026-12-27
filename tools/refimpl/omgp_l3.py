@@ -178,7 +178,7 @@ _MAX_DESC = G.LIMIT_max_descriptor_bytes
 
 
 def _check_identify(r: IdentifyResp) -> None:
-    _need(r.module_type in G.MODULE_TYPE_NAMES, "OutOfRange", "module_type")
+    # module_type may be any code: protocol-l3 §4.2 "Unallocated enum codes" (#1341)
     _need(r.desc_len <= _MAX_DESC, "OutOfRange", "desc_len")
 
 
