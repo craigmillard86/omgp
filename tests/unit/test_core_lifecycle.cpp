@@ -96,6 +96,7 @@ using omgp::core::CoreEngine;
 using omgp::core::CoreStatus;
 using omgp::core::DiscoveryState;
 using omgp::core::kModuleOfflineAfterSuspectUs;
+using omgp::core::kUnreachableTurnSuperframes;
 using omgp::core::LifecycleEvent;
 using omgp::core::LifecycleKind;
 using omgp::core::ParamRequestId;
@@ -1180,8 +1181,10 @@ TEST_CASE("#1352/US5 AS5: demand held through a backplane outage is served after
     CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
 }
 
-TEST_CASE("#1352/US5 AS4: demand for a module unreachable on its OWN account is held though its "
-          "backplane is healthy, and is still that module's route back") {
+TEST_CASE("#1352/US5 AS4: a module unreachable on its OWN account has one turn per 10 superframes "
+          "while reachable work never ends, and recovers on the first one it answers") {
+    // Maintainer ruling 2026-12-27: "Let one held-back request through every 10 rounds."
+    REQUIRE(kUnreachableTurnSuperframes == 10u);
     Rig rig;
     const uint8_t bp = omgp::ADDR_backplane_min;
     const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
@@ -1191,24 +1194,162 @@ TEST_CASE("#1352/US5 AS4: demand for a module unreachable on its OWN account is 
     rig.recorder().clear();
     condemn_module(rig, bp, down);
 
-    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
-    REQUIRE(Bk::push_event(rig.engine(), down));
+    // Three writes, so that the two its silent turns spend still leave one held. Each turn's
+    // superframe is compared exactly: neither starved nor served more often than the ruling allows.
+    for (unsigned i = 0; i < 3u; ++i) {
+        REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    }
     const size_t before = addressed_to(rig, down);
-    keep_busy(rig, up);
-    run_busy(rig, up, 20u);
-    CHECK(addressed_to(rig, down) == before);
+    std::vector<uint32_t> turns;
+    const auto next_turn = [&] {
+        const size_t had = addressed_to(rig, down);
+        rig.run_until(
+            [&] {
+                keep_busy(rig, up);
+                return addressed_to(rig, down) > had;
+            },
+            kUnreachableTurnSuperframes + 1u);
+        turns.push_back(rig.transcript().last_superframe());
+    };
+    next_turn();
+    next_turn();
+    run_busy(rig, up, kUnreachableTurnSuperframes - 1u);
+    CHECK(turns[1] - turns[0] == kUnreachableTurnSuperframes);
+    CHECK(addressed_to(rig, down) == before + 2u);
     CHECK(Bk::params_queued_for(rig.engine(), down) == 1u);
-    CHECK(Bk::events_queued_for(rig.engine(), down) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::ParamSetFailed, down) == 2u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, down) == 0u);
 
-    // Nothing but a module-addressed answer recovers this module (note_module_outcome()), and the
-    // engine issues no probe of its own — so once the rings hold nothing else, its own held items
-    // must go out. A strict hold would leave it NodeSuspect for ever.
     rig.arm_answering(bp);
+    next_turn();
+    CHECK(turns[2] - turns[1] == kUnreachableTurnSuperframes);
+    run_busy(rig, up, 2u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, down) == 1u);
+    CHECK(Bk::params_queued_for(rig.engine(), down) == 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::ParamSetFailed, down) == 2u);
+}
+
+TEST_CASE("#1352: an endless honest event backlog on another module does not hold an unreachable "
+          "module off the trunk for ever") {
+    // Red team PR #1527 round 3, finding 1: 0 transactions in 200 superframes and no NodeRecovered,
+    // for a module whose bridge answers every request. The control is the same rig without the
+    // backlog, so what the first section measures is the competition and nothing else.
+    const bool backlog = GENERATE(true, false);
+    CAPTURE(backlog);
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
+    const uint8_t down = rig.bring_up(bp);
+    const uint8_t up = rig.bring_up(bp2);
+    rig.arm_answering(bp2);
+    rig.recorder().clear();
+    condemn_module(rig, bp, down);
+    rig.arm_answering(bp);
+    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    const size_t before = addressed_to(rig, down);
+    const size_t drains = rig.transcript().count_for(omgp::OP_GET_EVENT, up);
+    const uint32_t target = rig.transcript().last_superframe() + 2u * kUnreachableTurnSuperframes;
     rig.run_until(
-        [&] { return rig.recorder().count_for(LifecycleKind::NodeRecovered, down) == 1u; }, 40u);
-    rig.run_until([&] { return Bk::params_queued_for(rig.engine(), down) == 0u; }, 40u);
-    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, down) == 1u);
-    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+        [&] {
+            while (backlog && Bk::events_queued_for(rig.engine(), up) < 2u) {
+                REQUIRE(Bk::push_event(rig.engine(), up));
+            }
+            return rig.transcript().last_superframe() >= target;
+        },
+        2u * kUnreachableTurnSuperframes + 2u);
+    CHECK(addressed_to(rig, down) == before + 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, down) == 1u);
+    CHECK(Bk::params_queued_for(rig.engine(), down) == 0u);
+    CHECK((rig.transcript().count_for(omgp::OP_GET_EVENT, up) > drains) == backlog);
+}
+
+TEST_CASE("#1352: several unreachable modules take turns, and one module's rings take turns within "
+          "its own") {
+    // Three modules that never answer and always have an event, a parameter write and a channel
+    // switch owed, so any ring or any module that kept its place would take every turn. The bound:
+    // N modules each have a turn in every 10 x N superframes, and each kind within 3 of its own.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    std::vector<uint8_t> down;
+    for (uint8_t i = 0; i < 3u; ++i) {
+        down.push_back(rig.bring_up(static_cast<uint8_t>(bp + i)));
+    }
+    const uint8_t up_bp = static_cast<uint8_t>(bp + 3u);
+    const uint8_t up = rig.bring_up(up_bp);
+    rig.arm_answering(up_bp);
+    rig.recorder().clear();
+    for (uint8_t i = 0; i < 3u; ++i) {
+        rig.arm_bridged_silence(static_cast<uint8_t>(bp + i), 0);
+        Bk::node(rig.engine(), down[i]).suspect_or_worse = true;
+    }
+    const size_t from = rig.transcript().lines.size();
+    const uint32_t target =
+        rig.transcript().last_superframe() + 9u * kUnreachableTurnSuperframes + 1u;
+    rig.run_until(
+        [&] {
+            keep_busy(rig, up);
+            for (const uint8_t id : down) {
+                if (Bk::params_queued_for(rig.engine(), id) == 0u) {
+                    (void)rig.engine().set_param(id, kParamId, kParamScope, kParamValue);
+                }
+                if (Bk::events_queued_for(rig.engine(), id) == 0u) {
+                    (void)Bk::push_event(rig.engine(), id);
+                }
+                (void)rig.engine().select_channel(id, 0); // refused while one is outstanding
+            }
+            return rig.transcript().last_superframe() >= target;
+        },
+        9u * kUnreachableTurnSuperframes + 3u);
+
+    std::vector<TranscriptEntry> turns;
+    for (size_t i = from; i < rig.transcript().lines.size(); ++i) {
+        const TranscriptEntry& e = rig.transcript().lines[i];
+        if (e.node_id == down[0] || e.node_id == down[1] || e.node_id == down[2]) {
+            turns.push_back(e);
+        }
+    }
+    REQUIRE(turns.size() == 9u);
+    unsigned kinds[3] = {}; // one bit per kind seen, per module
+    for (size_t i = 0; i < turns.size(); ++i) {
+        CAPTURE(i);
+        CHECK(turns[i].node_id == down[i % 3u]);
+        if (i > 0) {
+            CHECK(turns[i].superframe - turns[i - 1u].superframe == kUnreachableTurnSuperframes);
+        }
+        kinds[i % 3u] |= turns[i].opcode == omgp::OP_SELECT_CHANNEL ? 1u
+                         : turns[i].opcode == omgp::OP_GET_EVENT    ? 2u
+                         : turns[i].opcode == omgp::OP_SET_PARAM    ? 4u
+                                                                    : 8u;
+    }
+    CHECK(kinds[0] == 7u);
+    CHECK(kinds[1] == 7u);
+    CHECK(kinds[2] == 7u);
+}
+
+TEST_CASE("#1352/CLAUDE.md rule 5: an unreachable module's turn allocates nothing") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(bp + 1u);
+    const uint8_t down = rig.bring_up(bp);
+    const uint8_t up = rig.bring_up(bp2);
+    rig.arm_answering(bp2);
+    condemn_module(rig, bp, down);
+    REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    rig.set_drain_each_step(false);
+    rig.detach_transcript();
+    // More than the superframes below can serve, so reachable work outlasts them and only a turn
+    // can take the held write.
+    for (unsigned i = 0; i < 6u * kUnreachableTurnSuperframes; ++i) {
+        REQUIRE(rig.engine().set_param(up, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
+    }
+    const uint32_t until = Bk::superframe(rig.engine()) + kUnreachableTurnSuperframes + 1u;
+    HEAP_FREE_SCOPE({
+        while (Bk::superframe(rig.engine()) < until) {
+            rig.step_bare();
+        }
+    });
+    CHECK(Bk::params_queued_for(rig.engine(), down) == 0u); // not vacuous: the turn was taken
+    CHECK(Bk::params_queued_for(rig.engine(), up) > 0u);
 }
 
 TEST_CASE("#1352/FR-010: an operation held for an unreachable module that then leaves its slot is "
@@ -1224,12 +1365,23 @@ TEST_CASE("#1352/FR-010: an operation held for an unreachable module that then l
     rig.recorder().clear();
     condemn_module(rig, bp, down);
 
+    // One event drain first, to spend the turn the module is due (ruling 2026-12-27): the next is
+    // 10 superframes on, and everything below fits before it.
+    REQUIRE(Bk::push_event(rig.engine(), down));
+    keep_busy(rig, up);
+    rig.run_until(
+        [&] {
+            keep_busy(rig, up);
+            return Bk::events_queued_for(rig.engine(), down) == 0u;
+        },
+        kUnreachableTurnSuperframes + 1u);
+    const uint32_t spent = rig.transcript().last_superframe();
+
     ParamRequestId id = 0;
     REQUIRE(rig.engine().set_param(down, kParamId, kParamScope, kParamValue) == CoreStatus::Ok);
     REQUIRE(rig.engine().get_param(down, kParamId, kParamScope, id) == CoreStatus::Ok);
     const size_t before = addressed_to(rig, down);
-    keep_busy(rig, up);
-    run_busy(rig, up, 20u);
+    run_busy(rig, up, 4u);
     REQUIRE(Bk::params_queued_for(rig.engine(), down) == 2u);
 
     rig.install_live(bp, 0x00u); // the slot reports empty
@@ -1239,6 +1391,7 @@ TEST_CASE("#1352/FR-010: an operation held for an unreachable module that then l
             return Bk::params_queued_for(rig.engine(), down) == 0u;
         },
         40u);
+    REQUIRE(rig.transcript().last_superframe() < spent + kUnreachableTurnSuperframes);
     run_busy(rig, up, 10u);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeRemoved, down) == 1u);
     CHECK(rig.recorder().count_for(LifecycleKind::ParamSetFailed, down) == 1u);

@@ -54,6 +54,7 @@ using omgp::core::CoreEngine;
 using omgp::core::CoreStatus;
 using omgp::core::DiscoveryState;
 using omgp::core::EventDrainItem;
+using omgp::core::kUnreachableTurnSuperframes;
 using omgp::core::LifecycleEvent;
 using omgp::core::LifecycleKind;
 using omgp::core::ParamOpItem;
@@ -116,7 +117,7 @@ struct CoreEngineTestSeam {
     static SuperframeBudget& budget(CoreEngine& engine) {
         return engine.budget_;
     }
-    static uint32_t superframe(CoreEngine& engine) {
+    static uint32_t& superframe(CoreEngine& engine) {
         return engine.superframe_;
     }
     static uint64_t fair_share_us(CoreEngine& engine) {
@@ -146,6 +147,10 @@ struct CoreEngineTestSeam {
     }
     static bool target_unreachable(const CoreEngine& engine, uint8_t node_id) {
         return engine.target_unreachable(node_id);
+    }
+    // #1352: superframes since held demand last had a turn; at kUnreachableTurnSuperframes, due.
+    static uint8_t& turn_wait(CoreEngine& engine) {
+        return engine.turn_wait_;
     }
     // T031: whether the ONE outstanding transaction (trunk §3) is a descriptor chunk. Returned as
     // a bool and not as the TxKind itself, because TxKind is a private nested enum this seam may
@@ -2167,6 +2172,183 @@ TEST_CASE("#1352/FR-002/FR-003: holding a module's demand withholds neither its 
     // trunk §7 polls a SUSPECT address at its reduced cadence, and trunk §6's rotation probes an
     // OFFLINE one.
     CHECK((state == HealthState::SUSPECT ? polls : probes_of_it) >= 1u);
+}
+
+// The rig for the turn a module unreachable on its OWN account is given (maintainer ruling
+// 2026-12-27): `down` flagged, its bridge healthy, and `up` behind another backplane.
+struct OwnAccount {
+    uint8_t down;
+    uint8_t up;
+};
+
+OwnAccount bring_up_own_account(Rig& rig) {
+    bring_up_rig(rig);
+    const std::vector<uint8_t> ids = rig.discovered_ids();
+    Bk::node(rig.engine(), ids.front()).suspect_or_worse = true;
+    return OwnAccount{ids.front(), ids.back()};
+}
+
+TEST_CASE("#1352: a turn serves the unreachable module's FIRST queued write, and reorders nothing "
+          "else in the ring [scheduler][us2]") {
+    // CLAUDE.md rule 2: two absolute writes to one parameter mean "the second one".
+    Rig rig;
+    const OwnAccount o = bring_up_own_account(rig);
+    const uint8_t other = rig.discovered_ids()[1];
+    Bk::node(rig.engine(), other).suspect_or_worse = true;
+    const uint32_t sf = open_next_superframe(rig);
+    REQUIRE(rig.engine().set_param(o.up, 1, 0, 10) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(o.down, 2, 0, 100) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(other, 3, 0, 30) == CoreStatus::Ok);
+    REQUIRE(rig.engine().set_param(o.down, 2, 0, 200) == CoreStatus::Ok);
+    // Nothing else of this superframe is affordable, so the ring is seen as the turn left it.
+    Bk::budget(rig.engine()).remaining_us = 0;
+    Bk::turn_wait(rig.engine()) = kUnreachableTurnSuperframes;
+    finish_superframe(rig, sf);
+    CHECK(issued_to(rig, sf, o.down, omgp::OP_SET_PARAM) == 1u);
+    CHECK(issued_to(rig, sf, o.up) == 0u);
+    CHECK(issued_to(rig, sf, other) == 0u);
+    REQUIRE(Bk::param_queued(rig.engine()) == 3u);
+    CHECK(Bk::param_at(rig.engine(), 0).value == 10u);
+    CHECK(Bk::param_at(rig.engine(), 1).value == 30u);
+    CHECK(Bk::param_at(rig.engine(), 2).value == 200u);
+}
+
+TEST_CASE("#1352/FR-005: a turn the superframe has no room for stays due and is taken in the next "
+          "one [scheduler][us2]") {
+    Rig rig;
+    const OwnAccount o = bring_up_own_account(rig);
+    // The dearest item there is: admitted only as a superframe's first demand item.
+    Bk::node(rig.engine(), o.down).last_measured_duration_us = omgp::TRUNK_T_poll_us * 4u;
+    const uint32_t sf = open_next_superframe(rig);
+    REQUIRE(rig.engine().set_param(o.down, 1, 0, 1) == CoreStatus::Ok);
+    for (uint8_t i = 0; i < 6u; ++i) {
+        REQUIRE(rig.engine().set_param(o.up, 2, 0, i) == CoreStatus::Ok);
+    }
+    // Demand traffic already issued when the turn falls due: at most one such transaction per
+    // superframe, and that only as its first demand item.
+    Bk::demand_issued(rig.engine()) = true;
+    Bk::turn_wait(rig.engine()) = kUnreachableTurnSuperframes;
+    finish_superframe(rig, sf);
+    CHECK(issued_to(rig, sf, o.down) == 0u);
+    CHECK(Bk::turn_wait(rig.engine()) == kUnreachableTurnSuperframes);
+    const uint32_t next = rig.transcript().last_superframe();
+    finish_superframe(rig, next);
+    CHECK(issued_to(rig, next, o.down, omgp::OP_SET_PARAM) == 1u);
+    CHECK(Bk::turn_wait(rig.engine()) <= 1u); // spent; the superframe just opened may count
+}
+
+TEST_CASE("#1352/FR-005: a turn taken while a reachable module's descriptor chunk is carried over "
+          "loses neither [scheduler][us2]") {
+    // The chunk ring holds a refused head OUTSIDE the ring (desc_hold_), where rotating the ring
+    // does not reach it.
+    Rig rig;
+    const OwnAccount o = bring_up_own_account(rig);
+    const uint8_t other = rig.discovered_ids()[1];
+    Bk::node(rig.engine(), o.up).discovery = DiscoveryState::ReadingDescriptor;
+    Bk::node(rig.engine(), o.up).last_measured_duration_us = omgp::TRUNK_T_poll_us * 4u;
+    REQUIRE(Bk::push_desc(rig.engine(), o.up, 0));
+    REQUIRE(Bk::push_event(rig.engine(), other));
+    rig.run_until([&] { return Bk::desc_held(rig.engine()); }, 10u);
+    REQUIRE(Bk::desc_hold(rig.engine()).node_id == o.up);
+
+    // The unreachable module's own demand is in the SAME ring, behind the carried-over chunk.
+    Bk::node(rig.engine(), o.down).discovery = DiscoveryState::ReadingDescriptor;
+    REQUIRE(Bk::push_desc(rig.engine(), o.down, 0));
+    const uint32_t sf = open_next_superframe(rig);
+    Bk::turn_wait(rig.engine()) = kUnreachableTurnSuperframes;
+    Bk::budget(rig.engine()).remaining_us = 0;
+    finish_superframe(rig, sf);
+    CHECK(issued_to(rig, sf, o.down, omgp::OP_READ_DESC) == 1u);
+    CHECK(issued_to(rig, sf, o.up) == 0u);
+    const uint32_t next = rig.transcript().last_superframe();
+    finish_superframe(rig, next);
+    CHECK(issued_to(rig, next, o.up, omgp::OP_READ_DESC) == 1u);
+}
+
+TEST_CASE("#1352/FR-020: turns leave the event floor its alternation, and cost each side at most "
+          "one superframe [scheduler][us2]") {
+    // Endless events and endless writes on one reachable module, a turn every 10 superframes for
+    // another. The floor alone gives each kind every second superframe; a turn may push one back by
+    // one, never further.
+    Rig rig;
+    const OwnAccount o = bring_up_own_account(rig);
+    Bk::node(rig.engine(), o.up).last_measured_duration_us = omgp::TRUNK_T_poll_us;
+    std::vector<uint32_t> events, writes;
+    size_t turns = 0;
+    size_t seen = rig.transcript().lines.size();
+    const uint32_t from = rig.transcript().last_superframe();
+    const uint32_t to = from + 6u * kUnreachableTurnSuperframes;
+    rig.run_until(
+        [&] {
+            if (Bk::event_queued(rig.engine()) == 0u) {
+                REQUIRE(Bk::push_event(rig.engine(), o.up));
+            }
+            for (const uint8_t id : {o.up, o.down}) {
+                size_t queued = 0;
+                for (size_t i = 0; i < Bk::param_queued(rig.engine()); ++i) {
+                    queued += Bk::param_at(rig.engine(), i).node_id == id ? 1u : 0u;
+                }
+                if (queued == 0u) {
+                    REQUIRE(rig.engine().set_param(id, 1, 0, 1) == CoreStatus::Ok);
+                }
+            }
+            // Standing, as a module that never answers would leave it.
+            Bk::node(rig.engine(), o.down).suspect_or_worse = true;
+            for (; seen < rig.transcript().lines.size(); ++seen) {
+                const TranscriptEntry& e = rig.transcript().lines[seen];
+                if (e.node_id == o.down) {
+                    ++turns;
+                } else if (e.opcode == omgp::OP_GET_EVENT) {
+                    events.push_back(e.superframe);
+                } else if (e.opcode == omgp::OP_SET_PARAM) {
+                    writes.push_back(e.superframe);
+                }
+            }
+            return rig.transcript().last_superframe() >= to;
+        },
+        6u * kUnreachableTurnSuperframes + 2u);
+    CHECK(turns >= 5u);
+    CHECK(turns <= 6u);
+    const auto widest = [&](const std::vector<uint32_t>& at) {
+        uint32_t gap = 0, last = from;
+        for (const uint32_t sf : at) {
+            gap = sf - last > gap ? sf - last : gap;
+            last = sf;
+        }
+        return to - last > gap ? to - last : gap;
+    };
+    CHECK(widest(events) <= 3u);
+    CHECK(widest(writes) <= 3u);
+}
+
+TEST_CASE("#1352: the turn comes round across a wrap of the superframe counter "
+          "[scheduler][us2]") {
+    Rig rig;
+    const OwnAccount o = bring_up_own_account(rig);
+    open_next_superframe(rig);
+    REQUIRE(rig.engine().set_param(o.down, 1, 0, 1) == CoreStatus::Ok);
+    Bk::turn_wait(rig.engine()) = 0;
+    Bk::superframe(rig.engine()) = UINT32_MAX - kUnreachableTurnSuperframes / 2u;
+    const size_t from = rig.transcript().lines.size();
+    uint32_t last = Bk::superframe(rig.engine());
+    unsigned opened = 0;
+    size_t served_at = 0; // how many superframes had opened when the held write went out
+    while (opened < kUnreachableTurnSuperframes + 2u && served_at == 0u) {
+        while (Bk::param_queued(rig.engine()) < 3u) {
+            REQUIRE(rig.engine().set_param(o.up, 2, 0, 2) == CoreStatus::Ok);
+        }
+        rig.step(byte_us());
+        if (Bk::superframe(rig.engine()) != last) {
+            last = Bk::superframe(rig.engine());
+            ++opened;
+        }
+        if (rig.transcript().lines.size() > from &&
+            rig.transcript().lines.back().node_id == o.down) {
+            served_at = opened;
+        }
+    }
+    CHECK(served_at == kUnreachableTurnSuperframes);
+    CHECK(Bk::superframe(rig.engine()) < kUnreachableTurnSuperframes); // it did wrap
 }
 
 TEST_CASE("#1352/CLAUDE.md rule 7: whether a demand target is unreachable has an answer for every "

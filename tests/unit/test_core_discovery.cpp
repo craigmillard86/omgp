@@ -138,6 +138,9 @@ struct CoreEngineTestSeam {
     // case can pin a field a rig-level run only reaches by coincidence (a stored value that every
     // downstream read happens to tolerate). Test-only for the same reason the seam above is: this
     // type is defined by this binary alone, so no other build carries any of it.
+    static uint8_t& turn_wait(CoreEngine& engine) { // #1352
+        return engine.turn_wait_;
+    }
     static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
         return engine.nodes_[CoreEngine::node_index(node_id)];
     }
@@ -3474,6 +3477,45 @@ TEST_CASE("issue_demand: a chunk HELD for an unreachable target does not withhol
 
         CHECK(Bk::tx_node(engine) == down);
         CHECK(Bk::read_desc_outstanding(engine));
+    }
+}
+
+TEST_CASE("issue_demand: a turn goes to the unreachable module's own demand, the interrupted read "
+          "the recovery sweep serves included, and to nobody else's [discovery][mutation]") {
+    // #1352, maintainer ruling 2026-12-27. `down` unreachable on its own account, `up` owed an
+    // IDENTIFY that would otherwise take every superframe's slot.
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    const uint8_t down = omgp::ADDR_module_min;
+    const uint8_t up = static_cast<uint8_t>(omgp::ADDR_module_min + 1u);
+    reading(engine, down, 0x05, 100, 0x1111).received = 7;
+    Bk::node(engine, down).suspect_or_worse = true;
+    undiscovered(engine, up);
+    Bk::turn_wait(engine) = omgp::core::kUnreachableTurnSuperframes;
+
+    SECTION("an interrupted read with nothing queued is resumed") {
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == down);
+        CHECK(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::turn_wait(engine) == 0u);
+    }
+    SECTION("and so is one whose last chunk made no progress, which a failed turn leaves") {
+        Bk::node(engine, down).desc_stalled_superframe = 5;
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == down);
+        CHECK(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::turn_wait(engine) == 0u);
+    }
+    SECTION("CONTROL: before the turn is due, the reachable module's IDENTIFY goes out") {
+        Bk::turn_wait(engine) = omgp::core::kUnreachableTurnSuperframes - 1u;
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == up);
+    }
+    SECTION("with nothing owed to it, the slot is the reachable module's and the turn stays due") {
+        Bk::node(engine, down).discovery = DiscoveryState::Discovered;
+        REQUIRE(Bk::issue_demand(engine, kT0));
+        CHECK(Bk::tx_node(engine) == up);
+        CHECK(Bk::turn_wait(engine) == omgp::core::kUnreachableTurnSuperframes);
     }
 }
 

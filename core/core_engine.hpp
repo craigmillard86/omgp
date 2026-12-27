@@ -56,6 +56,12 @@
 namespace omgp {
 namespace core {
 
+// trunk §7's SUSPECT cadence ("polled once per 10 superframes"), as a COUNT of superframes: how
+// many a module unreachable on its own account waits between turns of its held demand (#1352,
+// maintainer ruling 2026-12-27). Derived from link/'s own symbol for that cadence, never restated.
+constexpr uint8_t kUnreachableTurnSuperframes =
+    static_cast<uint8_t>(link::kSuspectPollPeriod_us / TRUNK_T_poll_us);
+
 // One line of the operation transcript (tasks.md T023): the superframe this request belonged
 // to, and the request itself as it went to link::Master::begin — the L3 opcode (protocol-l3
 // §3.1), the trunk address the frame was addressed to (trunk §5: a backplane, always, since
@@ -985,6 +991,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // open_superframe(): issue_demand() clears it the moment that pass returns, so it is never
     // read outside the pass that set it.
     bool unreachable_fallback_pass_ = false;
+    // Superframes opened since held demand last had a turn, while a module was unreachable on its
+    // own account; holds at kUnreachableTurnSuperframes, where the turn is due (#1352).
+    uint8_t turn_wait_ = 0;
     // The head of the descriptor-chunk queue, popped but not yet admitted by the budget: held
     // HERE rather than pushed back so FR-005's carry-over keeps its FIFO position (a push would
     // send it to the back, behind items queued after it).
