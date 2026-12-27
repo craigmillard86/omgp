@@ -514,15 +514,22 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         // whose detail is over-long, IS an answer and is not this (rule 7; red team round 2 on
         // #1228) — see account_busy().
         Undecodable,
-        // The Undecodable answer that completed a run of TRUNK_suspect_after_failures of them from
-        // this node with no readable answer between: ONE failed transaction (trunk §7 "Undecodable
-        // answers", amended 2026-12-22, #1240).
+        // The Undecodable answer that completed a run of TRUNK_suspect_after_failures answers from
+        // this node out of which no answer could be read, with no valid answer between: ONE failed
+        // transaction (trunk §7 "Undecodable answers", amended 2026-12-22, #1240).
         UndecodableRun,
         // A message that DECODES but that protocol-l3 §3.1 does not let the host read as an answer
-        // (reads_as_answer(), #1367). No "valid response" either, so it resets nothing and is
-        // scored as neither. Its own value because trunk §7's undecodable run counts only answers
-        // "from which no L3 message can be read", and one can be read from this.
+        // (reads_as_answer(), #1367). No "valid response" either, so it resets no busy count and
+        // ends no back-off; nor is it, by itself, a failed transaction. Its own value, and not
+        // Undecodable, because an L3 message CAN be read from these bytes — §7's class is
+        // "answers from which no L3 message can be read" — but it shares §7's run: no answer was
+        // read out of either, and two counters could be alternated (red team BLOCKING-02/03 on
+        // PR #1538; extension recorded in docs/OPEN-QUESTIONS.md 2026-12-27, #1367).
         NotAnAnswer,
+        // The one that completed a run of TRUNK_suspect_after_failures answers from which no
+        // answer was read — of either class, in any order — with no valid answer between: ONE
+        // failed transaction (trunk §7, as UndecodableRun).
+        NotAnAnswerRun,
         Untracked,
         WithinBudget,
         Exhausted,

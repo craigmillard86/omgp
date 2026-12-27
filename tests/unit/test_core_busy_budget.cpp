@@ -136,6 +136,10 @@ struct CoreEngineTestSeam {
             return "Undecodable";
         case CoreEngine::BusyVerdict::UndecodableRun:
             return "UndecodableRun";
+        case CoreEngine::BusyVerdict::NotAnAnswer:
+            return "NotAnAnswer";
+        case CoreEngine::BusyVerdict::NotAnAnswerRun:
+            return "NotAnAnswerRun";
         default:
             return "another verdict";
         }
@@ -1804,8 +1808,15 @@ TEST_CASE("#1240 (trunk §7, amended 2026-12-22): through the real scheduler and
 // protocol-l3 §3.1 "Response and error flags" (amended 2026-12-22, ruling item 11): "a message with
 // bit1 set and bit0 clear is not a response and is not read as an answer", and "a response that
 // carries the request's own opcode with bit1 set is malformed". Neither is a "valid response", on
-// which trunk §7 keys every recovery, so neither resets the busy budget nor scores the node.
-// Until #1367 any decodable message did both.
+// which trunk §7 keys every recovery, so neither resets the busy budget nor scores the node a
+// success. Until #1367 any decodable message did both.
+//
+// What the host learns from one is what it learns from bytes it cannot read: nothing. So it is
+// counted in the same bound — trunk §7 "Undecodable answers" (amended 2026-12-22, #1240):
+// TRUNK_suspect_after_failures of them in a row are ONE failed transaction, and any valid answer
+// restarts the run. ONE run for both classes, so alternating the two shapes is bounded too (red
+// team BLOCKING-02/03 on PR #1538; before that nothing at all bounded a node sending only these,
+// and an ERR_BUSY with bit0 clear lost the bound it had before #1367).
 //
 // Every shape below is paired with its CONTROL: the identical bytes with the flags a conforming
 // answer carries, which must keep the outcome they always had. Without it a case here would be
@@ -1882,8 +1893,12 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an a
             }
             const omgp::core::BusyState before = bp_busy(b.rig);
             REQUIRE(before.backoff == (busies >= kBudget));
+            // Everything the budget is made of is untouched; the ONE field that moves is §7's run
+            // of answers the host cannot read as answers, which this message joins (#1538).
+            omgp::core::BusyState after = before;
+            after.undecodable_run = static_cast<uint8_t>(before.undecodable_run + 1u);
             poll(b.rig, n.msg, t++);
-            CHECK(same_busy_state(bp_busy(b.rig), before));
+            CHECK(same_busy_state(bp_busy(b.rig), after));
             CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 0u);
 
             poll(b.rig, n.control, t++);
@@ -1989,21 +2004,36 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an a
     }
 }
 
-TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an answer charges the "
-          "health tracker neither way — no failure of its own, and none it wipes") {
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): one such message is no failed transaction of "
+          "its own and wipes none, and a RUN of them is exactly one, not one per message") {
     for (const NonAnswer& n : non_answers(kBp)) {
         CAPTURE(n.what);
+        // An INCOMPLETE run charges nothing and wipes nothing the tracker already held.
         for (uint32_t held = 0; held < kRun; ++held) {
             CAPTURE(held);
+            for (uint32_t messages = 0; messages + 1u < kRun; ++messages) {
+                CAPTURE(messages);
+                BusyRig b;
+                uint64_t t = b.t0;
+                for (uint32_t i = 0; i < held; ++i) {
+                    poll_times_out(b.rig, t++);
+                }
+                for (uint32_t i = 0; i < messages; ++i) {
+                    poll(b.rig, n.msg, t++);
+                }
+                CHECK(failures_held(b.rig, t) == held);
+            }
+        }
+        // trunk §7 (#1240), the class this one joins (#1538): one charge per completed run, so a
+        // node answering nothing else fails once per run and not once per answer.
+        for (uint32_t messages = 0; messages < kAnswersToSuspect; ++messages) {
+            CAPTURE(messages);
             BusyRig b;
             uint64_t t = b.t0;
-            for (uint32_t i = 0; i < held; ++i) {
-                poll_times_out(b.rig, t++);
-            }
-            for (uint32_t i = 0; i < kAnswersToSuspect; ++i) {
+            for (uint32_t i = 0; i < messages; ++i) {
                 poll(b.rig, n.msg, t++);
             }
-            CHECK(failures_held(b.rig, t) == held);
+            CHECK(failures_held(b.rig, t) == messages / kRun);
         }
         BusyRig b; // CONTROL: the conforming twin does wipe them
         uint64_t t = b.t0;
@@ -2052,32 +2082,92 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): one BRIDGED for a module c
     }
 }
 
-TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): its verdict is neither trunk §7's undecodable "
-          "one nor a valid answer's, and it neither advances nor restarts an undecodable run") {
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): its verdict is its own, not trunk §7's "
+          "undecodable one and not a valid answer's, and it advances §7's run to the charge") {
     for (const NonAnswer& n : non_answers(kBp)) {
         CAPTURE(n.what);
         BusyRig b;
         uint64_t t = b.t0;
-        // Enough of them to have completed a run had they been counted in one.
         for (uint32_t i = 0; i < kRun; ++i) {
             const std::string v =
                 Bk::verdict(b.rig.engine(), kBp, omgp::OP_GET_STATUS, n.msg.bytes, n.msg.len, t++);
+            // Its OWN verdict: the two classes stay apart in what the host read (one message, no
+            // answer) even though they share §7's counter.
             CHECK(v != "Undecodable");
             CHECK(v != "UndecodableRun");
             CHECK(v != "NotBusy");
-            CHECK(bp_busy(b.rig).undecodable_run == 0u);
+            CHECK(v == (i + 1u < kRun ? "NotAnAnswer" : "NotAnAnswerRun"));
+            CHECK(bp_busy(b.rig).undecodable_run == (i + 1u < kRun ? i + 1u : 0u));
         }
-        // §7: "with no readable answer between them". This is no answer, so it does not end a run.
+        // §7: "with no readable answer between them". This is no answer, so it does not end a run —
+        // it COMPLETES one, so the two shapes cannot be alternated to escape the bound (red team
+        // BLOCKING-03 on PR #1538).
         for (uint32_t i = 0; i + 1u < kRun; ++i) {
             poll(b.rig, undecodable_from(kBp), t++);
         }
+        REQUIRE(bp_busy(b.rig).undecodable_run == kRun - 1u);
         poll(b.rig, n.msg, t++);
-        CHECK(bp_busy(b.rig).undecodable_run == kRun - 1u);
+        CHECK(bp_busy(b.rig).undecodable_run == 0u); // the run completed on it
+        // A valid answer, by contrast, restarts it from zero without charging anything.
+        for (uint32_t i = 0; i + 1u < kRun; ++i) {
+            poll(b.rig, n.msg, t++);
+        }
+        REQUIRE(bp_busy(b.rig).undecodable_run == kRun - 1u);
         poll(b.rig, n.control, t++);
         CHECK(bp_busy(b.rig).undecodable_run == 0u);
         CHECK(std::string(Bk::verdict(b.rig.engine(), kBp, omgp::OP_GET_STATUS, n.control.bytes,
                                       n.control.len, t++)) == "NotBusy");
     }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11; red team BLOCKING-01/02 on PR #1538): a node "
+          "answering nothing but messages that are not answers reaches SUSPECT on its 9th and "
+          "OFFLINE after the dwell, an ERR_BUSY with bit0 clear included") {
+    std::vector<NonAnswer> shapes = non_answers(kBp);
+    // The one shape that was bounded BEFORE #1367 — it was counted against the busy budget — and
+    // so the one whose bound this change must not lose.
+    shapes.push_back({"an ERR_BUSY with bit1 only", with_flags(busy_from(kBp), kErr),
+                      with_flags(busy_from(kBp), kBoth)});
+    for (const NonAnswer& n : shapes) {
+        CAPTURE(n.what);
+        BusyRig b;
+        uint64_t t = b.t0;
+        for (uint32_t i = 0; i + 1u < kAnswersToSuspect; ++i) {
+            poll(b.rig, n.msg, t++);
+        }
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+        CHECK(b.reports(LifecycleKind::BackplaneSuspect) == 0u);
+        poll(b.rig, n.msg, t++);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+        CHECK(b.reports(LifecycleKind::BackplaneSuspect) == 1u);
+        // Not a busy answer, whatever its body says: no back-off is entered or reported for it.
+        CHECK_FALSE(bp_busy(b.rig).backoff);
+        CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 0u);
+        // trunk §7 "Node dead": none of these is a valid response, so the dwell runs out.
+        const uint64_t offline_at = (t - 1u) + kOfflineAfterUs;
+        for (uint32_t i = 0; i < kAnswersToSuspect; ++i) {
+            poll(b.rig, n.msg, t++);
+        }
+        Bk::health(b.rig.engine()).tick(offline_at - 1u);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+        Bk::health(b.rig.engine()).tick(offline_at);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
+        // CONTROL: its conforming twin recovers it at once.
+        poll(b.rig, n.control, offline_at + 100u);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1; trunk §7, #1240; red team BLOCKING-03 on PR #1538): "
+          "alternating an undecodable answer with one that is not an answer is bounded — one run "
+          "counts both") {
+    const Msg not_an_answer = with_flags(internal_error_from(kBp), kErr);
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < kAnswersToSuspect; ++i) {
+        poll(b.rig, (i % 2u) == 0u ? undecodable_from(kBp) : not_an_answer, t++);
+    }
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
 }
 
 TEST_CASE("#1367 CONTROL (trunk §7, #1240): an OP_ERROR with no body stays UNDECODABLE whatever "
