@@ -9997,8 +9997,8 @@ a node with no demand item has no priority to lose, but the application sees a `
 `DemotionCleared`. **Recommendation:** no aging rule; rule it with that entry, whose option (a)
 covers it. An aging horizon would be one more undefined constant.
 
-**Ruling:** human, 2026-12-27, on the question above: no aging rule ("Maintainer rulings on five design
-choices", item 5). **Amends:** none by itself; the R-11 and
+**Ruling:** PENDING in this entry, which records the question only. The answer is on record in the
+2026-12-27 "Maintainer rulings on five design choices" entry, item 5: no aging rule. **Amends:** none by itself; the R-11 and
 `data-model.md` §9 clear clauses are amended in this entry's PR under item 3. **Supersedes:**
 Question 1 of the 2026-12-26 "#1322: the demotion window's numbers" entry, as decided by item 3.
 **Related:** #1520, #1322, #699, PR #1519 (the ruling's record), PR #1514, item 3 of the 2026-12-26
