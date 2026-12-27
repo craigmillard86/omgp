@@ -90,6 +90,7 @@ using omgp::core::CoreStatus;
 using omgp::core::DiscoveryState;
 using omgp::core::kEventFaultHoldUs;
 using omgp::core::kEventRunFaultThreshold;
+using omgp::core::kLifecycleReserveSlots;
 using omgp::core::kMaxEventDetailBytes;
 using omgp::core::LifecycleEvent;
 using omgp::core::LifecycleKind;
@@ -2366,6 +2367,86 @@ TEST_CASE("FR-016/FR-021: a delivered detail is copied exactly len bytes into th
         CHECK(Bk::arena_byte(b.engine(), 0, 0) == 0);
         CHECK(Bk::arena_next(b.engine()) == 0);
     }
+}
+
+// =================================================================================================
+// #1348: the lifecycle ring's reserve, on the path that floods it (data-model.md §8a as amended by
+// the maintainer ruling of 2026-12-22). tests/unit/test_core_callback_queue.cpp owns the rule
+// itself; these two cases own what the event drain does with it.
+// =================================================================================================
+
+TEST_CASE("#1348: a ModuleEvent the reserve refuses copies no bytes into the detail arena and does "
+          "not advance the cursor [events][us4][reserve]") {
+    constexpr size_t kOpenCap = omgp::LIMIT_max_nodes - kLifecycleReserveSlots;
+    Bare b;
+    b.module(0x20, kBp);
+    Bk::set_tx(b.engine(), kBp, 0x20);
+    // Real GET_EVENT answers, each with a detail byte of its own, until the ring takes no more.
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        Msg m;
+        event_msg(m, 0x20, 0, {static_cast<uint8_t>(i + 1u)});
+        Bk::on_event_drain(b.engine(), m.ev, 0);
+    }
+    REQUIRE(b.engine().dropped_deliveries() == 0u);
+    REQUIRE(Bk::arena_next(b.engine()) == kOpenCap);
+
+    // The ring still has the reserve's slots free, so a test for a FULL ring would copy this one.
+    Msg refused;
+    event_msg(refused, 0x20, 0, {0xA5, 0xA6});
+    Bk::on_event_drain(b.engine(), refused.ev, 0);
+    CHECK(b.engine().dropped_deliveries() == 1u);
+    CHECK(Bk::arena_next(b.engine()) == kOpenCap);
+    CHECK(Bk::arena_byte(b.engine(), kOpenCap, 0) == 0);
+    CHECK(Bk::arena_byte(b.engine(), kOpenCap, 1) == 0);
+
+    // Every accepted event still carries its own bytes, in order.
+    b.engine().drain_callbacks();
+    REQUIRE(b.recorder().deliveries.size() == kOpenCap);
+    for (size_t i = 0; i < kOpenCap; ++i) {
+        INFO("delivery " << i);
+        REQUIRE(b.recorder().deliveries[i].detail_len == 1u);
+        REQUIRE(b.recorder().deliveries[i].detail[0] == static_cast<uint8_t>(i + 1u));
+    }
+}
+
+TEST_CASE("#1348: an application that never drains a chatty module is still told a second "
+          "backplane and its module went away [events][us4][us5][reserve]") {
+    // The finding, end to end: every event comes from a scripted GET_EVENT answer and every notice
+    // from the link layer's own health tracking. Without the reserve the ring is full of module
+    // events when quiet_bp goes silent, so its BackplaneSuspect and BackplaneOffline are refused
+    // and lost, and its module's notices are not among what the first drain delivers.
+    const L3Step silence = L3Step::of(SilenceStep{}); // outlives the MockL3Node that points at it
+    Rig rig;
+    const uint8_t chatty_bp = omgp::ADDR_backplane_min;
+    const uint8_t quiet_bp = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    const uint8_t chatty = rig.bring_up(chatty_bp);
+    const uint8_t quiet = rig.bring_up(quiet_bp);
+    rig.engine().drain_callbacks();
+    rig.recorder().deliveries.clear();
+    REQUIRE(rig.engine().dropped_deliveries() == 0u);
+
+    rig.set_drain_each_step(false);
+    // MockL3Node holds kEventQueueCapacity events, so the backlog is topped up as it is drained.
+    const std::vector<ScriptedEvent> flood = flood_script(false);
+    for (uint32_t i = 0; rig.engine().dropped_deliveries() == 0u; ++i) {
+        REQUIRE(i < 200u);
+        rig.arm(chatty_bp, 0xFFu, flood);
+        rig.run_superframes(8u);
+    }
+    // The module events alone did this: FR-026's flood fault has not been reached.
+    REQUIRE_FALSE(Bk::node(rig.engine(), chatty).event_faulted);
+
+    rig.node().set_script(quiet_bp, &silence, 1);
+    rig.run_until([&] { return Bk::node(rig.engine(), quiet).offline; }, 1200u);
+    rig.run_superframes(2u);
+    REQUIRE(rig.recorder().deliveries.empty()); // still not one drain since the flood began
+
+    rig.engine().drain_callbacks();
+    CHECK(rig.recorder().count_for(LifecycleKind::ModuleEvent, chatty) > 0u);
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, quiet_bp) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneOffline, quiet_bp) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, quiet) == 1u);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, quiet) == 1u);
 }
 
 TEST_CASE("FR-015/FR-025: remaining_count above zero re-queues the node, zero does not "

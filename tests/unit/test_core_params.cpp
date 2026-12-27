@@ -511,21 +511,26 @@ void bring_up_quiet_with_spare(Rig& rig) {
     rig.recorder().clear();
 }
 
-// Fills the parameter ring with Sets for slot `slot`'s module, empties that slot under them
-// (FR-010) and runs the resulting drop burst to a standstill with NO application drain — the
-// real path's own timing, for the reason the `WHOLE RING` case states. Leaves the shared §8a
-// lifecycle ring FULL (the departure's own NodeRemoved plus every report that fitted) and one
-// item carried over in the parameter ring with nowhere to report. Returns what is still queued,
-// which every caller asserts is exactly one.
+// How many Sets strand_a_ring_of_sets() queues: as many as the §8a lifecycle ring has slots for a
+// ParamSetFailed. The ring keeps its last kLifecycleReserveSlots for presence and health notices
+// (#1348), so this is that much short of its capacity.
+constexpr size_t kStrandedSets = omgp::LIMIT_max_nodes - omgp::core::kLifecycleReserveSlots;
+
+// Queues kStrandedSets Sets for slot `slot`'s module, empties that slot under them (FR-010) and
+// runs the resulting drop burst to a standstill with NO application drain — the real path's own
+// timing, for the reason the `WHOLE RING` case states. Leaves the shared §8a lifecycle ring with no
+// room for another ParamSetFailed (the departure's own NodeRemoved plus every report that fitted)
+// and one item carried over in the parameter ring with nowhere to report. Returns what is still
+// queued, which every caller asserts is exactly one.
 size_t strand_a_ring_of_sets(Rig& rig, uint8_t slot) {
     CoreEngine& engine = rig.engine();
     const uint8_t target = rig.a_discovered_node();
     rig.arm_params(ParamStep{true, 0, 0}); // the module WOULD answer, were it there
-    for (size_t i = 0; i < kParamCapacity; ++i) {
+    for (size_t i = 0; i < kStrandedSets; ++i) {
         REQUIRE(engine.set_param(target, static_cast<uint8_t>(i & 0x7Fu), 0, 100) ==
                 CoreStatus::Ok);
     }
-    REQUIRE(Bk::param_queued(engine) == kParamCapacity);
+    REQUIRE(Bk::param_queued(engine) == kStrandedSets);
 
     rig.unplug_slot(slot);
     REQUIRE(engine.discovery_state(target) != DiscoveryState::Discovered);
@@ -1462,7 +1467,7 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     bring_up_quiet_with_spare(rig);
     CoreEngine& engine = rig.engine();
     const uint8_t departed = rig.a_discovered_node();
-    REQUIRE(strand_a_ring_of_sets(rig, 0) == 1u); // one item parked, the shared ring full
+    REQUIRE(strand_a_ring_of_sets(rig, 0) == 1u); // one item parked, no room for its report
     const size_t discovered_before = rig.discovered_count();
 
     // A module appears in the spare slot, and the application has still not drained — so the
@@ -1481,12 +1486,14 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     // report; with ParamOpItem::retired not consulted, this is the assertion that fails.
     CHECK(engine.discovery_state(departed) == DiscoveryState::Discovered); // the id was REUSED
     CHECK(Bk::param_queued(engine) == 1u);
-    // dropped_deliveries() is NOT asserted zero here and the reason is worth stating: the
-    // discovery this case forced has its own NodeDiscovered event, and the application has still
-    // not drained, so §8a refuses and counts THAT — correctly, and it is a health-stream loss,
-    // not a parameter one. The counter cannot tell the two apart (which is its own follow-up),
-    // so the oracle for the parameter stream is suppressed_param_reports() below — every report
-    // here names a re-assigned id, so the count DELIVERED is zero by design (#1355).
+    // The discovery this case forced has its own presence event, and the application has still not
+    // drained. There is no room left for a ParamSetFailed, but the slots §8a reserves are still
+    // free, so the presence event is queued and nothing at all has been counted away (#1348; before
+    // the reserve it was refused, and this case could not assert zero).
+    CHECK(engine.dropped_deliveries() == 0u);
+    CHECK(Bk::lifecycle_pending(engine, LifecycleKind::NodeRediscovered) == 1u);
+    // The oracle for the parameter stream is suppressed_param_reports() below: every report here
+    // names a re-assigned id, so the count DELIVERED is zero by design (#1355).
 
     // And it is still reportable once the application drains: parked, never lost.
     for (uint64_t i = 0; i < 4000u && Bk::param_queued(engine) != 0u; ++i) {
@@ -1500,7 +1507,7 @@ TEST_CASE("User Story 1 AS3: an unreportable dropped operation does not stop the
     // now held by the module in slot 4. None is delivered against that module; each is suppressed
     // and counted instead, never silently dropped.
     CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
-    CHECK(engine.suppressed_param_reports() == kParamCapacity);
+    CHECK(engine.suppressed_param_reports() == kStrandedSets); // every one of them
 }
 
 TEST_CASE("FR-005: a queued operation for a HEALTHY node is issued while an unreportable drop is "

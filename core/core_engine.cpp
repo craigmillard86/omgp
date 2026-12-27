@@ -2688,7 +2688,9 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
         // poll() (link/master.hpp:16-23) and this delivery is drained arbitrarily later (FR-021).
         const bool copyable = resp.detail.data != nullptr && resp.detail.len > 0 &&
                               resp.detail.len <= kMaxEventDetailBytes;
-        if (copyable && !pending_lifecycle_.full()) {
+        // The same test the enqueue below applies, so bytes are never written for a delivery the
+        // ring then refuses (#1348).
+        if (copyable && lifecycle_admissible(lifecycle.kind)) {
             uint8_t* slot = event_detail_[event_detail_next_];
             for (uint8_t i = 0; i < resp.detail.len; ++i) {
                 slot[i] = resp.detail.data[i];
@@ -3334,7 +3336,9 @@ bool CoreEngine::report_param_dropped(const ParamOpItem& item) {
         // mutant-ok(equivalent, cxx_replace_scalar_call): every field reads as the real call's.
         return enqueue_param_result(item.request_id, param_failure(kParamFailureNoErrorCode));
     }
-    if (pending_lifecycle_.full()) {
+    // Room for THIS kind, not any room: §8a's reserve refuses a ParamSetFailed before the ring is
+    // full (#1348), and testing full() here would count away a report the caller can carry over.
+    if (!lifecycle_admissible(LifecycleKind::ParamSetFailed)) {
         return false;
     }
     LifecycleEvent ev{};
@@ -3518,8 +3522,9 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
                 // slot is still reconsidered every sweep; only the NOTICE is deduplicated.
                 //
                 // The bit records "the application has been TOLD", so it is set only when the
-                // enqueue succeeded. §8a's ring is drop-newest and holds LIMIT_max_nodes items,
-                // so a rig with more unassignable slots than that has notices REFUSED on a sweep;
+                // enqueue succeeded. §8a's ring is drop-newest and holds at most LIMIT_max_nodes -
+                // kLifecycleReserveSlots of a kind that is not reserved, which this one is not, so
+                // a rig with more unassignable slots than that has notices REFUSED on a sweep;
                 // setting the bit regardless would make those slots silent for ever, even while
                 // the shortage stands and the application drains every superframe. A refused
                 // notice is therefore re-offered by the next sweep that still observes the
@@ -3605,15 +3610,25 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
     }
 }
 
+bool CoreEngine::lifecycle_admissible(LifecycleKind kind) const {
+    // data-model.md §8a (#1348): occupancy and kind, nothing else. `<` and not a test for equality,
+    // because reserved notices can already have carried the ring past the open kinds' limit.
+    const size_t limit = reserved_lifecycle_kind(kind)
+                             ? pending_lifecycle_.capacity()
+                             : pending_lifecycle_.capacity() - kLifecycleReserveSlots;
+    return pending_lifecycle_.size() < limit;
+}
+
 bool CoreEngine::enqueue_lifecycle(const LifecycleEvent& ev) {
-    // data-model.md §8a: drop-NEWEST and count. Ring<T, N>::push() already refuses rather than
-    // evicting (core/core_types.hpp); the counting is this engine's, per §8a.
-    if (!pending_lifecycle_.push(ev)) {
+    // data-model.md §8a: drop-NEWEST and count. The refusal is this engine's rather than the
+    // container's, because which slots a kind may use is delivery policy (#1348).
+    if (!lifecycle_admissible(ev.kind)) {
         ++dropped_deliveries_;
         ++dropped_lifecycle_deliveries_; // #1061: the lifecycle stream's share of the total
         return false;
     }
-    return true;
+    // Cannot refuse: an admissible kind has found size() below a limit no greater than capacity().
+    return pending_lifecycle_.push(ev);
 }
 
 // --- parameters (spec FR-023/FR-024, R-10) -------------------------------------------------------
@@ -4466,7 +4481,7 @@ bool CoreEngine::offer_node_health(const LifecycleEvent& ev) {
     // dropped_lifecycle_deliveries() for the class and the reasoning; the two `... CANCELLED by
     // ...` cases in test_core_lifecycle.cpp pin it, docs/OPEN-QUESTIONS.md 2026-12-22 records it
     // as a ruling a maintainer may overturn).
-    if (pending_lifecycle_.full()) {
+    if (!lifecycle_admissible(ev.kind)) {
         return false;
     }
     return enqueue_lifecycle(ev); // there is room, so this cannot refuse and counts nothing

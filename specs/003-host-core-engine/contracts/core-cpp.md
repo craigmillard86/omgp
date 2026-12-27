@@ -118,7 +118,10 @@ class CoreEngine {
     Ring<ParamOpItem, LIMIT_max_nodes> param_queue_;
 
     // Pending-delivery rings (data-model.md §8a, R-04 correction): run_superframe() enqueues,
-    // drain_callbacks() is the only reader.
+    // drain_callbacks() is the only reader. Amended 2026-12-26 (#1348, maintainer ruling
+    // 2026-12-22): the last kLifecycleReserveSlots slots of pending_lifecycle_ accept only
+    // presence, health and event-fault notices (reserved_lifecycle_kind()); any other kind is
+    // refused, and counted, as if the ring were full. pending_param_results_ has no reserve.
     Ring<LifecycleEvent, LIMIT_max_nodes> pending_lifecycle_;
     Ring<ParamResultDelivery, LIMIT_max_nodes> pending_param_results_;
     uint32_t dropped_deliveries_ = 0;

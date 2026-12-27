@@ -469,7 +469,11 @@ unit_sources_plain() {
 # test_core_events): total 12718014 over 36 binaries, floor total-5 = 12718009. Falsifier, demonstrated
 # there: at 12718015, one above the total, `./pipeline.sh unit` printed "executed check count (12718014)
 # below floor (12718015)".
-UNIT_TEST_FLOOR=12718009
+# Raised again 2026-12-27 by #1348 (the lifecycle ring's reserve cases), on the tree that merges main
+# at 806a333: total 17317618 over 36 binaries, floor total-5 = 17317613. Falsifier, demonstrated
+# there: at 17317619, one above the total, `./pipeline.sh unit` printed "executed check count
+# (17317618) below floor (17317619)".
+UNIT_TEST_FLOOR=17317613
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

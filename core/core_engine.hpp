@@ -203,10 +203,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // ADDR_backplane_min..ADDR_backplane_max names no record and reads false.
     bool backplane_enrolled(uint8_t addr) const;
 
-    // data-model.md §8a: how many deliveries have been REFUSED by a full pending ring since
-    // construction. §8a lists the counter as engine state with no reader; this accessor joins
-    // the read-only introspection group above so the drop-newest rule is observable at all
-    // (ruling recorded in PR for #685/#686). Never decreases; saturating behaviour past
+    // data-model.md §8a: how many deliveries have been REFUSED for want of room in their pending
+    // ring since construction. The lifecycle ring keeps its last kLifecycleReserveSlots slots for
+    // presence, health and event-fault notices (#1348), so any other kind is refused, and counted
+    // here, before that ring is full. §8a lists the counter as engine state with no reader; this
+    // accessor joins the read-only introspection group above so the drop-newest rule is observable
+    // at all (ruling recorded in PR for #685/#686). Never decreases; saturating behaviour past
     // UINT32_MAX is not modelled, and at one drop per superframe that is ~99 days of wrap-free
     // counting — stated, not enforced.
     uint32_t dropped_deliveries() const;
@@ -370,10 +372,19 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Shared admission check for both parameter calls: the node must be in use and Discovered.
     bool param_target_ready(uint8_t node_id) const;
 
-    // data-model.md §8a: the two enqueue points. Both are drop-NEWEST — a full ring refuses this
-    // item, leaves every queued item untouched, and counts the refusal in dropped_deliveries_
-    // and in that ring's own per-stream count (#1061), rather than evicting an older (possibly
-    // more urgent) notice or reordering the queue.
+    // data-model.md §8a (#1348, maintainer ruling 2026-12-22): whether the lifecycle ring has room
+    // for a notice of this kind. A reserved kind may use every slot; any other kind is refused once
+    // only the last kLifecycleReserveSlots are free. That a run of module events can never take
+    // those slots is proved by construction: enqueue_lifecycle() pushes only what this admits. It
+    // rests on enqueue_lifecycle() being core/'s only push onto that ring, which is true of the
+    // repo's current contents and not a language guarantee. Demonstrated by the `#1348: ...` cases.
+    // NOT claimed: that no health notice is ever lost. A burst of reserved notices still overflows.
+    bool lifecycle_admissible(LifecycleKind kind) const;
+    // data-model.md §8a: the two enqueue points. Both are drop-NEWEST — a ring with no room for
+    // this item refuses it, leaves every queued item untouched, and counts the refusal in
+    // dropped_deliveries_ and in that ring's own per-stream count (#1061), rather than evicting an
+    // older (possibly more urgent) notice or reordering the queue. "No room" is
+    // lifecycle_admissible() for the lifecycle ring and full() for the param-result one.
     // Return false = refused, nothing queued. Private: the application never enqueues; the
     // engine's own producers (T018/T020-T022/T027/T042) and T014's seam do.
     bool enqueue_lifecycle(const LifecycleEvent& ev);
@@ -794,11 +805,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // kParamFailureNoErrorCode: no node answered, so there is no L3 code to report. The Get arm
     // is also what returns the item's request id to R-10's pool, via its delivery.
     //
-    // Returns whether the report was TAKEN. False means the §8a ring it belongs on is full, and
-    // nothing was counted in dropped_deliveries_: a drop burst (one departure strands up to
-    // LIMIT_max_nodes items, all discarded inside one run_superframe() call) would otherwise aim
-    // more reports at a shared, LIMIT_max_nodes-deep ring than it can hold, and no application
-    // drain cadence could create room mid-burst. The caller carries the item over instead.
+    // Returns whether the report was TAKEN. False means the §8a ring it belongs on has no room for
+    // it (for a Set's, lifecycle_admissible(ParamSetFailed), which the reserve makes false before
+    // the ring is full), and nothing was counted in dropped_deliveries_: a drop burst (one
+    // departure strands up to LIMIT_max_nodes items, all discarded inside one run_superframe()
+    // call) would otherwise aim more reports at a shared, LIMIT_max_nodes-deep ring than it can
+    // hold, and no application drain cadence could create room mid-burst. The caller carries the
+    // item over instead.
     bool report_param_dropped(const ParamOpItem& item);
 
     // --- the descriptor cache (spec FR-008, R-12) -------------------------------------------
@@ -979,11 +992,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Sized to pending_lifecycle_'s own capacity and handed out round-robin, which is what makes
     // "no live pending event's bytes can be overwritten" true BY CONSTRUCTION rather than by a
     // rate argument: a slot is consumed only by an enqueue that SUCCEEDED, and the bytes are
-    // written only when the ring is not full. For the cursor to return to a slot still held by a
-    // pending event, LIMIT_max_nodes successful ModuleEvent enqueues must have happened since that
-    // event's own, and since the ring is FIFO and that event is still queued, every one of them is
-    // queued too — so the ring holds LIMIT_max_nodes events, is full, and the write does not
-    // happen. The refusal is counted in dropped_deliveries_ like any other (§8a).
+    // written only when lifecycle_admissible(ModuleEvent) says the enqueue will. For the cursor to
+    // return to a slot still held by a pending event, LIMIT_max_nodes ModuleEvents must have been
+    // accepted, that event's own included, and since the ring is FIFO and that event is still
+    // queued, every later one is queued too — so the ring holds LIMIT_max_nodes events. A
+    // ModuleEvent is admitted only below LIMIT_max_nodes - kLifecycleReserveSlots (§8a, #1348), so
+    // the write does not happen, and at least kLifecycleReserveSlots arena rows always separate the
+    // cursor from the oldest pending event's. The refusal is counted in dropped_deliveries_ like
+    // any other (§8a).
     uint8_t event_detail_[LIMIT_max_nodes][kMaxEventDetailBytes] = {};
     size_t event_detail_next_ = 0;
     // drain_callbacks() state, both of them flags rather than anything the application sets:
