@@ -79,6 +79,7 @@
 #include "trunk6_capacity.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -565,7 +566,7 @@ class Rig {
     uint8_t bring_up(uint8_t addr) {
         install(addr, 0, {});
         const size_t before = discovered_ids().size();
-        run_until([&] { return discovered_ids().size() == before + 1u; }, 200u);
+        run_until_discovered(before + 1u, 200u);
         const std::vector<uint8_t> ids = discovered_ids();
         REQUIRE(ids.size() == before + 1u);
         for (const uint8_t id : ids) {
@@ -684,6 +685,27 @@ class Rig {
                 FAIL("superframe " << limit << " passed before the condition held");
             }
         }
+    }
+
+    // As run_until(), for `n` modules Discovered. Counted only after a step that delivered
+    // something: a module becomes Discovered in the step that reports it (step() drains), and
+    // counting 112 ids after every byte cost more than the run itself.
+    void run_until_discovered(size_t n, uint32_t horizon) {
+        size_t seen = SIZE_MAX;
+        run_until(
+            [&] {
+                if (drain_each_step_ && recorder_.deliveries.size() == seen) {
+                    return false;
+                }
+                seen = recorder_.deliveries.size();
+                return discovered_ids().size() == n;
+            },
+            horizon);
+    }
+
+    // The script `addr` already has, from its first step again: a full event queue.
+    void reload(uint8_t addr) {
+        node_.set_script(addr, scripts_[addr].data(), scripts_[addr].size());
     }
 
     void run_superframes(uint32_t n) {
@@ -1796,7 +1818,7 @@ Refill event_behind_refill(uint8_t loopers) {
         rig.install_switchable(addr, slots, omgp::ERR_BUSY);
         left = static_cast<uint8_t>(left - slots);
     }
-    rig.run_until([&] { return rig.discovered_ids().size() == loopers + 1u; }, 6000u);
+    rig.run_until_discovered(loopers + 1u, 6000u);
     size_t seen[256] = {};
     size_t read = rig.recorder().deliveries.size();
     const auto retry = [&] {
@@ -1817,6 +1839,9 @@ Refill event_behind_refill(uint8_t loopers) {
     }
     rig.run_until(
         [&] {
+            if (read == rig.recorder().deliveries.size()) {
+                return false; // nothing below can have changed
+            }
             retry();
             for (const uint8_t id : loop) {
                 if (seen[id] < 2u) {
@@ -1831,6 +1856,9 @@ Refill event_behind_refill(uint8_t loopers) {
     rig.arm(kEventBp, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0u, {0xE1u})});
     rig.run_until(
         [&] {
+            if (read == rig.recorder().deliveries.size()) {
+                return false;
+            }
             retry();
             return rig.recorder().events_of(event_node).size() == 1u;
         },
@@ -1913,7 +1941,7 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
         rig.install_populated(addr, n, 0u);
         left = static_cast<uint8_t>(left - n);
     }
-    rig.run_until([&] { return rig.discovered_ids().size() == kOthers + 1u; }, 6000u);
+    rig.run_until_discovered(kOthers + 1u, 6000u);
     const uint8_t refused = rig.id_behind(kEventBp);
     std::vector<ScriptedEvent> evs;
     for (size_t i = 0; detail > 0u && i < MockL3Node::kEventQueueCapacity; ++i) {
@@ -1922,21 +1950,27 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
     // MockL3Node holds eight events for an address: refilled every superframe, more than are
     // drained from one backplane in that time.
     const auto load = [&] {
-        for (size_t i = 0; i < bps.size(); ++i) {
-            rig.install_populated(bps[i], slots[i], 0u, evs);
-            rig.node().set_answer_delay(bps[i], delay_us);
+        for (const uint8_t bp : bps) {
+            rig.reload(bp);
+            rig.node().set_answer_delay(bp, delay_us);
         }
     };
+    for (size_t i = 0; i < bps.size(); ++i) {
+        rig.install_populated(bps[i], slots[i], 0u, evs);
+    }
     load();
     rig.run_superframes(20u); // the measured costs settle at what these answers take
     const size_t from = rig.transcript().lines.size();
     REQUIRE(rig.engine().select_channel(refused, 0u) == CoreStatus::Ok);
     rig.run_until(
         [&] { return rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, refused) == 1u; }, 20u);
-    for (const uint8_t id : rig.discovered_ids()) {
+    const std::vector<uint8_t> ids = rig.discovered_ids(); // no module leaves: checked at the end
+    for (const uint8_t id : ids) {
         Bk::queue_drain(rig.engine(), id);
     }
     REQUIRE(Bk::event_queued(rig.engine()) == kOthers + 1u);
+    size_t retries = 0; // SELECT_CHANNELs to `refused` after the first
+    size_t counted = rig.transcript().lines.size();
     bool asked = false;
     uint32_t sf = rig.transcript().last_superframe();
     size_t seen = 0;
@@ -1951,7 +1985,7 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
                 rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, refused) == 1u) {
                 REQUIRE(rig.engine().select_channel(refused, 0u) == CoreStatus::Ok);
                 asked = true;
-                for (const uint8_t id : rig.discovered_ids()) {
+                for (const uint8_t id : ids) {
                     if (switches && id != refused) {
                         REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
                     }
@@ -1964,14 +1998,19 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
             // Later events, without end: each of the others has another as soon as it is drained.
             // Not the refused module: with slow answers the others are all demoted (FR-028), so its
             // own later event would go ahead of theirs and end the wait early.
-            for (const uint8_t id : rig.discovered_ids()) {
+            for (const uint8_t id : ids) {
                 if (id != refused) {
                     Bk::queue_drain(rig.engine(), id);
                 }
             }
-            return rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, refused) == 2u;
+            for (; counted < seen; ++counted) {
+                const TranscriptEntry& e = rig.transcript().lines[counted].entry;
+                retries += e.opcode == omgp::OP_SELECT_CHANNEL && e.node_id == refused ? 1u : 0u;
+            }
+            return retries == 1u;
         },
         1000u);
+    REQUIRE(rig.discovered_ids() == ids);
     RetryWait out;
     const Line* first = nullptr;
     for (size_t i = from; i < rig.transcript().lines.size(); ++i) {
@@ -2542,14 +2581,71 @@ namespace {
 
 namespace l3 = omgp::l3;
 
+// A wire on which every request is answered at once by an empty frame with its own seq. For the
+// cases that discard each answer and only need the transaction over (Bare::finish_transaction()):
+// MockL3Node decodes the request and composes an L3 answer, which is most of such a case's time.
+class AckWire final : public omgp::link::ByteWire {
+  public:
+    explicit AckWire(omgp::Clock& clock) : clock_(clock) {}
+    uint64_t transmit(const uint8_t* bytes, size_t n, uint64_t now_us) override {
+        // trunk §4: FLAG, DST, SRC, CTRL. The addresses here and CTRL (seq << 4) need no stuffing.
+        answer_ = &answers()[bytes[3] >> 4];
+        sent_ = 0;
+        start_us_ = now_us + n * byte_us() + omgp::TRUNK_T_turn_min_us;
+        return now_us + n * byte_us();
+    }
+    bool receive(uint8_t& byte, uint64_t& start_us) override {
+        if (answer_ == nullptr || sent_ == answer_->len || start_us_ > clock_.now_us()) {
+            return false;
+        }
+        byte = answer_->bytes[sent_++];
+        start_us = start_us_;
+        start_us_ += byte_us();
+        return true;
+    }
+    uint32_t bit_rate() const override {
+        return omgp::TRUNK_bit_rate;
+    }
+    void set_bit_rate(uint32_t) override {}
+
+  private:
+    struct Answer {
+        uint8_t bytes[omgp::link::kMaxWire] = {};
+        size_t len = 0;
+    };
+    static const std::array<Answer, 16>& answers() { // one per seq, from the first backplane
+        static const std::array<Answer, 16> table = [] {
+            std::array<Answer, 16> t{};
+            for (size_t seq = 0; seq < t.size(); ++seq) {
+                omgp::link::FrameFields f{};
+                f.dst = omgp::ADDR_host;
+                f.src = omgp::ADDR_backplane_min;
+                f.response = true;
+                f.seq = static_cast<uint8_t>(seq);
+                REQUIRE(omgp::link::encode_frame(f, t[seq].bytes, sizeof t[seq].bytes,
+                                                 t[seq].len) == omgp::link::Status::Ok);
+            }
+            return t;
+        }();
+        return table;
+    }
+    omgp::Clock& clock_;
+    const Answer* answer_ = nullptr;
+    size_t sent_ = 0;
+    uint64_t start_us_ = 0;
+};
+
 // A bare engine: no scripts, no superframe run. Modules are placed straight into the node table.
 class Bare {
   public:
-    Bare() : node_(clock_) {
+    enum class Wire { Mock, Ack };
+    explicit Bare(Wire wire = Wire::Mock) : node_(clock_), ack_(clock_) {
+        omgp::link::ByteWire& w = wire == Wire::Mock ? static_cast<omgp::link::ByteWire&>(node_)
+                                                     : static_cast<omgp::link::ByteWire&>(ack_);
         callbacks_.ctx = &recorder_;
         callbacks_.on_lifecycle = &Recorder::on_lifecycle;
         callbacks_.on_param_result = &Recorder::on_param_result;
-        engine_ = std::make_unique<CoreEngine>(node_, clock_, omgp::ADDR_host, callbacks_);
+        engine_ = std::make_unique<CoreEngine>(w, clock_, omgp::ADDR_host, callbacks_);
     }
     CoreEngine& engine() {
         return *engine_;
@@ -2591,6 +2687,7 @@ class Bare {
     uint64_t now_us_ = 0;
     FakeClock clock_;
     MockL3Node node_;
+    AckWire ack_;
     Recorder recorder_;
     CoreCallbacks callbacks_{};
     std::unique_ptr<CoreEngine> engine_;
@@ -4118,7 +4215,7 @@ void check_every_retry_is_bounded(EventNode kind) {
                 const bool floor = (opt & 1u) != 0u;
                 const bool late = (opt & 2u) != 0u;  // events keep arriving
                 const bool tight = (opt & 4u) != 0u; // each phase follows one with no budget
-                Bare b;
+                Bare b(Bare::Wire::Ack);
                 CoreEngine& e = b.engine();
                 const auto demote = [&](uint8_t id, unsigned bit) {
                     b.module(id, kBp);
@@ -4142,13 +4239,17 @@ void check_every_retry_is_bounded(EventNode kind) {
                 first.busy.backoff = kind == EventNode::BackedOff;
                 first.busy.until_us = UINT64_MAX;
                 const auto arrive = [&] {
+                    const size_t events = Bk::event_queued(e);
+                    if (events == kEventNodes) {
+                        return; // one each: nothing to add
+                    }
+                    bool queued[kEventNodes] = {};
+                    for (size_t q = 0; q < events; ++q) {
+                        queued[Bk::queued_at(e, q) - kEvents] = true;
+                    }
                     for (size_t i = 0; i < kEventNodes; ++i) {
                         const uint8_t id = static_cast<uint8_t>(kEvents + i);
-                        bool queued = false;
-                        for (size_t q = 0; q < Bk::event_queued(e); ++q) {
-                            queued = queued || Bk::queued_at(e, q) == id;
-                        }
-                        Bk::node(e, id).event_drain_pending = queued;
+                        Bk::node(e, id).event_drain_pending = queued[i];
                         Bk::queue_drain(e, id);
                     }
                 };
