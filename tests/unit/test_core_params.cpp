@@ -2578,3 +2578,33 @@ TEST_CASE("#1356: accepted-path twin — answers naming the node that was asked 
     CHECK(r.value == 1234u);
     CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
 }
+
+TEST_CASE("#1356: a refused answer is no silence of the module's — the module is not reported "
+          "suspect for an answer its backplane misaddressed") {
+    // trunk §8's bracketing charges the module when its backplane answers for itself and gives
+    // NOTHING for the slot. Here it gives something, under the wrong id. `false` is the control.
+    const bool misaddressed = GENERATE(false, true);
+    INFO("misaddressed " << misaddressed);
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 1234, 0});
+    rig.recorder().clear();
+    if (misaddressed) {
+        rig.node().set_answer_node_id(omgp::ADDR_backplane_min, omgp::ADDR_backplane_min);
+    }
+    const unsigned kGets = 3u * omgp::TRUNK_suspect_after_failures;
+    for (unsigned i = 0; i < kGets; ++i) {
+        // One at a time, so the backplane's own polls are answered between them.
+        ParamRequestId id = 0;
+        REQUIRE(rig.engine().get_param(node, 7, 2, id) == CoreStatus::Ok);
+        rig.run_until("the Get to be reported",
+                      [&] { return Bk::results_pending(rig.engine()) == 1u; });
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().results.back().ok == !misaddressed);
+    }
+    CHECK(rig.engine().misaddressed_answers(omgp::ADDR_backplane_min) ==
+          (misaddressed ? kGets : 0u));
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 0u);
+    CHECK_FALSE(Bk::node(rig.engine(), node).silence_unattributed);
+}
