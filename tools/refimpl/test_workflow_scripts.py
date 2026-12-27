@@ -239,26 +239,30 @@ def test_dispatch_implement_may_run_the_bootstrap_pipeline():
         "(T044) AC2'. If this assertion fails, that entry is stale and must be re-ruled.")
 
 
-def test_no_agent_that_may_run_any_git_command_finds_the_checkout_credential():
-    """#1541: an agent with `Bash(git*)` listed git's configuration and printed the job's GitHub
-    credential, which actions/checkout had stored there. Such a job must not store it. A control,
-    not a guarantee: it covers the checkout's credential only, not the action's own token."""
-    seen = set()
+# The jobs still to be changed. An edit to their workflows stops the reviews of the PR that makes it
+# (the action refuses a workflow file that differs from the default branch's), so it goes alone.
+CHECKOUT_CREDENTIAL_STILL_STORED = {"claude-review.yml:review", "red-team.yml:attack-pr",
+                                    "red-team.yml:attack-protocol"}
+
+
+def test_no_agent_job_stores_the_checkout_credential():
+    """#1541: an agent listed git's configuration and printed the job's GitHub credential, which
+    actions/checkout had stored in a file it includes. Any agent that can read a file can read that
+    one, whatever commands it may run, so no job that runs an agent may store it. A control, not a
+    guarantee: it covers the checkout's credential only, not the action's own token."""
+    stored, agent_jobs = set(), set()
     for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
         for name, job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].items():
             steps = job.get("steps", [])
-            if not any("claude-code-action" in s.get("uses", "")
-                       and "Bash(git*)" in s["with"].get("claude_args", "") for s in steps):
+            if not any("claude-code-action" in s.get("uses", "") for s in steps):
                 continue
-            seen.add(f"{path.name}:{name}")
-            checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
-            assert checkouts, f"{path.name}:{name}"
-            for s in checkouts:
-                assert s.get("with", {}).get("persist-credentials") is False, f"{path.name}:{name}"
-    # So that a change in how the tools are written cannot empty the loop unnoticed.
-    assert seen == {"agent-dispatch.yml:implement", "agent-triage.yml:triage",
-                    "claude-mention.yml:respond", "ci-failure-router.yml:autofix",
-                    "review-fix.yml:fix"}
+            agent_jobs.add(f"{path.name}:{name}")
+            for s in steps:
+                if (s.get("uses", "").startswith("actions/checkout@")
+                        and s.get("with", {}).get("persist-credentials") is not False):
+                    stored.add(f"{path.name}:{name}")
+    assert len(agent_jobs) == 11, agent_jobs   # the loop found them; a new one is a decision
+    assert stored == CHECKOUT_CREDENTIAL_STILL_STORED
 
 
 # --- model tiers for agent workflows (ruling 2026-08-31) ---------------------------------------
