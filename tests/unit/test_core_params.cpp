@@ -1502,7 +1502,7 @@ TEST_CASE("FR-005: a queued operation for a HEALTHY node is issued while an unre
     // including one for a module that is present and answering, which has nothing to do with the
     // departed slot or with the full §8a ring. An item whose report has nowhere to go therefore
     // loses its PLACE and keeps its turn, exactly as FR-028's demoted target does in
-    // rotate_past_demoted(): rotated to the back, so the ring still makes progress.
+    // rotate_past_deferred(): rotated to the back, so the ring still makes progress.
     // Red team, PR #973 round 6, finding F2.
     Rig rig;
     bring_up_quiet(rig);
