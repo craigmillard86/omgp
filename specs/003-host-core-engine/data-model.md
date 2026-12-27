@@ -106,6 +106,8 @@ struct NodeRecord {
                                       // gives way to the events queued before this order (§6).
                                       // Cleared when that switch is issued and by the record
                                       // reset (FR-010).
+    uint64_t switch_sent_before = 0;  // this module's last switch was sent after every switch with
+                                      // a lower order was accepted (§6)
                                       // (Amended 2026-12-27, #1431: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 5.)
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     uint8_t events_drained_this_window = 0;  // count within event_rate_window_start_us
@@ -259,8 +261,9 @@ fourth carries the accepted channel switch (spec FR-011, `contracts/core-cpp.md`
 `select_channel()`), also `LIMIT_max_nodes` deep and holding at most one item per node:
 
 ```cpp
-struct ChannelSwitchItem { uint8_t node_id; uint8_t channel; };  // SELECT_CHANNEL; absolute
-                                                                  // channel index (rule 2)
+struct ChannelSwitchItem { uint8_t node_id; uint8_t channel; uint64_t order; };
+                                 // SELECT_CHANNEL; absolute channel index (rule 2). `order` counts
+                                 // switches as they are accepted (added 2026-12-27, #1431)
 ```
 
 Drain order every superframe's demand phase: **channel switches first**, then the FR-020 floor
@@ -281,11 +284,13 @@ rulings on eight open design choices", item 5, and 2026-12-27 "Maintainer ruling
 choices", item 4.)* One exception to "channel switches first": after a module's switch is
 **refused** (an `ERROR` answer, #1123), its next switch waits for the events that were already queued
 at the refusal, and for no later one. In each demand phase it is passed over if the event that would
-go out next is one of those. It keeps its place in the ring, and other modules' switches still go
-first. Otherwise it goes out in that phase: no event was queued at the refusal, those left cannot be
+go out next is one of those. It keeps its place in the ring. Each other module's switch still goes
+first, once: that module's next switch stays behind the waiting one, since otherwise a module whose
+switches keep settling could hold it, and the event, back for ever. Otherwise it goes out in that phase: no event was queued at the refusal, those left cannot be
 issued (the node is faulted, backed off or has had its turn), a later event would go out ahead of
 them (FR-028), or the FR-020 floor defers the event ring. So non-event work never precedes a refused
-module's switch, and the wait is at most one event drain for each event queued at the refusal. A
+module's switch, and the wait is at most one demand item for each event queued at the refusal and one
+for each other module. A
 settled or timed-out switch earns no wait. An event that arrives later is passed by at most one retry
 of each looping module. Demonstrated by the `#1431: ...` cases in `tests/unit/test_core_events.cpp`;
 the pins above (3 and 54) are unchanged.

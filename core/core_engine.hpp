@@ -800,14 +800,18 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Hence the YIELD (#1431, ruling 2026-12-26, "Maintainer rulings on eight open design choices",
     // item 5): after a refusal, that module's next switch is passed over while the event that would
     // go out in this demand phase (next_event_order(), and not deferred by the FR-020 floor) was
-    // already queued at the refusal. So each wait sends one of those events, and the wait ends with
-    // them: by construction. A later event does not hold it (ruling 2026-12-27,
-    // "Maintainer rulings on five design choices", item 4). It keeps its place in the ring, other
-    // modules' switches go out past it, and with no such event it goes out at once.
-    // The refill stays bounded: a retry that goes ahead of an event is refused with that event
-    // queued, so the module's next retry waits for it. An event is thus passed by at most one retry
-    // of each looping module (measured with 2 and with 111 of them; a demoted module's event also
-    // waits for the others', FR-028).
+    // already queued at the refusal. A later event does not hold it (ruling 2026-12-27,
+    // "Maintainer rulings on five design choices", item 4). It keeps its place in the ring, and
+    // with no such event it goes out at once. Another module's switch behind it goes out past it
+    // ONCE: that module's next one stays behind the retry (NodeRecord::switch_sent_before). So each
+    // phase that passes the retry over sends one of those events or one other module's one switch,
+    // or ends the superframe for want of budget, and the next superframe's first item always fits.
+    // The wait is bounded by construction: one demand item for each event queued at the refusal and
+    // one for each other module (one enrolled again counts as another). Not covered: FR-028 moves a
+    // demoted module's switch behind the others', waiting or not. The refill stays bounded: a retry
+    // that goes ahead of an event is refused with that event queued, so the module's next retry
+    // waits for it. An event is thus passed by at most one retry of each looping module (measured
+    // with 2 and with 111 of them; a demoted module's event also waits for the others', FR-028).
     // Demonstrated by the `#1431: ...` cases in tests/unit/test_core_events.cpp. NOT bounded: a
     // settle or a timeout also re-admits the node and earns no yield (outside the ruling).
     //
@@ -890,6 +894,7 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // own API — PROVED BY CONSTRUCTION from those two, not a control on the refusal. The status
     // exists because the ring's contract has it.
     Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
+    uint64_t next_switch_order_ = 0; // the ChannelSwitchItem::order the next one gets (#1431)
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
     // delivered or its delivery refused. Sized by the ring's capacity, which is also the id space

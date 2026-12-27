@@ -523,6 +523,7 @@ class Rig {
         steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
         steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
                                                  static_cast<uint16_t>(descriptor_.bytes.size())}));
+        steps.push_back(L3Step::of(ChannelStep{false, 0u, 0u})); // accepted, never settled
         for (const ScriptedEvent& ev : events) {
             omgp::l3::GetEventResp resp{};
             resp.event_type = ev.event_type;
@@ -1864,13 +1865,15 @@ namespace {
 struct RetryWait {
     uint32_t superframes = 0; // from the refused SELECT_CHANNEL to the retry's
     uint64_t us = 0;
-    size_t drains = 0; // GET_EVENTs between them
+    size_t drains = 0;   // GET_EVENTs between them
+    size_t switches = 0; // other modules' SELECT_CHANNELs between them
 };
 
 // One module is refused while EVERY module of a full rig, itself included, has an event queued;
 // the application retries at once. `detail` bytes per event, and `delay_us` more turnaround on
-// every answer behind the event backplanes.
-RetryWait retry_behind_events(size_t detail, uint64_t delay_us) {
+// every answer behind the event backplanes. With `switches`, every OTHER module is also asked to
+// switch at that instant.
+RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
     constexpr uint8_t kOthers = 111;
     Rig rig;
     rig.install_switchable(kEventBp, 1u, omgp::ERR_BUSY);
@@ -1917,6 +1920,11 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us) {
                 rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, refused) == 1u) {
                 REQUIRE(rig.engine().select_channel(refused, 0u) == CoreStatus::Ok);
                 asked = true;
+                for (const uint8_t id : rig.discovered_ids()) {
+                    if (switches && id != refused) {
+                        REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
+                    }
+                }
             }
             if (rig.transcript().last_superframe() != sf) {
                 sf = rig.transcript().last_superframe();
@@ -1937,7 +1945,9 @@ RetryWait retry_behind_events(size_t detail, uint64_t delay_us) {
     const Line* first = nullptr;
     for (size_t i = from; i < rig.transcript().lines.size(); ++i) {
         const Line& l = rig.transcript().lines[i];
-        if (l.entry.opcode == omgp::OP_SELECT_CHANNEL) {
+        if (l.entry.opcode == omgp::OP_SELECT_CHANNEL && l.entry.node_id != refused) {
+            ++out.switches;
+        } else if (l.entry.opcode == omgp::OP_SELECT_CHANNEL) {
             if (first != nullptr) {
                 out.superframes = l.entry.superframe - first->entry.superframe;
                 out.us = l.at_us - first->at_us;
@@ -1958,23 +1968,29 @@ TEST_CASE("#1431: the retry's longest wait — every module had an event queued 
           "[events][us4]") {
     // As large as a trunk answer gets, and as late as it may start (trunk §9's T_resp, less two
     // byte times so that the answer is late and not lost).
-    // Bounds in superframes: a superframe always admits one demand item, so 112 drains and then the
-    // retry. Measured 2026-12-27: 56, 112 and 113. The microseconds are reported, not asserted.
+    // Bounds in superframes: a superframe always admits one demand item, so 112 drains, the
+    // others' 111 switches where there are any, and then the retry. Measured 2026-12-27: 56, 112,
+    // 113 and 224. The microseconds are reported, not asserted.
     const uint64_t slowest = omgp::TRUNK_T_resp_us - omgp::TRUNK_T_turn_min_us - 2u * byte_us();
     struct Arm {
         const char* name;
         size_t detail;
         uint64_t delay_us;
+        bool switches;
         uint32_t bound_sf;
     };
     for (const Arm& arm :
-         {Arm{"empty answers", 0u, 0u, 113u},
-          Arm{"longest answers", kMaxEventDetailBytes, 0u, 113u},
-          Arm{"longest and slowest answers", kMaxEventDetailBytes, slowest, 113u}}) {
-        const RetryWait w = retry_behind_events(arm.detail, arm.delay_us);
+         {Arm{"empty answers", 0u, 0u, false, 113u},
+          Arm{"longest answers", kMaxEventDetailBytes, 0u, false, 113u},
+          Arm{"longest and slowest answers", kMaxEventDetailBytes, slowest, false, 113u},
+          Arm{"the same, and a switch for every other module", kMaxEventDetailBytes, slowest, true,
+              224u}}) {
+        const RetryWait w = retry_behind_events(arm.detail, arm.delay_us, arm.switches);
         INFO(arm.name << ": the retry waited " << w.superframes << " superframes, " << w.us
-                      << " us, behind " << w.drains << " event drains");
+                      << " us, behind " << w.drains << " event drains and " << w.switches
+                      << " switches");
         CHECK(w.drains == 112u); // one for each event queued at the refusal, none for a later one
+        CHECK(w.switches == (arm.switches ? 111u : 0u));
         CHECK(w.superframes <= arm.bound_sf);
     }
 }
@@ -3601,12 +3617,15 @@ TEST_CASE("#1431: another module's switches, one after another, go past a waitin
         CHECK(retry_phase == 4u);
     }
     SECTION("a switch another module sent BEFORE the retry was queued is not that turn") {
+        Bk::node(b.engine(), kRefused).switch_outstanding = false;
+        refuse(b, kRefused); // refused, and the application has not asked again yet
         ask(kAccepting);
-        REQUIRE(Bk::issue_demand(b.engine(), b.now_us())); // past the FIRST retry
+        REQUIRE(
+            Bk::issue_demand(b.engine(), b.now_us())); // that module's switch, the next accepted
+        REQUIRE(Bk::node(b.engine(), kAccepting).switch_issued); // before the retry below
         b.finish_transaction();
         Bk::set_floor_anchor(b.engine(), 0u, ++sf);
-        Bk::node(b.engine(), kRefused).switch_outstanding = false;
-        refuse_and_retry(b, kRefused); // a new refusal, and so a new wait
+        REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
         run({kAccepting});
         CHECK(event_phase == 2u);
         CHECK(retry_phase == 3u);

@@ -9927,7 +9927,8 @@ Item 4 of the "2026-12-27 — Maintainer rulings on five design choices (#1341, 
 **What was built.** Every queued event carries a number that counts up. A refusal stores the next
 number on the module, so the events with a lower one are exactly those queued at that instant. In
 each demand phase the module's next switch is passed over if the event that would go out **in that
-phase** is one of them, and it keeps its place in the ring. Other modules' switches go out past it.
+phase** is one of them, and it keeps its place in the ring. Each other module's switch goes out past
+it once.
 Otherwise the switch goes out. The mark goes when that switch is issued, and when the node id is
 released (FR-010).
 
@@ -9945,6 +9946,16 @@ switch. The event is not held by that: `event_floor_defers()` is true for exactl
 after a drain, so the event ring still has every second demand phase at worst, which is the floor's
 own guarantee. This is the review round 1 red-team finding at `7a8f4f9` (a prior head of PR #1529),
 where the yield did not read the floor; **demonstrated by** the case named below.
+
+**Another module goes past a waiting retry only once.** A red-team pass on PR #1529 (at `df77d8a`)
+showed that a phase which sends another module's switch sends no event, so it brings the retry no
+nearer. A module whose switches keep settling could fill every phase: after 512, neither the retry nor
+the event had gone out. That module's second switch now stays behind the retry. Counting each
+pass-over against the retry was considered and not taken: one other module's switch would use up the
+wait for one event, and the retry would then go before that event, against item 5 of 2026-12-26. A
+burst of switches for **different** modules keeps the 2026-12-22 order. The cost: that module's second
+switch waits for the same events, and then for the retry. While no refused module is waiting, a stream
+of settling switches still goes ahead of every event, as before this change.
 
 **The refill stays bounded.** Before the change, two modules that answer every switch `ERR_BUSY`, each
 retried at once, left a pending event with no GET_EVENT in 64 superframes. An event that arrives
@@ -9971,10 +9982,12 @@ at the refusal and more arriving without end, from the refused SELECT_CHANNEL to
 | empty | 112 | 56 | 168850 us |
 | longest payload | 112 | 112 | 361420 us |
 | longest payload, slowest legal start | 112 | 113 | 429190 us |
+| the same, and a switch asked of each of the 111 other modules | 112 | 224 | 787400 us |
 
 **A human should see this:** with every module's event queued at once, the wait is still about 0.4 s,
-the size the ruling set out to avoid. It is now paid only for events that were there first, one drain
-each, and a backlog that never ends no longer adds to it. Link retries were not part of the rig and
+the size the ruling set out to avoid, and about 0.8 s if every other module is also asked to switch
+at that instant. It is now paid only for events that were there first and for one switch of each other
+module, and a backlog that never ends no longer adds to it. Link retries were not part of the rig and
 would lengthen it.
 
 **What it does not bound.**
@@ -9992,8 +10005,10 @@ superframe ...`), and the clearing on issue and on release are each **demonstrat
 ...` case in that file. That a settled or timed-out switch earns no
 yield is **by construction** (one statement sets the mark, in the refusal path) and, for the timeout,
 demonstrated by "#1431: the yield is spent when the retry is issued ...". That the wait is at most one
-drain for each event queued at the refusal is **by construction**: the switch is passed over only
-when one of those is the next event out, and no event is given a lower number later. No rig-level scenario was
+demand item for each event queued at the refusal and one for each other module is **by construction**:
+the switch is passed over only when one of those events is the next one out, no later event gets a
+lower number, and each other module goes past once. A module that is enrolled again counts as another
+one, and FR-028 still moves a demoted module's switch behind the others'. No rig-level scenario was
 added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.
 
 **Ruling:** human, 2026-12-26 ("Maintainer rulings on eight open design choices", item 5) and

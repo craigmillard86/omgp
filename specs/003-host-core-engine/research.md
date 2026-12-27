@@ -377,9 +377,11 @@ modules retried this way left a pending event with no GET_EVENT for 64 superfram
 that module's next switch now waits for the events that were already queued at the refusal, and for no
 later one (maintainer ruling 2026-12-27, "Maintainer rulings on five design choices", item 4;
 `data-model.md` §6). It never waits for non-event work: in a superframe where the FR-020 floor defers
-the event ring, the switch goes out. Switches for other modules keep the order above. Accepted costs:
-a retry after a refusal is slower, by at most one event drain for each event queued at the refusal
-(**measured** at the worst, 112 events queued on a full rig: 113 superframes, 429190 us), and an event
+the event ring, the switch goes out. Switches for other modules keep the order above, except that a
+module sends only one switch past a waiting retry. Accepted costs: a retry after a refusal is slower,
+by at most one demand item for each event queued at the refusal and one for each other module
+(**measured** at the worst, 112 events queued on a full rig: 113 superframes, 429190 us;
+224 and 787400 us if all 111 other modules are also asked to switch), and an event
 that arrives after the refusal can go after the retry (**measured**: 1 superframe behind 2 looping
 modules, 56 behind 111).
 

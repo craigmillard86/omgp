@@ -1306,7 +1306,7 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     const size_t passes = channel_queue_.size();
     // #1431: the event that would go out IN THIS DEMAND PHASE if a refused module's next switch
     // gave way, UINT64_MAX for none. The switch gives way only if that event was queued before the
-    // refusal, so every wait sends one of those events and there are only so many of them. Read
+    // refusal. Read
     // once: nothing in this loop changes the event ring or the floor. The FR-020 floor is part of
     // the question, not a separate one: in the superframe after an event drain the floor defers the
     // event ring behind the non-event work (issue_demand()), so yielding there would pass the
@@ -1320,6 +1320,8 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.
     size_t yielded = 0;
+    // The lowest ChannelSwitchItem::order among the retries passed over, UINT64_MAX for none.
+    uint64_t oldest_retry = UINT64_MAX;
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
         // A SECOND bound, against the count above being wrong rather than against anything this
@@ -1373,6 +1375,14 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         NodeRecord& node = nodes_[idx];
         if (next_event < node.switch_yields_to_before) {
             ++yielded; // #1431: keeps its place; that event was queued before the refusal
+            oldest_retry = item.order < oldest_retry ? item.order : oldest_retry;
+            continue;
+        }
+        if (node.switch_sent_before > oldest_retry) {
+            // #1431: this module has already sent one switch past that retry. A second would send
+            // no event and bring the retry no nearer, so a module whose switches keep settling
+            // could hold both back for ever. It waits its turn behind the retry instead.
+            ++yielded;
             continue;
         }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
@@ -1422,7 +1432,8 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         if (begin_request(node.backplane_addr, item.node_id, OP_SELECT_CHANNEL, payload,
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             forget_queued_switch(item.node_id); // removed only once it is actually on the wire
-            node.switch_yields_to_before = 0;   // #1431: the yield was this switch's alone
+            node.switch_sent_before = next_switch_order_;
+            node.switch_yields_to_before = 0; // #1431: the yield was this switch's alone
             // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
             // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
             // request has reached the wire at all — settle_matches() refuses a settle for a switch
@@ -3628,6 +3639,7 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     ChannelSwitchItem item{};
     item.node_id = node_id;
     item.channel = channel;
+    item.order = next_switch_order_;
     // Ring FIRST, record second: a record marked outstanding for a request the ring then refused
     // would refuse every later request for that node for ever — nothing would ever clear it, since
     // no request was queued to be issued, settled or dropped. Nothing is written until the push has
@@ -3638,6 +3650,7 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     if (!channel_queue_.push(item)) {
         return CoreStatus::QueueFull;
     }
+    ++next_switch_order_;
     node.switch_outstanding = true;
     node.switch_channel = channel;
     // Not yet on the wire: no settle can complete this switch until drain_channel_switches() puts

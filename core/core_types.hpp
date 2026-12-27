@@ -381,6 +381,10 @@ struct NodeRecord {
     // Cleared when that next switch is issued. A settled or timed-out switch leaves it 0. Per
     // enrolment: the record reset on a slot's release and assignment clears it (FR-010).
     uint64_t switch_yields_to_before = 0;
+    // #1431: this module's last switch went on the wire after every switch with a lower
+    // ChannelSwitchItem::order was accepted. 0 for none yet. It answers whether this module has
+    // already gone past a retry that is still waiting.
+    uint64_t switch_sent_before = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
@@ -667,6 +671,9 @@ struct ChannelSwitchItem {
     // one"), carried so the request encodes from the item rather than being recomputed from state
     // that may have moved while it waited.
     uint8_t channel = 0;
+    // #1431: when this switch was accepted, counted in switches accepted by this engine. 64 bits,
+    // so that it never wraps.
+    uint64_t order = 0;
 };
 
 // Next READ_DESC chunk for node_id, starting at offset (R-09).
