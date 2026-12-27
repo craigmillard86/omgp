@@ -502,11 +502,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         // An answer L2 accepted that no reader can make an L3 message of: a buffer shorter than a
         // header, a payload_len that does not match, or an OP_ERROR with no body to hold a code.
         // trunk §6/§7 key every recovery on a "valid response" and this is not one, so it resets
-        // no busy count and ends no back-off; nor is it one of §7's failed transactions (a
-        // timeout, a CRC failure, an exhausted budget), so it is scored as NEITHER. An ERROR whose
-        // code is merely unallocated, or whose detail is over-long, IS an answer and is not this
-        // (rule 7; red team round 2 on #1228) — see account_busy().
+        // no busy count and ends no back-off; nor is it, by itself, one of §7's failed
+        // transactions, so it is scored as NEITHER. An ERROR whose code is merely unallocated, or
+        // whose detail is over-long, IS an answer and is not this (rule 7; red team round 2 on
+        // #1228) — see account_busy().
         Undecodable,
+        // The Undecodable answer that completed a run of TRUNK_suspect_after_failures of them from
+        // this node with no readable answer between: ONE failed transaction (trunk §7 "Undecodable
+        // answers", amended 2026-12-22, #1240).
+        UndecodableRun,
         Untracked,
         WithinBudget,
         Exhausted,
