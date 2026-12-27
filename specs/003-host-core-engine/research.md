@@ -374,9 +374,14 @@ choices", item 5. "The ring cannot hold the demand phase" above is true of what 
 one instant, not of its refill: a refusal clears the switch at once (#1123), so an application that
 retries on every `ERR_BUSY` can keep the ring non-empty. **Demonstrated** before the change: two
 modules retried this way left a pending event with no GET_EVENT for 64 superframes. After a refusal,
-that module's next switch is now passed over while an event can be issued, for at most
-`LIMIT_max_nodes` event drains (`data-model.md` §6). Switches for other modules keep the order above.
-Accepted cost: a retry after a refusal is slightly slower.
+that module's next switch is now passed over while an event can be issued in that demand phase — an
+issuable item in the event ring that the FR-020 floor is not deferring — for at most
+`LIMIT_max_nodes` event drains (`data-model.md` §6). Switches for other modules keep the order above,
+and so does every non-event ring: a superframe whose event ring is floor-deferred issues the switch
+rather than passing it over, so a descriptor chunk, an IDENTIFY or a parameter set never precedes a
+refused module's switch. Accepted cost: a retry after a refusal is slightly slower — **measured**
+2026-12-27 at 1 superframe behind one fresh event per superframe with the floor engaged (`#1431/FR-020:
+a retry is not passed over in a floor superframe ...`, which asserts a bound of 2).
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 

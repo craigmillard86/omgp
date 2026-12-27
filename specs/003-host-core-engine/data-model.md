@@ -277,12 +277,17 @@ same amendment is recorded at `research.md` R-07.
 *(Amended 2026-12-27, #1431: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
 rulings on eight open design choices", item 5.)* One exception to "channel switches first": after a
 module's switch is **refused** (an `ERROR` answer, #1123), its next switch is passed over while an
-event can be issued. It keeps its place in the ring, and other modules' switches still go first. If
-no event can be issued (none is queued, or its node is faulted, backed off or has had its turn), the
-switch goes out in the same demand phase. It gives way to at most `kSwitchYieldDrains`
-(`LIMIT_max_nodes`) event drains, then takes its ordinary place. A settled or timed-out switch earns
-no yield. Demonstrated by the `#1431: ...` cases in `tests/unit/test_core_events.cpp`; the pins
-above (3 and 54) are unchanged.
+event can be issued **in that demand phase**. It keeps its place in the ring, and other modules'
+switches still go first. If no event can be issued (none is queued, or its node is faulted, backed
+off or has had its turn) or the FR-020 floor defers the event ring this superframe, the switch goes
+out in the same demand phase: the yield is to the event alone, and non-event work never precedes a
+refused module's switch. It gives way to at most `kSwitchYieldDrains` (`LIMIT_max_nodes`) event
+drains, then takes its ordinary place. Measured in **superframes** rather than drains the wait is
+the same, because a superframe in which no event goes out does not pass the switch over: with the
+floor engaged by a module that never answers IDENTIFY, a retry behind one fresh event per superframe
+reached the wire after 1 superframe (bound asserted: 2). A settled or timed-out switch earns no
+yield. Demonstrated by the `#1431: ...` cases in `tests/unit/test_core_events.cpp`; the pins above
+(3 and 54) are unchanged.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 

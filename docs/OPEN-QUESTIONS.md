@@ -9922,9 +9922,19 @@ that after a refused channel switch, pending events go before that module's next
 indefinitely" true by construction. That held for what the ring contains, not for its refill.
 
 **What was built.** A refusal marks the module. Its next switch is passed over while an event can be
-issued, and keeps its place in the ring. Other modules' switches go out past it. If no event can be
-issued, the switch goes out in the same demand phase. The mark goes when that switch is issued, and
-when the node id is released (FR-010).
+issued **in that demand phase**, and keeps its place in the ring. Other modules' switches go out past
+it. If no event can be issued, the switch goes out in the same demand phase. The mark goes when that
+switch is issued, and when the node id is released (FR-010).
+
+**The yield is to the event and to nothing else.** "An event can be issued in that demand phase"
+includes the FR-020 floor: in the superframe after an event drain the floor defers the event ring
+behind the non-event work, so passing the switch over there would let a descriptor chunk, an
+`IDENTIFY` or a parameter set precede it — which item 5 does not authorise (it names pending events)
+and FR-011's position for the switch ring puts behind it. A floor superframe therefore issues the
+switch. The event is not held by that: `event_floor_defers()` is true for exactly one superframe
+after a drain, so the event ring still has every second demand phase at worst, which is the floor's
+own guarantee. This is the review round 1 red-team finding at `7a8f4f9` (a prior head of PR #1529),
+where the yield read `event_drain_possible()` alone; **demonstrated by** the case named below.
 
 **Measured 2026-12-27** (`tests/unit/test_core_events.cpp`, "#1431: a sustained refuse-and-retry loop
 on two modules ..."): two modules answer every switch `ERR_BUSY` and the application retries each at
@@ -9937,7 +9947,10 @@ before the application hears of the refusal, so the retry always arrives one ite
 **The ruling gives no limit on the yield; one was needed.** With an event backlog that never ends,
 the retry would wait for ever. It therefore gives way to at most `LIMIT_max_nodes` (128) event
 drains, the event ring's capacity, and then goes first again. That figure is the implementer's
-default, not part of the ruling.
+default, not part of the ruling. In **superframes** the wait is no larger, because a superframe in
+which no event goes out does not pass the switch over: **measured 2026-12-27**, a retry behind one
+fresh event per superframe with the floor engaged (a module that never answers `IDENTIFY`) reached
+the wire after 1 superframe, against the 2 the case asserts.
 
 **What it does not bound.**
 
@@ -9948,8 +9961,10 @@ default, not part of the ruling.
    2026-12-22. The pins are unchanged: 3 superframes behind 12 switches, 54 behind 111.
 
 **Claim labels (CLAUDE.md rule 11).** The order, the refill bound, the per-module scope, the 128
-limit, the same-phase issue with no issuable event, and the clearing on issue and on release are each
-**demonstrated by** a `#1431: ...` case in that file. That a settled or timed-out switch earns no
+limit, the same-phase issue with no issuable event, the floor superframe's issue ahead of the
+non-event rings with its superframe figure (`#1431/FR-020: a retry is not passed over in a floor
+superframe ...`), and the clearing on issue and on release are each **demonstrated by** a `#1431:
+...` case in that file. That a settled or timed-out switch earns no
 yield is **by construction** (one statement sets the mark, in the refusal path) and, for the timeout,
 demonstrated by "#1431: the yield is spent when the retry is issued ...". No rig-level scenario was
 added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.

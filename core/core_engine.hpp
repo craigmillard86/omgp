@@ -799,17 +799,24 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // version of this note was wrong to conclude that the ring cannot starve those behind it.
     // Hence the YIELD (#1431, ruling 2026-12-26, "Maintainer rulings on eight open design choices",
     // item 5): after a refusal, that module's next switch is passed over while an event can be
-    // issued (event_drain_possible()), for at most kSwitchYieldDrains drains. It keeps its place in
-    // the ring, other modules' switches go out past it, and with no such event it goes out at once.
+    // issued in this demand phase (event_drain_possible() and not deferred by the FR-020 floor),
+    // for at most kSwitchYieldDrains drains. It keeps its place in the ring, other modules'
+    // switches go out past it, and with no such event it goes out at once.
     // Demonstrated by the `#1431: ...` cases in tests/unit/test_core_events.cpp. NOT bounded: a
     // settle or a timeout also re-admits the node and earns no yield (outside the ruling).
     //
-    // The FR-020 floor is untouched: a pending switch is not counted in non_event_demand_pending(),
-    // which would defer events for work the floor does not arbitrate.
+    // The yield is to the EVENT and to nothing else. A floor superframe defers the event ring
+    // behind the non-event work, so a switch passed over there would be overtaken by a descriptor
+    // chunk, an IDENTIFY or a parameter set — the ruling puts none of those ahead of it. Hence the
+    // floor is part of the yield's own test, and the retry's wait is bounded in superframes as well
+    // as in drains (`#1431/FR-020: a retry is not passed over in a floor superframe ...`).
+    //
+    // The floor's own inputs are untouched: a pending switch is not counted in
+    // non_event_demand_pending(), which would defer events for work the floor does not arbitrate.
     Resume drain_channel_switches(uint64_t now_us);
     // Whether drain_events() would find an item it may issue now, budget aside: the same tests it
-    // makes, read-only. #1431's yield asks this, so a switch never waits for an event that is not
-    // going to be sent.
+    // makes, read-only. #1431's yield asks this together with event_floor_defers(), so a switch
+    // never waits for an event that is not going to be sent.
     bool event_drain_possible(uint64_t now_us) const;
     // Rotates `ring` until its head is an item whose target is not demoted, at most one full
     // pass, and leaves it there. Demotion is PRIORITY, not exclusion (FR-028): a ring whose

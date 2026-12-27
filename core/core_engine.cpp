@@ -508,8 +508,10 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // own FR-012 window is already running. The exception is #1431's (ruling 2026-12-26, item 5):
     // the next switch of a module whose last one was REFUSED is passed over while an event can be
     // issued, because the application's retries could otherwise refill this ring without end.
-    // Before the FR-020 floor is even consulted, deliberately: the floor arbitrates between the
-    // event ring and the non-event work it can starve, and a switch is neither.
+    // Still called before the floor below is consulted, deliberately: the floor arbitrates between
+    // the event ring and the non-event work it can starve, and a switch is neither. The yield
+    // itself does read the floor (drain_channel_switches()), so a switch gives way only to an event
+    // that is going out in THIS phase and never to the non-event work behind it.
     const Resume switch_outcome = drain_channel_switches(now_us);
     if (switch_outcome == Resume::Issued) {
         return true;
@@ -1300,9 +1302,17 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // reading a popped item's stale storage through at(0).
     // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
     const size_t passes = channel_queue_.size();
-    // #1431: whether a refused module's next switch has an event to give way to. Read once: nothing
-    // in this loop changes the event ring.
-    const bool event_waits = event_drain_possible(now_us);
+    // #1431: whether a refused module's next switch has an event to give way to IN THIS DEMAND
+    // PHASE. Read once: nothing in this loop changes the event ring or the floor.
+    // The FR-020 floor is part of the question, not a separate one: in the superframe after an
+    // event drain the floor defers the event ring behind the non-event work (issue_demand()), so
+    // yielding there would pass the switch over for an event that is not going out and hand the
+    // slot to an IDENTIFY, a descriptor chunk or a parameter operation instead — work the ruling
+    // (2026-12-26, item 5: "pending events go before that module's next switch") does not put
+    // ahead of it and FR-011 puts behind it. In a floor superframe the switch therefore goes out
+    // and the event keeps the place the floor gave it; the superframe after is not a floor one
+    // (event_floor_defers() spans exactly one), so the event is never held for more than it.
+    const bool event_waits = !event_floor_defers() && event_drain_possible(now_us);
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.
     size_t yielded = 0;
