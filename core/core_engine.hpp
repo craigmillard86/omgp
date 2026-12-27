@@ -425,6 +425,29 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Refused is kept apart from Nothing for exactly that decision: a pass the BUDGET stopped has
     // not shown that nothing reachable wanted the superframe.
     Resume issue_demand_pass(uint64_t now_us);
+    // The part of that pass behind the event ring: descriptor chunks, parameter operations, the
+    // recovery sweep and the two discovery passes. Apart so that a turn can offer it on its own.
+    Resume issue_non_event_demand(uint64_t now_us);
+    // Maintainer ruling 2026-12-27 (#1352): "Let one held-back request through every 10 rounds."
+    // Once kUnreachableTurnSuperframes have passed since the last such turn, one held item of one
+    // module unreachable on its OWN account takes the superframe's first demand slot though
+    // reachable work is waiting. Without it one module with an endless honest event backlog keeps
+    // another off the trunk for ever, and nothing but a module-addressed answer recovers it.
+    //
+    // Whose turn: the next such module, in node id order, that has demand (turn_cursor_), and
+    // within it the switch ring, the event ring and everything else each go first in one sweep of
+    // the ids out of three (turn_source_). So with N such modules owed demand each has a turn
+    // within N turns, and each of its three kinds within 3N: by construction of the two cursors.
+    // The bound in superframes, 10 x N and 30 x N, is demonstrated by `#1352: several unreachable
+    // modules take turns ...` for N = 3; it counts superframes that open with the module's own
+    // backplane up, and a bus fault stops all demand (trunk §7) and so any turn.
+    //
+    // A module behind a down backplane gets none: that backplane's own polls bring it back
+    // (restore_nodes_behind()), and a turn would be one certain retry window for nothing.
+    Resume issue_unreachable_turn(uint64_t now_us);
+    // Counts a superframe towards the next turn. A saturating count of its own, not a difference
+    // of superframe_ values, so a wrap of that counter cannot reach it (by construction).
+    void tick_unreachable_turn();
     // Resumes `node`'s read at the bytes its cache entry already holds. Shared by issue_demand()'s
     // two resumption passes — the recovery sweep and the stalled-node retry — so that a node
     // resumed by either is resumed identically; the passes differ only in WHICH nodes they offer.
@@ -828,16 +851,21 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // True while a demand item for this node would only spend trunk §7's retry window: the node is
     // SUSPECT or OFFLINE itself (R-03), or its backplane is. Total for every uint8_t (rule 7).
     bool target_unreachable(uint8_t node_id) const;
+    // The two halves of that answer. The second is true only while the backplane is up: the module
+    // no poll of its backplane will bring back, which is the one owed a turn.
+    bool bridge_unreachable(const NodeRecord& node) const;
+    bool unreachable_on_own_account(uint8_t node_id) const;
     // Whether the item rotate_past_deferred() left at the head must stay in its ring: its target
     // is unreachable — so nothing better is queued in THIS ring — and either this superframe has
     // already issued demand traffic, or issue_demand() is still on its first pass, where every
     // ring and the recovery sweep are offered the slot for a reachable target before any ring's
     // fallback is (red team PR #1527 round 2, finding 1: answering on demand_issued_ alone made
     // the fallback per ring, so the first all-unreachable ring consulted took the slot a later
-    // ring's reachable item wanted). An unreachable target is served only as a superframe's FIRST
-    // demand item, which bounds an outage to one such transaction per superframe across all four
-    // rings and the descriptor recovery sweep, each of which asks this before issuing for such a
-    // target.
+    // ring's reachable item wanted). During a turn (issue_unreachable_turn()) it is everything but
+    // the turn's own module that must stay. An unreachable target is served only as a superframe's
+    // FIRST demand item, which bounds an outage to one such transaction per superframe across all
+    // four rings and the descriptor recovery sweep, each of which asks this before issuing for such
+    // a target.
     // Holding is per TARGET and never per pass: a pass withheld on an unreachable target's account
     // would strand every node it is the only route for (US1 AS3; red team PR #1527, finding 1).
     bool held_as_unreachable(uint8_t node_id) const;
@@ -992,8 +1020,17 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // read outside the pass that set it.
     bool unreachable_fallback_pass_ = false;
     // Superframes opened since held demand last had a turn, while a module was unreachable on its
-    // own account; holds at kUnreachableTurnSuperframes, where the turn is due (#1352).
+    // own account; holds at kUnreachableTurnSuperframes, where the turn is due (#1352). Restarted
+    // only by a turn that reached the wire, so one that could not be taken stays due.
     uint8_t turn_wait_ = 0;
+    // Where the next turn starts looking, as an offset from ADDR_module_min, and which of a
+    // module's three kinds of demand goes first there; the second moves on each time the first
+    // wraps. Both persist across superframes, as identify_cursor_ does and for its reason.
+    uint8_t turn_cursor_ = 0;
+    uint8_t turn_source_ = 0;
+    // The module whose turn is being taken; 0, which names no module (trunk §5), at all other
+    // times. issue_unreachable_turn() clears it before returning.
+    uint8_t turn_node_ = 0;
     // The head of the descriptor-chunk queue, popped but not yet admitted by the budget: held
     // HERE rather than pushed back so FR-005's carry-over keeps its FIFO position (a push would
     // send it to the back, behind items queued after it).

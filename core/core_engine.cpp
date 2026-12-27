@@ -366,6 +366,8 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     // acceptance), so the engine has no further transaction of its own on that node whose outcome
     // could notice the window running out.
     tick_switch_timeouts(now_us);
+    // #1352: after the ticks above, so it counts what this superframe's demand phase will see.
+    tick_unreachable_turn();
 }
 
 bool CoreEngine::issue_next(uint64_t now_us) {
@@ -502,6 +504,13 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     if (health_.bus_fault()) {
         return false;
     }
+    // First of all, the turn a module unreachable on its own account is owed once per 10
+    // superframes (ruling 2026-12-27). Everything below holds such a module for as long as anything
+    // reachable has work.
+    const Resume turn = issue_unreachable_turn(now_us);
+    if (turn != Resume::Nothing) {
+        return turn == Resume::Issued;
+    }
     // TWO passes over the same sequence, differing in one answer: held_as_unreachable()'s
     // (#1352, red team PR #1527 round 2, finding 1). The first holds EVERY unreachable target,
     // so every ring and the recovery sweep alike are offered the slot for a reachable target
@@ -534,6 +543,60 @@ bool CoreEngine::issue_demand(uint64_t now_us) {
     // apply again in a later superframe.
     unreachable_fallback_pass_ = false;
     return fallback == Resume::Issued;
+}
+
+CoreEngine::Resume CoreEngine::issue_unreachable_turn(uint64_t now_us) {
+    // Only as the superframe's first demand item: that is what keeps unreachable targets to one
+    // transaction per superframe, and what admits the item whatever it costs (admit_demand()).
+    if (demand_issued_ || turn_wait_ < kUnreachableTurnSuperframes) {
+        return Resume::Nothing;
+    }
+    constexpr unsigned kPool = ADDR_module_max - ADDR_module_min + 1u; // trunk §5's module ids
+    constexpr unsigned kKinds = 3; // the switch ring, the event ring, everything behind them
+    for (unsigned n = 0; n < kPool; ++n) {
+        const unsigned at = turn_cursor_ + n; // past kPool once this look has wrapped
+        const uint8_t node_id = static_cast<uint8_t>(ADDR_module_min + at % kPool);
+        if (!unreachable_on_own_account(node_id)) {
+            continue;
+        }
+        turn_node_ = node_id;
+        Resume outcome = Resume::Nothing;
+        for (unsigned k = 0; k < kKinds && outcome == Resume::Nothing; ++k) {
+            switch ((turn_source_ + at / kPool + k) % kKinds) {
+            case 0:
+                outcome = drain_channel_switches(now_us);
+                break;
+            case 1:
+                outcome = drain_events(now_us);
+                break;
+            default:
+                outcome = issue_non_event_demand(now_us);
+                break;
+            }
+        }
+        turn_node_ = kBusNodeId;
+        if (outcome == Resume::Issued) {
+            turn_wait_ = 0;
+            turn_source_ = static_cast<uint8_t>((turn_source_ + (at + 1u) / kPool) % kKinds);
+            turn_cursor_ = static_cast<uint8_t>((at + 1u) % kPool);
+        }
+        if (outcome != Resume::Nothing) {
+            return outcome; // Refused: nothing was spent, so the turn is still due
+        }
+    }
+    return Resume::Nothing; // no such module, or none with anything queued: the turn stays due
+}
+
+void CoreEngine::tick_unreachable_turn() {
+    if (turn_wait_ >= kUnreachableTurnSuperframes) {
+        return;
+    }
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        if (unreachable_on_own_account(id)) {
+            ++turn_wait_;
+            return;
+        }
+    }
 }
 
 CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
@@ -578,6 +641,15 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
             return ev_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
         }
     }
+    const Resume rest = issue_non_event_demand(now_us);
+    if (rest != Resume::Nothing || !floor) {
+        return rest;
+    }
+    // The floor deferred the event ring and nothing else could be issued: the slot goes to it.
+    return drain_events(now_us);
+}
+
+CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
     // Iterative, not recursive: the queue holds up to LIMIT_max_nodes items and a stale-item
     // chain must not become that many stack frames on a target with a fixed task stack
     // (CLAUDE.md rule 5's fixed-size reading). Terminates because every pass either returns or
@@ -586,8 +658,9 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // nothing is already held — an item at the head mid-carry-over keeps the place FR-005 gave
     // it, which is what "carry-over, not truncation" means. That place is not kept for a target
     // that has become unreachable since: its item goes back to the head of the ring, to be rotated
-    // past like any other (R-07's #1352 amendment).
-    if (desc_held_ && target_unreachable(desc_hold_.node_id) && desc_queue_.push(desc_hold_)) {
+    // past like any other (R-07's #1352 amendment). A turn puts back every other module's too, or
+    // the loop below would issue it in place of the turn's own.
+    if (desc_held_ && held_as_unreachable(desc_hold_.node_id) && desc_queue_.push(desc_hold_)) {
         desc_queue_.bring_to_front(desc_queue_.size() - 1u);
         // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
         desc_held_ = false;
@@ -679,8 +752,10 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
         if (!node.in_use || node.discovery != DiscoveryState::ReadingDescriptor) {
             continue;
         }
-        if (node.desc_stalled_superframe != 0) {
-            continue; // retry_stalled_desc()'s business, not this one's
+        if (node.desc_stalled_superframe != 0 && turn_node_ == kBusNodeId) {
+            // retry_stalled_desc()'s business, not this one's — except in a turn, where that pass
+            // does not run and a turn that failed would otherwise be the module's last.
+            continue;
         }
         if (held_as_unreachable(id)) {
             // R-07's #1352 amendment, as the rings apply it: this pass would address the very
@@ -722,8 +797,9 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // same demand slot rather than the hold being released. Demonstrated by `issue_demand:
     // IDENTIFY and the stalled-read retry alternate by superframe parity ...`, whose even-
     // superframe retry section asserts that sending a stalled node back to Identifying is ALL
-    // such a superframe issues.
-    if (!unreachable_fallback_pass_) {
+    // such a superframe issues. Nor in a turn, for the first of those reasons: what they issue
+    // would be some other node's.
+    if (!unreachable_fallback_pass_ && turn_node_ == kBusNodeId) {
         const bool retry_first = (superframe_ & 1u) != 0u;
         // `pass < 2u` -> `pass <= 2u` adds a third pass, and for pass >= 1 `retry` is
         // !retry_first, so it repeats pass 1's call. That call returned Nothing (anything else
@@ -738,10 +814,6 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
                 return outcome;
             }
         }
-    }
-    if (floor) {
-        // The floor deferred the event ring and nothing else could be issued: the slot goes to it.
-        return drain_events(now_us);
     }
     return Resume::Nothing;
 }
@@ -995,16 +1067,25 @@ bool CoreEngine::target_unreachable(uint8_t node_id) const {
     if (idx == kNoNodeIndex || !nodes_[idx].in_use) {
         return false;
     }
-    if (nodes_[idx].suspect_or_worse) {
-        return true;
-    }
-    // Not redundant with the flag: degrade_nodes_behind() marks Discovered modules only, so a node
-    // still in ReadingDescriptor behind a down backplane carries none. trunk §7's own states.
-    const link::HealthState bridge = health_.state(nodes_[idx].backplane_addr);
+    // Neither is redundant: degrade_nodes_behind() marks Discovered modules only, so a node still
+    // in ReadingDescriptor behind a down backplane carries no flag of its own.
+    return nodes_[idx].suspect_or_worse || bridge_unreachable(nodes_[idx]);
+}
+
+bool CoreEngine::bridge_unreachable(const NodeRecord& node) const {
+    const link::HealthState bridge = health_.state(node.backplane_addr); // trunk §7's own states
     return bridge == link::HealthState::SUSPECT || bridge == link::HealthState::OFFLINE;
 }
 
+bool CoreEngine::unreachable_on_own_account(uint8_t node_id) const {
+    const NodeRecord& node = nodes_[node_index(node_id)]; // called with module ids only
+    return node.in_use && node.suspect_or_worse && !bridge_unreachable(node);
+}
+
 bool CoreEngine::held_as_unreachable(uint8_t node_id) const {
+    if (turn_node_ != kBusNodeId) {
+        return node_id != turn_node_; // a turn is one module's (issue_unreachable_turn())
+    }
     if (!target_unreachable(node_id)) {
         return false;
     }
@@ -1017,6 +1098,17 @@ bool CoreEngine::held_as_unreachable(uint8_t node_id) const {
 }
 
 template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window) {
+    if (turn_node_ != kBusNodeId) {
+        // The turn's own FIRST item, so that its writes keep their order; every other item keeps
+        // its place and is held (held_as_unreachable()).
+        for (size_t i = 0; i < window; ++i) {
+            if (ring.at(i).node_id == turn_node_) {
+                ring.bring_to_front(i);
+                return;
+            }
+        }
+        return;
+    }
     const size_t none = window;
     size_t demoted = none; // the first item whose target is demoted but reachable
     for (size_t i = 0; i < window; ++i) {
@@ -1039,7 +1131,8 @@ template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, siz
     // once no demand traffic of ANY ring wants this superframe (held_as_unreachable(), and
     // issue_demand()'s fallback pass is what establishes it). A ring that served nobody would
     // strand a module unreachable on its OWN account: only a module-addressed answer recovers it
-    // (note_module_outcome()), and nothing else addresses it.
+    // (note_module_outcome()), and while reachable work never ends nothing but the turn once per 10
+    // superframes addresses it (issue_unreachable_turn()).
 }
 
 CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
