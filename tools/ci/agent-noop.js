@@ -508,4 +508,29 @@ async function finalize({ github, context, core, env }) {
   core.setFailed(`agent-noop: review-fix on #${pr} produced nothing after ${spent} — ${env.REASON || 'no output'}; attempt ${attempt}, needs-human ${escalated ? 'applied' : 'NOT applied'}, job failed (#361).`);
 }
 
-module.exports = { detect, finalize, readFigures, isVerdict, isFixer, retryBudget, closingRefs, closingIssues };
+// #1505: `--model` says what was asked for; the result record's `modelUsage` says what ran. A dated
+// or context-suffixed form of the pinned id is the same model; any other id is not.
+function checkModel({ core, env }) {
+  if (!env.EXEC_FILE) { core.setFailed('model-check: no execution file — the model used is unknown'); return; }
+  if (!env.PINNED) { core.setFailed('model-check: PINNED is empty — nothing to compare against'); return; }
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(env.EXEC_FILE, 'utf8')); }
+  catch (e) { core.setFailed(`model-check: execution file unreadable (${e.message}) — the model used is unknown`); return; }
+  const rec = [].concat(raw).reverse().find(x => x && typeof x === 'object' && x.modelUsage);
+  if (!rec) { core.setFailed('model-check: the execution file has no modelUsage — the model used is unknown'); return; }
+  const used = Object.keys(rec.modelUsage);
+  const same = id => id.startsWith(env.PINNED) && /^(-\d{8})?(\[[^\]]*\])?$/.test(id.slice(env.PINNED.length));
+  if (used.some(same)) {
+    // The action's helper model is normal beside the pin; one that wrote more than the pin is not.
+    // A record with no counts is judged by its ids alone; a count that is present but unusable fails.
+    const bad = used.find(id => { const u = rec.modelUsage[id]; return !u || (u.outputTokens !== undefined && !(Number.isFinite(u.outputTokens) && u.outputTokens >= 0)); });
+    if (bad) { core.setFailed(`model-check: unusable output count for ${bad} — the model used is unknown`); return; }
+    const out = pick => used.filter(pick).reduce((n, id) => n + (rec.modelUsage[id].outputTokens || 0), 0);
+    if (out(same) >= out(id => !same(id))) { core.info(`model-check: ran on ${env.PINNED}`); return; }
+    core.setFailed(`model-check: pinned to ${env.PINNED} but other models wrote most of the output (${used.join(', ')}) (#1505). The agent's work is kept.`);
+    return;
+  }
+  core.setFailed(`model-check: pinned to ${env.PINNED} but the run used ${used.join(', ') || 'no model'} (#1505). The agent's work is kept; check the pin.`);
+}
+
+module.exports = { checkModel, detect, finalize, readFigures, isVerdict, isFixer, retryBudget, closingRefs, closingIssues };

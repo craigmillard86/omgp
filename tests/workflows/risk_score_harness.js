@@ -82,6 +82,12 @@ const tierOf = w => (w.applied.find(l => /^risk:t[0-3]$/.test(l)) || '').replace
   w = world([F('specs/003-host-core-engine/data-model.md', 4, 0)]);             await run(w);
   check('a Spec Kit data-model.md is not escalated', tierOf(w) === '0');
 
+  // #1499: a skill or .claude/settings.json tells an agent what to do, as CLAUDE.md does.
+  for (const p of ['.claude/skills/speckit-plan/SKILL.md', '.claude/settings.json', 'CLAUDE.md', 'tools/.claude/skills/x/SKILL.md', 'sim/CLAUDE.md']) {
+    w = world([F(p, 4, 0)]);                                                    await run(w);
+    check(`${p} -> T3`, tierOf(w) === '3');
+  }
+
   // --- the holes round 1 found --------------------------------------------------------------
   // The Python suite is test content too: it drives every workflow harness in the repo.
   w = world([F('tools/refimpl/test_agent_noop.py', 0, 106, 'removed')]); await run(w);

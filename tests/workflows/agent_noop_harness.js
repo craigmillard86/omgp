@@ -662,6 +662,34 @@ const during = '2026-09-12T10:00:30Z';
     REASON: 'the fixer commented during the run' } });
   check('fix finalize: ONLY_COMMENT and REFS_CHANGED together — the reference change wins and the job fails', typeof w.outputs.__failed === 'string' && said(w, /comment:.*closing reference/i) && w.state.labels.includes('needs-human'));
 
+  // --- #1505: the model a run used is the one it was pinned to -------------------------------
+  // The record's shape is the one run 52004248569 printed: modelUsage keyed by model id, the
+  // action's own small helper model beside the pinned one.
+  const PIN = 'claude-opus-5-6';
+  const model = (rec, env = {}) => {
+    const w = world({});
+    require('../../tools/ci/agent-noop.js').checkModel({core: w.core, env: {PINNED: PIN, EXEC_FILE: rec === null ? '' : execFile(rec), ...env}});
+    return w.outputs.__failed;
+  };
+  check('model: the pinned id was used, beside a helper model -> passes', model({num_turns: 3, modelUsage: {'claude-haiku-5-5': {}, [PIN]: {}}}) === undefined);
+  check('model: the pinned id with a date or a context suffix -> passes',
+        model({num_turns: 3, modelUsage: {[PIN + '-20261120']: {}}}) === undefined && model({num_turns: 3, modelUsage: {[PIN + '[1m]']: {}}}) === undefined);
+  check('model: only another model was used -> fails, naming both', /claude-opus-5-6/.test(model({num_turns: 3, modelUsage: {'claude-opus-5-5': {}}})) && /claude-opus-5-5/.test(model({num_turns: 3, modelUsage: {'claude-opus-5-5': {}}})));
+  check('model: a longer id that merely starts with the pin -> fails', /claude-opus-5-6/.test(model({num_turns: 3, modelUsage: {'claude-opus-5-6': {}}}, {PINNED: 'claude-opus-5'})));
+  check('model: no modelUsage in the record -> fails, since nothing was checked', /modelUsage/.test(model({num_turns: 3})));
+  check('model: no execution file -> fails, since the model is unknown', /unknown/.test(model(null)));
+  check('model: another model did most of the output -> fails', /most/.test(model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 0}, 'claude-opus-5-5': {outputTokens: 180000}}})));
+  check('model: the pin did most of the output -> passes', model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 900}, 'claude-haiku-5-5': {outputTokens: 40}}}) === undefined);
+  // Counts that are present but unusable are not evidence that the pin did the work.
+  for (const bad of [{outputTokens: '180000 tokens'}, {outputTokens: -1}, null])
+    check(`model: an unusable count for another model (${JSON.stringify(bad)}) -> fails, without crashing`,
+          /unusable/.test(model({num_turns: 3, modelUsage: {[PIN]: {outputTokens: 5}, 'claude-opus-5-5': bad}})));
+  check('model: an empty modelUsage -> fails', /no model/.test(model({num_turns: 3, modelUsage: {}})));
+  // The execution file is a message array in practice; the LAST record carries the totals.
+  check('model: an array is judged by its last record', model([{modelUsage: {[PIN]: {}}}, {num_turns: 3, modelUsage: {'claude-opus-5-5': {}}}]) !== undefined
+        && model([{modelUsage: {'claude-opus-5-5': {}}}, {num_turns: 3, modelUsage: {[PIN]: {}}}]) === undefined);
+  check('model: no pin given -> fails', /PINNED/.test(model({num_turns: 3, modelUsage: {[PIN]: {}}}, {PINNED: ''})));
+
   for (const [n, ok] of results) console.log((ok ? 'ok   ' : 'FAIL ') + n);
   console.log(`${results.filter(r => r[1]).length}/${results.length} cases passed`);
 })();
