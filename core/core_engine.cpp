@@ -1096,12 +1096,18 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
         // must not be issued. Without this test the whole fix below would MISADDRESS: the
         // departed slot's id goes back to the pool at once, the next newly occupied slot is
         // assigned the lowest free id, and the parked item would then find a Discovered node at
-        // its own id and send that module a SET_PARAM nobody asked it for. Demonstrated: with
-        // this condition dropped, `User Story 1 AS3: an unreportable dropped operation does not
-        // stop the engine discovering another slot` fails on its queue-depth assertion, because
-        // the parked item leaves the ring by being issued to the module in the spare slot.
+        // its own id and send that module a SET_PARAM nobody asked it for. Since #1470 the
+        // generation test below refuses that item as well; what this one decides alone is an item
+        // parked while its OWN enrolment was not Discovered. Demonstrated: with this condition
+        // dropped, `#1470: a parked Set is never issued, even to the SAME enrolment once it is
+        // Discovered again` fails.
+        // The generation LAST (#1470, maintainer ruling 2026-12-26, item 7): the id is assigned and
+        // Discovered, but to another enrolment than the one the operation was accepted for (spec
+        // FR-009/FR-010), so issuing it would write to, or read, a module nobody asked about.
+        // Both kinds: set_param() and get_param() each capture it.
         if (item.retired || idx == kNoNodeIndex || !nodes_[idx].in_use ||
-            nodes_[idx].discovery != DiscoveryState::Discovered) {
+            nodes_[idx].discovery != DiscoveryState::Discovered ||
+            nodes_[idx].enrol_generation != item.enrol_generation) {
             // The slot emptied under a queued operation (FR-010): dropped rather than
             // misaddressed — but REPORTED, never dropped in silence. FR-023 owes the
             // application an outcome for every operation the engine accepted, and FR-024 owes
@@ -3541,6 +3547,7 @@ CoreStatus CoreEngine::get_param(uint8_t node_id, uint8_t param_id, uint8_t scop
     ParamOpItem item{};
     item.node_id = node_id;
     item.kind = ParamOpItem::Kind::Get;
+    item.enrol_generation = nodes_[node_index(node_id)].enrol_generation; // #1470
     item.param_id = param_id;
     item.scope = scope;
     item.request_id = id;
