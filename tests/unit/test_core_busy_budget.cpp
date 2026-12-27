@@ -1607,6 +1607,27 @@ TEST_CASE("#1240 (trunk §7, amended 2026-12-22): a backplane whose own AND brid
     CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
 }
 
+TEST_CASE(
+    "#1240 (ruling 2026-12-27): readable bridged answers keep a backplane ENROLLED though its "
+    "own answers are all undecodable — and without them it goes SUSPECT") {
+    // Pins the ruled reading, not a wish: such a backplane is not reported at all until #1534.
+    const bool bridges = GENERATE(true, false); // `false` is the control
+    INFO("bridges " << bridges);
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t round = 0; round < 100u; ++round) {
+        for (uint32_t i = 0; i < kRun; ++i) {
+            poll(b.rig, undecodable_from(kBp), t++);
+        }
+        if (bridges) {
+            bridged(b.rig, b.module, internal_error_from(b.module), t++);
+        }
+    }
+    CHECK(bp_health(b.rig) ==
+          (bridges ? omgp::link::HealthState::ENROLLED : omgp::link::HealthState::SUSPECT));
+    CHECK(b.reports(LifecycleKind::BackplaneSuspect) == (bridges ? 0u : 1u));
+}
+
 TEST_CASE("#1240 (trunk §6): an undecodable answer enrols nobody, however many there are") {
     BusyRig b;
     const uint8_t stranger = static_cast<uint8_t>(kBp + 1u);
