@@ -831,8 +831,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // window, not that target's cost (see complete_request()).
     void account_overrun(uint64_t duration_us, TxKind kind);
     // Records one charge event in the target's window and applies FR-028's rule to it: demoted on
-    // N overruns within its last M charges, cleared by one charge back inside the share
-    // (data-model.md §9; N and M are core_engine.cpp's own constants).
+    // N overruns within its last M charges, cleared by an honest charge that leaves fewer
+    // than N there (data-model.md §9; N and M are core_engine.cpp's own constants).
     void set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive, uint8_t& history,
                      bool& demoted, bool over);
 
