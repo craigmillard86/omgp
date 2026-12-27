@@ -287,12 +287,15 @@ choices", item 4.)* One exception to "channel switches first": after a module's 
 **refused** (an `ERROR` answer, #1123), its next switch waits for the events that were already queued
 at the refusal, and for no later one. In each demand phase it is passed over if the event that would
 go out next is one of those. It is not passed over when no event was queued at the refusal, when those
-left cannot be issued (the node is faulted, backed off or has had its turn), when a later event would
-go out ahead of them (FR-028), or when the FR-020 floor defers the event ring. So non-event work never
+left cannot be issued (the node is faulted, backed off, has had its turn or is held as unreachable,
+#1352), when a later event would go out ahead of them (FR-028), or when the FR-020 floor defers the event ring. So non-event work never
 precedes a queued retry. While the retry is queued, wherever FR-028 has put it in the ring, each other
-module sends at most one switch ahead of it. The retry therefore waits for at most one demand item for
-each event queued at the refusal and one for each other module; a module enrolled again counts as
-another one. A settled or timed-out switch earns no wait. With no retry queued nothing changes: a
+module sends at most one switch ahead of it, but for a turn. The retry therefore waits, while its module
+is reachable, for at most one demand item for each event queued at the refusal, one for each other
+module, and the turns of unreachable modules (at most one in 10 superframes, #1352); a module enrolled
+again counts as another one. A retry whose own module is unreachable is held like any other item of
+that module, and holds no other module's switch back. In a turn it gives way only to its own module's
+event. A settled or timed-out switch earns no wait. With no retry queued nothing changes: a
 module whose switches keep settling still goes ahead of every event, and of a demoted module's ordinary
 switch, for as long as it does. Which case or argument each part rests on is tabled in the 2026-12-27
 "#1431: the yield after a refused channel switch, as applied" entry of `docs/OPEN-QUESTIONS.md`. The

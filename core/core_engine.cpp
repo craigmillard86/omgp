@@ -1470,9 +1470,10 @@ uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
     // ring order, those not demoted first, and then the unreachable ones, demoted or not. An item
     // it skips goes behind all of them, so the first of each kind that can be sent is the one it
     // finds. Whatever held_as_unreachable() keeps back does not go out in this pass (#1352): every
-    // unreachable target's on the first pass, and in a turn every module's but the turn's own.
+    // unreachable target's on the first pass, and in a turn every module's but the turn's own. An
+    // unreachable target's therefore never meets a reachable one's here: the fallback pass runs
+    // only when the first one found no reachable event that could be sent.
     uint64_t demoted = UINT64_MAX;
-    uint64_t unreachable = UINT64_MAX;
     for (size_t i = 0; i < event_queue_.size(); ++i) {
         const EventDrainItem& item = event_queue_.at(i);
         const size_t idx = node_index(item.node_id);
@@ -1482,15 +1483,12 @@ uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
             busy_backoff_holds(item.node_id, now_us) || held_as_unreachable(item.node_id)) {
             continue;
         }
-        if (target_unreachable(item.node_id)) {
-            unreachable = unreachable == UINT64_MAX ? item.order : unreachable;
-        } else if (target_demoted(item.node_id)) {
-            demoted = demoted == UINT64_MAX ? item.order : demoted;
-        } else {
+        if (target_unreachable(item.node_id) || !target_demoted(item.node_id)) {
             return item.order;
         }
+        demoted = demoted == UINT64_MAX ? item.order : demoted;
     }
-    return demoted != UINT64_MAX ? demoted : unreachable;
+    return demoted;
 }
 
 uint64_t CoreEngine::oldest_queued_retry() const {

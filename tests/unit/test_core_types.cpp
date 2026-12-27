@@ -309,6 +309,12 @@ TEST_CASE("Ring::bring_to_front moves one item to the front and keeps every othe
         ring.bring_to_front(0);
         CHECK(contents() == std::vector<uint8_t>{10u, 11u, 12u, 13u});
     }
+    SECTION("to a place behind the front: the items before it stay (#1431)") {
+        ring.bring_to_front(3, 1);
+        CHECK(contents() == std::vector<uint8_t>{10u, 13u, 11u, 12u});
+        ring.bring_to_front(0, 2); // nearer the front than `to`: left alone
+        CHECK(contents() == std::vector<uint8_t>{10u, 13u, 11u, 12u});
+    }
     SECTION("an index at or past size() changes nothing") {
         REQUIRE(ring.pop(out)); // partly filled, so index 3 is out of range but inside storage
         ring.bring_to_front(3);

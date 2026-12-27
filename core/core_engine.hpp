@@ -438,6 +438,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // within it the switch ring, the event ring and everything else each go first in one sweep of
     // the ids out of three (turn_source_). So with N such modules owed demand each has a turn
     // within N turns, and each of its three kinds within 3N: by construction of the two cursors.
+    // The exception is a refused switch's retry, which gives a turn to its own module's older event
+    // (#1431, drain_channel_switches()).
     // The bound in superframes, 10 x N and 30 x N, is demonstrated by `#1352: several unreachable
     // modules take turns ...` for N = 3; it counts superframes that open with the module's own
     // backplane up, and a bus fault stops all demand (trunk §7) and so any turn.
@@ -840,17 +842,29 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // already queued at the refusal. A later event does not hold it (ruling 2026-12-27,
     // "Maintainer rulings on five design choices", item 4). With no such
     // event it is not passed over. Any other module's switch goes out ahead of a queued retry at
-    // most ONCE: once that module has sent one, its next stays behind (switch_sent_before).
+    // most ONCE, turns apart (#1352): once that module has sent one, its next stays behind
+    // (switch_sent_before).
     //
-    // THE BOUND ON A RETRY'S WAIT, from its acceptance: at most one demand item for each event
-    // queued at the refusal, and one for each other module. By construction. While it is queued, a
-    // demand phase sends another module's switch (once each), or sends the retry, or finds that the
-    // oldest retry gives way and sends the event it gives way to. If this retry is held behind that
-    // older one, its own refusal came after the older one's, so the event was queued at both. A
-    // phase that sends nothing for want of budget ends the superframe, and the next one's first
-    // item always fits. FR-028 changes the order of these and not their number. Checked by `#1431:
-    // the bound on every retry's wait ...` over the combinations it lists. A module released and
-    // enrolled again counts as another module, each time.
+    // THE BOUND ON A RETRY'S WAIT, from its acceptance and while its module is reachable: at most
+    // one demand item for each event queued at the refusal, one for each other module, and the
+    // turns of unreachable modules, at most one in 10 superframes (#1352). By construction. While
+    // it is queued, a demand phase is a turn, or sends another module's switch (once each), or
+    // sends the retry, or finds that the oldest reachable retry gives way and sends the event it
+    // gives way to. If this retry is held behind that older one, its own refusal came after the
+    // older one's, so the event was queued at both. The fallback pass (issue_demand()) is not
+    // reached. A phase that sends nothing for want of budget ends the superframe, and the next
+    // one's first item always fits. FR-028 changes the order of these and not their number. Checked
+    // by `#1431: the bound on every retry's wait ...` and, with turns, by `#1431/#1352: turns add
+    // at most themselves ...`, for what they list. A module released and enrolled again counts as
+    // another module, each time.
+    //
+    // WHILE THE RETRY'S OWN MODULE IS UNREACHABLE (#1352) that count stops: the retry is held,
+    // holds nobody else back (oldest_queued_retry()), and goes out in a fallback or a turn. In both
+    // it still gives way to an event queued at the refusal that would go out in that same pass; in
+    // a turn that is its own module's alone, so the turn is spent on that module either way. That
+    // costs a retry one more round of its module's three kinds of demand: a turn within 6N turns
+    // and not 3N, for N such modules, by construction. A module behind a down backplane gets no
+    // turns, so its retry has no bound until the backplane is back.
     //
     // WHAT IS NOT BOUNDED, before #1431 or by it: with no retry queued, a module whose switches
     // keep settling (or timing out) is served ahead of every event for ever, and ahead of a demoted
@@ -872,13 +886,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // The floor's own inputs are untouched: a pending switch is not counted in
     // non_event_demand_pending(), which would defer events for work the floor does not arbitrate.
     Resume drain_channel_switches(uint64_t now_us);
-    // The EventDrainItem::order of the item drain_events() would issue now, budget aside, or
-    // UINT64_MAX when there is none: the same order and the same tests, read-only. #1431's yield
-    // asks this together with event_floor_defers(), so a switch never waits for an event that is
-    // not going to be sent.
+    // The EventDrainItem::order of the item drain_events() would issue in this pass or turn, budget
+    // aside, or UINT64_MAX when there is none: the same order and the same tests, read-only.
+    // #1431's yield asks this together, outside a turn, with event_floor_defers(), so a switch
+    // never waits for an event that is not going to be sent.
     uint64_t next_event_order(uint64_t now_us) const;
     // The ChannelSwitchItem::order of the oldest queued switch whose module had its last one
-    // refused (#1431), or UINT64_MAX when there is none. Read-only, over the whole ring.
+    // refused (#1431) and that is not held as unreachable (#1352), or UINT64_MAX when there is
+    // none. Read-only, over the whole ring.
     uint64_t oldest_queued_retry() const;
     // Brings to the head of `ring` the first of its `window` leading items whose target is neither
     // demoted (FR-028) nor unreachable (R-07's #1352 amendment); failing that, the first whose

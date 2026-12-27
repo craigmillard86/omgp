@@ -387,6 +387,13 @@ that arrives after the refusal can go after the retry (**measured**: 1 superfram
 modules, 56 behind 111, with no floor and no demotion). With no retry queued, a module whose switches
 keep settling still goes ahead of every event, as before.
 
+With #1352's hold (below) the same rules read what can go out in that pass. A retry gives way only to an
+event that is not held, and a retry held with its unreachable module holds no other module back. In a
+fallback or a turn it can still give way, in a turn only to its own module's event, so no turn is lost.
+The wait above then counts only while the retry's module is reachable, plus the turns of unreachable
+modules, at most one in 10 superframes. **By construction**; **demonstrated by** the `#1431/#1352: ...`
+cases for what they list.
+
 **Amendment (2026-12-27, #1352): demand for an unreachable target is held and rotated past.**
 Maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core
 backlog", item 4. In every one of the four rings, an item whose target is unreachable loses its
