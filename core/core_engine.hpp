@@ -238,6 +238,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // (2026-12-22, red team round 2); its ruling is PENDING a maintainer, not given.
     // Demonstrated by `#1066/#1061: an owed health report is never counted as a lost delivery ...`
     // and the two `... CANCELLED by ...` cases beside it.
+    // A refused presence event (NodeDiscovered, NodeRediscovered) IS counted, once, although it too
+    // is owed and offered again (#1461): it can still be lost, if its module leaves first. So it
+    // may be counted here and arrive later. Demonstrated by `#1461: a presence event the full §8a
+    // ring refuses is re-offered until it lands, once, and counted once`.
     uint32_t dropped_lifecycle_deliveries() const;
     uint32_t dropped_param_result_deliveries() const;
     // #1355 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
@@ -725,7 +729,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // was told of has closed, then NodeSuspect, then NodeOffline — and stops at the first one the
     // ring cannot take, so that report stays OWED instead of being latched as delivered. Called
     // identically from the transition itself and from the per-superframe re-offer: there is no
-    // state in which a report is enqueued one way and not the other.
+    // state in which a report is enqueued one way and not the other. Offers nothing while the
+    // node's presence event is owed (#1461), so the application is told of a module before it is
+    // told anything about that module's health.
     void report_node_health(NodeRecord& node, uint8_t node_id);
     // The one push site of the three kinds, and the reason an owed report costs no drop count:
     // pushes ONLY into a ring with room, so §8a's counters never move for a notice that is still
@@ -837,6 +843,14 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     void attach_descriptor(DescriptorCacheEntry& entry);
     void release_descriptor(NodeRecord& node);
     void mark_discovered(NodeRecord& node, uint8_t node_id, const DescriptorCacheEntry& entry);
+    // #1461: offers a Discovered node's presence event to the §8a ring and records the answer: an
+    // accepted one marks the id as known to the application (NodeRecord::ever_discovered), a
+    // refused one is counted and left owed (presence_owed). mark_discovered() makes the first
+    // offer, reoffer_presence() every later one.
+    void offer_presence(NodeRecord& node, uint8_t node_id);
+    // Once per superframe from open_superframe(), ahead of reoffer_node_health(): offers each owed
+    // presence event again, and only into a ring with room, so a re-offer is never counted.
+    void reoffer_presence();
 
     // data-model.md §9 / R-11: this target's own measured cost if it has one, else the
     // worst-case wire time at the rate now in use — never a fixed per-item constant.
