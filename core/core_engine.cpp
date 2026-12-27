@@ -603,10 +603,14 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // spec FR-011, AHEAD of all three of R-07's rings. The position is argued at
     // drain_channel_switches()' declaration (core_engine.hpp) rather than derived from FR-020,
     // which orders only the three; the short of it is that a switch is an application request whose
-    // own FR-012 window is already running, and that this ring — one item per node, no re-queue,
-    // no re-issue — cannot hold the demand phase the way the event ring can. Before the FR-020
-    // floor is even consulted, deliberately: the floor arbitrates between the event ring and the
-    // non-event work it can starve, and a switch competes with neither.
+    // own FR-012 window is already running. The exception is #1431's (ruling 2026-12-26, item 5):
+    // the next switch of a module whose last one was REFUSED is passed over while an event
+    // queued before that refusal can be issued, because the application's retries could otherwise
+    // refill this ring without end. Still called before the floor below is consulted, deliberately:
+    // the floor arbitrates between the event ring and the non-event work it can starve, and a
+    // switch is neither. The yield itself does read the floor (drain_channel_switches()), so a
+    // switch gives way only to an event that is going out in THIS phase and never to the non-event
+    // work behind it.
     const Resume switch_outcome = drain_channel_switches(now_us);
     if (switch_outcome != Resume::Nothing) {
         return switch_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
@@ -1097,10 +1101,12 @@ bool CoreEngine::held_as_unreachable(uint8_t node_id) const {
     return demand_issued_ || !unreachable_fallback_pass_;
 }
 
-template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window) {
+template <typename Ring_>
+void CoreEngine::rotate_past_deferred(Ring_& ring, size_t window, size_t first) {
     if (turn_node_ != kBusNodeId) {
         // The turn's own FIRST item, so that its writes keep their order; every other item keeps
-        // its place and is held (held_as_unreachable()).
+        // its place and is held (held_as_unreachable()). `first` is not asked: it is past 0 only
+        // once the turn's own switch has given way, and then every other switch is held.
         for (size_t i = 0; i < window; ++i) {
             if (ring.at(i).node_id == turn_node_) {
                 ring.bring_to_front(i);
@@ -1112,12 +1118,12 @@ template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, siz
     const size_t none = window;
     size_t demoted = none; // the first item whose target is demoted but reachable
     for (size_t i = 0; i < window; ++i) {
-        const uint8_t node_id = ring.at(i).node_id;
+        const uint8_t node_id = ring.at(first + i).node_id;
         if (target_unreachable(node_id)) {
             continue;
         }
         if (!target_demoted(node_id)) {
-            ring.bring_to_front(i);
+            ring.bring_to_front(first + i, first);
             return;
         }
         if (demoted == none) {
@@ -1125,7 +1131,7 @@ template <typename Ring_> void CoreEngine::rotate_past_deferred(Ring_& ring, siz
         }
     }
     if (demoted != none) {
-        ring.bring_to_front(demoted);
+        ring.bring_to_front(first + demoted, first);
     }
     // Otherwise every target in the window is unreachable and the original head is served anyway,
     // once no demand traffic of ANY ring wants this superframe (held_as_unreachable(), and
@@ -1459,6 +1465,53 @@ CoreEngine::Resume CoreEngine::drain_params(uint64_t now_us) {
     return Resume::Nothing;
 }
 
+uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
+    // What drain_events() would send: rotate_past_deferred() offers it the reachable targets in
+    // ring order, those not demoted first, and then the unreachable ones, demoted or not. An item
+    // it skips goes behind all of them, so the first of each kind that can be sent is the one it
+    // finds. Whatever held_as_unreachable() keeps back does not go out in this pass (#1352): every
+    // unreachable target's on the first pass, and in a turn every module's but the turn's own. An
+    // unreachable target's therefore never meets a reachable one's here: the fallback pass runs
+    // only when the first one found no reachable event that could be sent.
+    uint64_t demoted = UINT64_MAX;
+    for (size_t i = 0; i < event_queue_.size(); ++i) {
+        const EventDrainItem& item = event_queue_.at(i);
+        const size_t idx = node_index(item.node_id);
+        if (idx == kNoNodeIndex || !nodes_[idx].in_use ||
+            nodes_[idx].discovery != DiscoveryState::Discovered || nodes_[idx].event_faulted ||
+            nodes_[idx].event_drained_superframe == superframe_ ||
+            busy_backoff_holds(item.node_id, now_us) || held_as_unreachable(item.node_id)) {
+            continue;
+        }
+        if (target_unreachable(item.node_id) || !target_demoted(item.node_id)) {
+            return item.order;
+        }
+        demoted = demoted == UINT64_MAX ? item.order : demoted;
+    }
+    return demoted;
+}
+
+uint64_t CoreEngine::oldest_queued_retry() const {
+    uint64_t oldest = UINT64_MAX;
+    // The one caller has tested the ring for empty, and at() answers an index past the end with
+    // the head, so a pass too many looks at the head twice.
+    // mutant-ok(equivalent, cxx_lt_to_le): an extra pass repeats the head; see above.
+    for (size_t i = 0; i < channel_queue_.size(); ++i) {
+        const ChannelSwitchItem& item = channel_queue_.at(i);
+        // A queued item's id is always in the module window: select_channel() is the ring's only
+        // writer. A released node's record has no mark (FR-010), so its item is not counted. Nor is
+        // a retry held back with its unreachable module (#1352): it goes out neither now nor after
+        // whatever waited for it, so it must hold nobody else back.
+        const bool retry = nodes_[node_index(item.node_id)].switch_yields_to_before != 0u &&
+                           !held_as_unreachable(item.node_id);
+        // mutant-ok(equivalent, cxx_lt_to_le): no two items have the same order.
+        if (retry && item.order < oldest) {
+            oldest = item.order;
+        }
+    }
+    return oldest;
+}
+
 CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // mutant-ok(equivalent, cxx_replace_scalar_call): an empty ring returns Nothing either way.
     if (channel_queue_.empty()) {
@@ -1473,21 +1526,44 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // through at(0).
     // mutant-ok(equivalent, cxx_replace_scalar_call): a larger bound repeats spent passes.
     const size_t passes = channel_queue_.size();
+    // #1431: the event that would go out IN THIS DEMAND PHASE if a refused module's next switch
+    // gave way, UINT64_MAX for none. The switch gives way only if that event was queued before the
+    // refusal. Read
+    // once: nothing in this loop changes the event ring or the floor. The FR-020 floor is part of
+    // the question, not a separate one: in the superframe after an event drain the floor defers the
+    // event ring behind the non-event work (issue_demand()), so yielding there would pass the
+    // switch over for an event that is not going out and hand the slot to an IDENTIFY, a descriptor
+    // chunk or a parameter operation instead — work the ruling (2026-12-26, item 5: "pending events
+    // go before that module's next switch") does not put ahead of it and FR-011 puts behind it. In
+    // a floor superframe the switch therefore goes out and the event keeps the place the floor gave
+    // it; the superframe after is not a floor one (event_floor_defers() spans exactly one), so the
+    // event is never held for more than it.
+    // A turn (#1352) has no floor: issue_unreachable_turn() offers its module's event next whether
+    // or not the superframe is a floor one, and next_event_order() names no other module's.
+    const bool floor = turn_node_ == kBusNodeId && event_floor_defers();
+    const uint64_t next_event = floor ? UINT64_MAX : next_event_order(now_us);
+    // Items passed over for that reason. They stay where they are, at the front, so this is also
+    // the position of the next item to look at.
+    size_t yielded = 0;
+    // The oldest retry in the WHOLE ring, wherever FR-028's rotation above has put it, and whether
+    // or not it has an event to wait for: a demoted retry is behind the others either way.
+    const uint64_t oldest_retry = oldest_queued_retry();
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
         // A SECOND bound, against the count above being wrong rather than against anything this
-        // loop can do: at the i-th pass at most i items have gone, so the ring cannot empty before
-        // the last. Unreachable as written; kept because reading popped storage through at(0)
-        // would address a ghost node rather than fail visibly.
-        // mutant-ok(equivalent, cxx_replace_scalar_call): unreachable while passes == size().
-        if (channel_queue_.empty()) {
-            return Resume::Nothing; // every item was dropped by the checks below
+        // loop can do: at the i-th pass exactly i items have been dropped or passed over, so one is
+        // left to look at. Unreachable as written; kept because at() answers an index past the end
+        // with the head, which would be issued out of turn rather than fail visibly.
+        // mutant-ok(equivalent, cxx_ge_to_gt, cxx_replace_scalar_call): unreachable; see above.
+        if (yielded >= channel_queue_.size()) {
+            return Resume::Nothing; // every item was dropped or passed over by the checks below
         }
-        rotate_past_deferred(channel_queue_, passes - i);
+        // Only among the items not looked at yet: those passed over stay where they are, in front.
+        rotate_past_deferred(channel_queue_, passes - i, yielded);
         // Peeked, not popped, for FR-005's reason: an item this superframe cannot afford keeps its
         // PLACE in the ring (carry-over by identity), and popping it merely to look at it would put
         // it behind every item queued after it.
-        const ChannelSwitchItem item = channel_queue_.at(0);
+        const ChannelSwitchItem item = channel_queue_.at(yielded);
         const size_t idx = node_index(item.node_id);
         if (idx == kNoNodeIndex || !nodes_[idx].in_use ||
             nodes_[idx].discovery != DiscoveryState::Discovered ||
@@ -1521,14 +1597,26 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // The residue this note used to record — a settle accepted on the channel byte alone
             // cancelling a later, still-queued request to the SAME channel — is closed by #1124's
             // switch_issued/switch_seq test in settle_matches() (ruling 2026-12-20, item 2).
-            ChannelSwitchItem dropped{};
-            (void)channel_queue_.pop(dropped);
+            forget_queued_switch(item.node_id);
             continue;
         }
         if (held_as_unreachable(item.node_id)) {
             return Resume::Nothing; // held, not refused; its FR-012 window is still unarmed
         }
         NodeRecord& node = nodes_[idx];
+        if (next_event < node.switch_yields_to_before) {
+            ++yielded; // #1431: keeps its place; that event was queued before the refusal
+            continue;
+        }
+        if (node.switch_sent_before > oldest_retry) {
+            // #1431: this module has sent a switch since that retry was accepted. Another would
+            // bring neither the retry nor its event any nearer, so a module whose switches keep
+            // settling could hold both back for ever. It waits until that retry has gone. The
+            // oldest retry's own module is never held here: it has sent nothing since. So in a turn
+            // (#1352), where no other module's retry is counted, this holds nothing.
+            ++yielded;
+            continue;
+        }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
             return Resume::Refused; // FR-005: carried over at the head, keeping its place
         }
@@ -1563,9 +1651,8 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             // branch and that wedge is the unreachability argument above; the earlier claim here
             // that "FR-013's deadline still answers the caller" was made false by round 2's move of
             // the arming to issuance (review round 3 on PR #1085) and is withdrawn.
-            ChannelSwitchItem dropped{};
-            // mutant-ok(equivalent, cxx_replace_scalar_call): unreachable branch; see above.
-            (void)channel_queue_.pop(dropped);
+            // mutant-ok(equivalent, cxx_remove_void_call): unreachable branch; see above.
+            forget_queued_switch(item.node_id);
             continue;
         }
         // The L3 seq this request is about to carry, read BEFORE begin_request() increments the
@@ -1576,8 +1663,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
         const uint8_t issuing_seq = l3_seq_;
         if (begin_request(node.backplane_addr, item.node_id, OP_SELECT_CHANNEL, payload,
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
-            ChannelSwitchItem issued{};
-            (void)channel_queue_.pop(issued); // removed only once it is actually on the wire
+            forget_queued_switch(item.node_id); // removed only once it is actually on the wire
+            node.switch_sent_before = next_switch_order_;
+            node.switch_yields_to_before = 0; // #1431: the yield was this switch's alone
             // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
             // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
             // request has reached the wire at all — settle_matches() refuses a settle for a switch
@@ -2603,7 +2691,9 @@ void CoreEngine::queue_event_drain(NodeRecord& node, uint8_t node_id) {
     }
     EventDrainItem item{};
     item.node_id = node_id;
+    item.order = next_event_order_;
     if (event_queue_.push(item)) {
+        ++next_event_order_;
         node.event_drain_pending = true;
         return;
     }
@@ -3910,6 +4000,7 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     ChannelSwitchItem item{};
     item.node_id = node_id;
     item.channel = channel;
+    item.order = next_switch_order_;
     // Ring FIRST, record second: a record marked outstanding for a request the ring then refused
     // would refuse every later request for that node for ever — nothing would ever clear it, since
     // no request was queued to be issued, settled or dropped. Nothing is written until the push has
@@ -3920,6 +4011,7 @@ CoreStatus CoreEngine::select_channel(uint8_t node_id, uint8_t channel) {
     if (!channel_queue_.push(item)) {
         return CoreStatus::QueueFull;
     }
+    ++next_switch_order_;
     node.switch_outstanding = true;
     node.switch_channel = channel;
     // Not yet on the wire: no settle can complete this switch until drain_channel_switches() puts
@@ -4053,6 +4145,10 @@ void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
     // dropped_deliveries_ like every other (§8a's drop-newest rule); reporting it is #1113's.
     // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     node.switch_outstanding = false;
+    // #1431 (rulings 2026-12-26, item 5, and 2026-12-27, item 4): this module's NEXT switch lets
+    // the events queued by now go first, and no later one. With none queued it owes no wait. Here
+    // and nowhere else: a settled or a timed-out switch is outside the ruling.
+    node.switch_yields_to_before = next_event_order_;
     // switch_deadline_us is left as it is, as the settle path leaves it: nothing reads it while
     // the switch is not outstanding, and select_channel() re-writes it to the unarmed sentinel.
     // NO call to note_module_outcome() or health_ here: complete_request() has already classified

@@ -473,7 +473,13 @@ unit_sources_plain() {
 # at 806a333: total 17317618 over 36 binaries, floor total-5 = 17317613. Falsifier, demonstrated
 # there: at 17317619, one above the total, `./pipeline.sh unit` printed "executed check count
 # (17317618) below floor (17317619)".
-UNIT_TEST_FLOOR=17317613
+# Raised again 2026-12-27 by #1431 (the yield cases in test_core_events), on the tree that merges main
+# at a208d00 (#1348): total 18864119 over 36 binaries, floor total-5 = 18864114. #1431's slowest
+# cases keep one flag per run where the inner loop once asserted, so that the mutation run can
+# finish; an earlier head of that branch therefore carried a higher value, which main never did.
+# Falsifier, demonstrated there: at 18864120, one above the total, `./pipeline.sh unit` printed
+# "executed check count (18864119) below floor (18864120)".
+UNIT_TEST_FLOOR=18864114
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

@@ -78,6 +78,8 @@
 #include "required_records.hpp"
 #include "trunk6_capacity.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -141,6 +143,9 @@ struct CoreEngineTestSeam {
     static void queue_drain(CoreEngine& engine, uint8_t node_id) {
         engine.queue_event_drain(node(engine, node_id), node_id);
     }
+    static uint8_t queued_at(CoreEngine& engine, size_t i) {
+        return engine.event_queue_.at(i).node_id;
+    }
     static uint8_t queue_head(CoreEngine& engine) {
         return engine.event_queue_.at(0).node_id;
     }
@@ -196,6 +201,54 @@ struct CoreEngineTestSeam {
     }
     static void on_event_drain(CoreEngine& engine, const link::MasterEvent& ev, uint64_t now_us) {
         engine.on_event_drain(ev, now_us);
+    }
+    static void on_select_channel_answer(CoreEngine& engine, const link::MasterEvent& ev) {
+        engine.on_select_channel_answer(ev);
+    }
+    // Lets the one outstanding transaction conclude at the link layer, its outcome discarded, and
+    // opens the demand phase's budget again: what a later superframe would find.
+    static bool wire_busy_after_poll(CoreEngine& engine, uint64_t now_us) {
+        (void)engine.master_.poll(now_us);
+        engine.demand_issued_ = false;
+        return engine.master_.busy();
+    }
+    static void tick_switch_timeouts(CoreEngine& engine, uint64_t now_us) {
+        engine.tick_switch_timeouts(now_us);
+    }
+    // What is left of this superframe for a second or later demand item (FR-005).
+    static void spend_budget(CoreEngine& engine, uint64_t left_us) {
+        engine.demand_issued_ = true;
+        engine.budget_.remaining_us = left_us;
+    }
+    static size_t switches_queued(CoreEngine& engine) {
+        return engine.channel_queue_.size();
+    }
+    static uint8_t switch_head(CoreEngine& engine) {
+        return engine.channel_queue_.at(0).node_id;
+    }
+    static void empty_event_ring(CoreEngine& engine) {
+        omgp::core::EventDrainItem item{};
+        while (engine.event_queue_.pop(item)) {
+        }
+    }
+    static uint8_t switch_at(CoreEngine& engine, size_t i) {
+        return engine.channel_queue_.at(i).node_id;
+    }
+    // #1352: how long the next turn of a module unreachable on its own account has been waited for.
+    static uint8_t& turn_wait(CoreEngine& engine) {
+        return engine.turn_wait_;
+    }
+    // Backplane `addr` enrolled, then SUSPECT (trunk §7), with R-03's cascade over its modules.
+    // `other` is enrolled and up: with every backplane down the tracker declares a bus fault.
+    static void bridge_down(CoreEngine& engine, uint8_t addr, uint8_t other) {
+        engine.health_.on_result(other, true, 0);
+        engine.health_.on_result(addr, true, 0);
+        for (int i = 0; i < 3; ++i) {
+            engine.health_.on_result(addr, false, 0);
+        }
+    }
+    static void bridge_up(CoreEngine& engine, uint8_t addr) {
+        engine.health_.on_result(addr, true, 0);
     }
     static bool enqueue(CoreEngine& engine, const LifecycleEvent& ev) {
         return engine.enqueue_lifecycle(ev);
@@ -486,7 +539,9 @@ class Rig {
     // (protocol-l3 §3.4) whichever module it was addressed to. That is exactly what the sibling
     // fan-out case needs: it asserts about DISCOVERY traffic, never about whose event an event
     // was. No ParamStep: nothing here sets a parameter.
-    void install_populated(uint8_t addr, uint8_t slots, uint8_t pending) {
+    // `events` (#1431) are answered in order, whichever of these modules is asked.
+    void install_populated(uint8_t addr, uint8_t slots, uint8_t pending,
+                           const std::vector<ScriptedEvent>& events = {}) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
         const uint32_t occupied = (1u << slots) - 1u;
@@ -495,6 +550,15 @@ class Rig {
         steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
         steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
                                                  static_cast<uint16_t>(descriptor_.bytes.size())}));
+        steps.push_back(L3Step::of(ChannelStep{false, 0u, 0u})); // accepted, never settled
+        for (const ScriptedEvent& ev : events) {
+            omgp::l3::GetEventResp resp{};
+            resp.event_type = ev.event_type;
+            resp.remaining_count = ev.remaining_count;
+            resp.detail.data = ev.detail.empty() ? nullptr : ev.detail.data();
+            resp.detail.len = static_cast<uint8_t>(ev.detail.size());
+            steps.push_back(L3Step::of(EventStep{resp}));
+        }
         node_.set_script(addr, steps.data(), steps.size());
     }
 
@@ -503,7 +567,7 @@ class Rig {
     uint8_t bring_up(uint8_t addr) {
         install(addr, 0, {});
         const size_t before = discovered_ids().size();
-        run_until([&] { return discovered_ids().size() == before + 1u; }, 200u);
+        run_until_discovered(before + 1u, 200u);
         const std::vector<uint8_t> ids = discovered_ids();
         REQUIRE(ids.size() == before + 1u);
         for (const uint8_t id : ids) {
@@ -527,8 +591,9 @@ class Rig {
     // with no completion), so no CHANNEL_SETTLED is ever queued and nothing behind these backplanes
     // competes with the measured event for a GET_EVENT. A per-backplane script serves every slot,
     // which is fine here for the same reason install_populated() gives: nothing is attributed by
-    // event to these modules.
-    void install_switchable(uint8_t addr, uint8_t slots) {
+    // event to these modules. A nonzero `refuse_code` REFUSES every SELECT_CHANNEL with that
+    // protocol-l3 §3.1 ERROR instead (#1431); ERR_BUSY is trunk §8's bridged refusal.
+    void install_switchable(uint8_t addr, uint8_t slots, uint8_t refuse_code = 0u) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
         const uint32_t occupied = slots >= 32u ? 0xFFFFFFFFu : (1u << slots) - 1u;
@@ -537,7 +602,7 @@ class Rig {
         steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
         steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
                                                  static_cast<uint16_t>(descriptor_.bytes.size())}));
-        steps.push_back(L3Step::of(ChannelStep{false, 0u, 0u}));
+        steps.push_back(L3Step::of(ChannelStep{false, 0u, refuse_code}));
         node_.set_script(addr, steps.data(), steps.size());
     }
 
@@ -621,6 +686,27 @@ class Rig {
                 FAIL("superframe " << limit << " passed before the condition held");
             }
         }
+    }
+
+    // As run_until(), for `n` modules Discovered. Counted only after a step that delivered
+    // something: a module becomes Discovered in the step that reports it (step() drains), and
+    // counting 112 ids after every byte cost more than the run itself.
+    void run_until_discovered(size_t n, uint32_t horizon) {
+        size_t seen = SIZE_MAX;
+        run_until(
+            [&] {
+                if (drain_each_step_ && recorder_.deliveries.size() == seen) {
+                    return false;
+                }
+                seen = recorder_.deliveries.size();
+                return discovered_ids().size() == n;
+            },
+            horizon);
+    }
+
+    // The script `addr` already has, from its first step again: a full event queue.
+    void reload(uint8_t addr) {
+        node_.set_script(addr, scripts_[addr].data(), scripts_[addr].size());
     }
 
     void run_superframes(uint32_t n) {
@@ -1459,6 +1545,532 @@ TEST_CASE("#1112 gap 3, ruled (a): an event waits behind EVERY queued channel sw
     }
 }
 
+// --- #1431: a refused module's next switch yields to pending events --------------------------
+//
+// docs/OPEN-QUESTIONS.md 2026-12-26 "Maintainer rulings on eight open design choices", item 5:
+// after a refused channel switch, pending events go before that module's next switch; a burst of
+// switches for DIFFERENT modules keeps the 2026-12-22 order (the #1112 case above, unmodified).
+// How long it waits is the 2026-12-27 ruling's ("Maintainer rulings on five design choices", item
+// 4): only for the events that were already queued when the switch was refused.
+
+namespace {
+
+constexpr uint8_t kEventBp = omgp::ADDR_backplane_min;
+constexpr uint8_t kRefusingBp = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+constexpr uint8_t kOtherBp = static_cast<uint8_t>(omgp::ADDR_backplane_min + 2u);
+
+// One module that can raise an event, one whose switches are refused ERR_BUSY (trunk §8's bridged
+// refusal), and one that accepts switches, each behind its own backplane. The event's backplane has
+// the LOWEST address, so it is polled first and its event is in the engine's ring while the polls
+// behind it are still going out: a switch requested then meets a pending event.
+struct RefusalRig {
+    Rig rig;
+    uint8_t event_node = 0;
+    uint8_t refusing = 0;
+    uint8_t other = 0;
+
+    RefusalRig() {
+        event_node = rig.bring_up(kEventBp);
+        rig.install_switchable(kRefusingBp, 1u, omgp::ERR_BUSY);
+        rig.install_switchable(kOtherBp, 1u);
+        rig.run_until([&] { return rig.discovered_ids().size() == 3u; }, 400u);
+        refusing = rig.id_behind(kRefusingBp);
+        other = rig.id_behind(kOtherBp);
+    }
+    void select(uint8_t node_id) {
+        REQUIRE(rig.engine().select_channel(node_id, 0u) == CoreStatus::Ok);
+    }
+    size_t refusals() {
+        return rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, refusing);
+    }
+    void run_until_refused_again() {
+        const size_t before = refusals();
+        rig.run_until([&] { return refusals() > before; }, 20u);
+    }
+    // Arms one event and runs until the engine holds it as pending demand work, undrained.
+    void make_event_pending() {
+        rig.arm(kEventBp, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0u, {0xE1u})});
+        rig.run_until([&] { return Bk::event_queued(rig.engine()) == 1u; }, 20u);
+    }
+    // Index in the transcript of the first `opcode` to `node_id` at or after `from`.
+    size_t index_of(uint8_t opcode, uint8_t node_id, size_t from) {
+        const std::vector<Line>& lines = rig.transcript().lines;
+        for (size_t i = from; i < lines.size(); ++i) {
+            if (lines[i].entry.opcode == opcode && lines[i].entry.node_id == node_id) {
+                return i;
+            }
+        }
+        return lines.size();
+    }
+    // Runs until each of the three has gone out at or after `from`, whatever their order.
+    void run_until_sent(uint8_t opcode, uint8_t node_id, size_t from) {
+        rig.run_until(
+            [&] { return index_of(opcode, node_id, from) < rig.transcript().lines.size(); }, 40u);
+    }
+};
+
+} // namespace
+
+TEST_CASE("#1431: after a refused switch, a pending event's GET_EVENT goes on the wire before that "
+          "module's retry [events][us4]") {
+    RefusalRig r;
+    r.make_event_pending();
+    r.select(r.refusing); // its FIRST switch: never refused, so still ahead of the event
+    r.run_until_refused_again();
+    const size_t first = r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, 0u);
+    REQUIRE(r.index_of(omgp::OP_GET_EVENT, r.event_node, first) == r.rig.transcript().lines.size());
+    const size_t mark = r.rig.transcript().lines.size();
+    r.select(r.refusing); // the retry, in the step that delivered the refusal
+    r.run_until_sent(omgp::OP_GET_EVENT, r.event_node, mark);
+    r.run_until_sent(omgp::OP_SELECT_CHANNEL, r.refusing, mark);
+    const size_t event = r.index_of(omgp::OP_GET_EVENT, r.event_node, mark);
+    const size_t retry = r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, mark);
+    // Had the claim been false this prints the retry's line BEFORE the event's, which is what the
+    // engine before #1431 does: the refused node's refilled slot was served ahead of every event.
+    INFO("transcript line of the retry's SELECT_CHANNEL " << retry << ", of the GET_EVENT "
+                                                          << event);
+    CHECK(event < retry);
+}
+
+TEST_CASE("#1431: a sustained refuse-and-retry loop on two modules delays a pending event by a "
+          "bounded number of "
+          "superframes, and the retries go on [events][us4]") {
+    // TWO refused modules, because one is not enough to refill the ring without a gap: the engine
+    // issues its next item in the call that concludes the refusal, before the application has been
+    // told of it, so a lone module's retry always arrives one item late (measured 2026-12-27: with
+    // one module this event drained on the engine before #1431 too). With two, each one's retry is
+    // queued while the other's is on the wire, and the ring is never empty.
+    constexpr uint32_t kHorizon = 64;
+    // The stated bound, in superframes from the poll that reports the event to its GET_EVENT.
+    // MEASURED 2026-12-27: 1 on this rig. The retry queued before the poll reported the event may
+    // go ahead of it (ruling 2026-12-27, item 4), and each module has at most one such retry.
+    constexpr uint32_t kBound = 1;
+    RefusalRig r;
+    r.rig.install_switchable(kOtherBp, 1u, omgp::ERR_BUSY);
+    const uint8_t loop[2] = {r.refusing, r.other};
+    size_t seen[2] = {0u, 0u};
+    const auto retry_when_refused = [&] {
+        for (size_t i = 0; i < 2u; ++i) {
+            const size_t n =
+                r.rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, loop[i]);
+            if (n != seen[i]) {
+                seen[i] = n;
+                r.select(loop[i]);
+            }
+        }
+    };
+    r.select(r.refusing);
+    r.select(r.other);
+    // The loop is running before the event exists.
+    const uint32_t start = r.rig.transcript().last_superframe();
+    r.rig.run_until(
+        [&] {
+            retry_when_refused();
+            return r.rig.transcript().last_superframe() >= start + kHorizon / 4u;
+        },
+        kHorizon);
+    REQUIRE(seen[0] > 1u);
+    REQUIRE(seen[1] > 1u);
+    const size_t mark = r.rig.transcript().lines.size();
+    const uint64_t armed_us = r.rig.now_us();
+    r.rig.arm(kEventBp, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0u, {0xE1u})});
+    r.rig.run_until(
+        [&] {
+            retry_when_refused();
+            return r.rig.transcript().last_superframe() >= start + kHorizon + kHorizon / 4u;
+        },
+        2u * kHorizon);
+    const std::vector<Line>& lines = r.rig.transcript().lines;
+    size_t poll = mark;
+    while (poll < lines.size() && !(lines[poll].entry.opcode == omgp::OP_GET_STATUS &&
+                                    lines[poll].entry.dst == kEventBp)) {
+        ++poll;
+    }
+    REQUIRE(poll < lines.size());
+    const size_t drain = r.index_of(omgp::OP_GET_EVENT, r.event_node, mark);
+    // Had the refill NOT been bounded, `drain` would equal the transcript's length: no GET_EVENT
+    // in the 64 superframes after the event was armed.
+    INFO("refusals " << seen[0] << " and " << seen[1] << "; GET_EVENT at line " << drain << " of "
+                     << lines.size());
+    REQUIRE(drain < lines.size());
+    const std::vector<Delivery> got = r.rig.recorder().events_of(r.event_node);
+    REQUIRE(got.size() == 1u);
+    const uint32_t waited = lines[drain].entry.superframe - lines[poll].entry.superframe;
+    INFO("superframes waited " << waited << "; armed to delivered "
+                               << (got.front().at_us - armed_us) << " us against SC-002's "
+                               << sc002_bound_us() << " us (reported, not asserted)");
+    CHECK(waited <= kBound);
+    // The yield is not for ever: both modules' retries carried on after the event.
+    CHECK(r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, drain) < lines.size());
+    CHECK(r.index_of(omgp::OP_SELECT_CHANNEL, r.other, drain) < lines.size());
+}
+
+TEST_CASE(
+    "#1431: the yield is per module — another module's switch queued BEHIND the refused one's "
+    "retry still precedes the pending event [events][us4]") {
+    RefusalRig r;
+    r.make_event_pending();
+    r.select(r.refusing);
+    r.run_until_refused_again();
+    const size_t mark = r.rig.transcript().lines.size();
+    r.select(r.refusing);
+    r.select(r.other);
+    r.run_until_sent(omgp::OP_GET_EVENT, r.event_node, mark);
+    r.run_until_sent(omgp::OP_SELECT_CHANNEL, r.refusing, mark);
+    r.run_until_sent(omgp::OP_SELECT_CHANNEL, r.other, mark);
+    const size_t event = r.index_of(omgp::OP_GET_EVENT, r.event_node, mark);
+    CHECK(r.index_of(omgp::OP_SELECT_CHANNEL, r.other, mark) < event);
+    CHECK(event < r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, mark));
+}
+
+TEST_CASE("#1431: with no event pending, a refused module's retry goes out in the superframe it is "
+          "queued in or the next, as a first switch does [events][us4]") {
+    // A twin run in which the module's switch is ACCEPTED: the same instant, the same traffic.
+    uint32_t waited[2] = {0u, 0u};
+    for (size_t arm = 0; arm < 2u; ++arm) {
+        RefusalRig r;
+        if (arm == 0u) {
+            r.rig.install_switchable(kRefusingBp, 1u);
+            r.select(r.refusing);
+            r.run_until_sent(omgp::OP_SELECT_CHANNEL, r.refusing, 0u);
+            r.rig.run_until(
+                [&] { return !Bk::node(r.rig.engine(), r.refusing).switch_outstanding; }, 400u);
+        } else {
+            r.select(r.refusing);
+            r.run_until_refused_again();
+        }
+        r.rig.run_superframes(4u);
+        const size_t mark = r.rig.transcript().lines.size();
+        const uint32_t queued_in = r.rig.transcript().last_superframe();
+        r.select(r.refusing);
+        r.run_until_sent(omgp::OP_SELECT_CHANNEL, r.refusing, mark);
+        waited[arm] = r.rig.transcript().last_superframe() - queued_in;
+    }
+    CHECK(waited[0] <= 1u);
+    CHECK(waited[1] == waited[0]);
+}
+
+TEST_CASE("#1431: the yield is spent when the retry is issued — a later switch the module was not "
+          "refused goes ahead of a pending event again, after a TIMEOUT too [events][us4]") {
+    RefusalRig r;
+    r.select(r.refusing);
+    r.run_until_refused_again();
+    r.rig.install_switchable(kRefusingBp, 1u); // from here it accepts, and never settles
+    r.select(r.refusing);
+    r.rig.run_until(
+        [&] {
+            return r.rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, r.refusing) ==
+                   1u;
+        },
+        400u);
+    r.make_event_pending();
+    const size_t mark = r.rig.transcript().lines.size();
+    r.select(r.refusing);
+    r.run_until_sent(omgp::OP_GET_EVENT, r.event_node, mark);
+    CHECK(r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, mark) <
+          r.index_of(omgp::OP_GET_EVENT, r.event_node, mark));
+}
+
+TEST_CASE("#1431/FR-010: a node id released and enrolled again owes no yield for the switch its "
+          "previous enrolment was refused [events][us4]") {
+    RefusalRig r;
+    r.make_event_pending();
+    r.select(r.refusing);
+    // The event queued before the refusal is held undrained (an FR-026 fault) until the id has its
+    // new enrolment, so a yield carried over from the old one would still have it to wait for.
+    omgp::core::NodeRecord& ev_node = Bk::node(r.rig.engine(), r.event_node);
+    ev_node.event_faulted = true;
+    ev_node.event_fault_start_us = r.rig.now_us();
+    r.run_until_refused_again();
+    r.rig.install_vacant(kRefusingBp, 1u);
+    r.rig.run_until([&] { return r.rig.id_behind(kRefusingBp) == 0u; }, 40u);
+    r.rig.install_switchable(kRefusingBp, 1u);
+    r.rig.run_until([&] { return r.rig.discovered_ids().size() == 3u; }, 400u);
+    REQUIRE(r.rig.id_behind(kRefusingBp) == r.refusing); // the same id, a new enrolment
+    REQUIRE(Bk::event_queued(r.rig.engine()) == 1u);
+    const size_t mark = r.rig.transcript().lines.size();
+    r.select(r.refusing);
+    ev_node.event_faulted = false;
+    r.run_until_sent(omgp::OP_GET_EVENT, r.event_node, mark);
+    CHECK(r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, mark) <
+          r.index_of(omgp::OP_GET_EVENT, r.event_node, mark));
+}
+
+namespace {
+
+// `loopers` modules answer every switch ERR_BUSY and the application asks again at once. Once each
+// has been refused twice, one event is armed behind another backplane.
+struct Refill {
+    uint32_t waited_sf = 0;    // from the poll that reported the event to its GET_EVENT
+    size_t switches = 0;       // SELECT_CHANNELs between those two
+    size_t most_per_node = 0;  // the most of them any ONE module had
+    uint64_t delivered_us = 0; // from arming the event to its delivery
+};
+
+Refill event_behind_refill(uint8_t loopers) {
+    Rig rig;
+    const uint8_t event_node = rig.bring_up(kEventBp);
+    uint8_t left = loopers;
+    for (uint8_t addr = kRefusingBp; left > 0u; ++addr) {
+        REQUIRE(addr <= omgp::ADDR_backplane_max);
+        const uint8_t slots = left < omgp::LIMIT_max_slots_per_backplane
+                                  ? left
+                                  : static_cast<uint8_t>(omgp::LIMIT_max_slots_per_backplane);
+        rig.install_switchable(addr, slots, omgp::ERR_BUSY);
+        left = static_cast<uint8_t>(left - slots);
+    }
+    rig.run_until_discovered(loopers + 1u, 6000u);
+    size_t seen[256] = {};
+    size_t read = rig.recorder().deliveries.size();
+    const auto retry = [&] {
+        for (; read < rig.recorder().deliveries.size(); ++read) {
+            const LifecycleEvent ev = rig.recorder().deliveries[read].ev;
+            if (ev.kind == LifecycleKind::ChannelSwitchRefused) {
+                ++seen[ev.node_id];
+                REQUIRE(rig.engine().select_channel(ev.node_id, 0u) == CoreStatus::Ok);
+            }
+        }
+    };
+    std::vector<uint8_t> loop;
+    for (const uint8_t id : rig.discovered_ids()) {
+        if (id != event_node) {
+            loop.push_back(id);
+            REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
+        }
+    }
+    rig.run_until(
+        [&] {
+            if (read == rig.recorder().deliveries.size()) {
+                return false; // nothing below can have changed
+            }
+            retry();
+            for (const uint8_t id : loop) {
+                if (seen[id] < 2u) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        1000u);
+    const size_t mark = rig.transcript().lines.size();
+    const uint64_t armed_us = rig.now_us();
+    rig.arm(kEventBp, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0u, {0xE1u})});
+    rig.run_until(
+        [&] {
+            if (read == rig.recorder().deliveries.size()) {
+                return false;
+            }
+            retry();
+            return rig.recorder().events_of(event_node).size() == 1u;
+        },
+        1000u);
+    Refill out;
+    out.delivered_us = rig.recorder().events_of(event_node).front().at_us - armed_us;
+    size_t per_node[256] = {};
+    bool polled = false;
+    uint32_t poll_sf = 0;
+    for (size_t i = mark; i < rig.transcript().lines.size(); ++i) {
+        const TranscriptEntry& e = rig.transcript().lines[i].entry;
+        if (!polled && e.opcode == omgp::OP_GET_STATUS && e.dst == kEventBp) {
+            polled = true;
+            poll_sf = e.superframe;
+        } else if (polled && e.opcode == omgp::OP_SELECT_CHANNEL) {
+            ++out.switches;
+            ++per_node[e.node_id];
+            out.most_per_node =
+                per_node[e.node_id] > out.most_per_node ? per_node[e.node_id] : out.most_per_node;
+        } else if (polled && e.opcode == omgp::OP_GET_EVENT && e.node_id == event_node) {
+            out.waited_sf = e.superframe - poll_sf;
+            return out;
+        }
+    }
+    FAIL("no GET_EVENT for the armed event");
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("#1431: an event that arrives during a refuse-and-retry loop waits behind at most ONE "
+          "retry of each looping module [events][us4]") {
+    // The refill stays bounded although a retry does not wait for a later event: a retry that goes
+    // ahead of the event is refused with the event queued, so that module's next one waits for it.
+    struct Arm {
+        uint8_t loopers;
+        uint32_t bound_sf;
+    };
+    // 111 is every other module id. The bound in superframes is one per looping module: a
+    // superframe always admits one demand item, and at most one switch of each goes first.
+    // Measured 2026-12-27: 1 behind 2 modules and 56 behind 111 (54 behind the burst of 111 first
+    // switches in the #1112 case above).
+    for (const Arm arm : {Arm{2u, 2u}, Arm{111u, 111u}}) {
+        const Refill f = event_behind_refill(arm.loopers);
+        INFO("loopers " << static_cast<unsigned>(arm.loopers) << ": waited " << f.waited_sf
+                        << " superframes behind " << f.switches << " switches, at most "
+                        << f.most_per_node << " of one module; delivered after " << f.delivered_us
+                        << " us");
+        CHECK(f.most_per_node <= 1u);
+        CHECK(f.switches <= static_cast<size_t>(arm.loopers));
+        CHECK(f.waited_sf <= arm.bound_sf);
+    }
+}
+
+namespace {
+
+struct RetryWait {
+    uint32_t superframes = 0; // from the refused SELECT_CHANNEL to the retry's
+    uint64_t us = 0;
+    size_t drains = 0;   // GET_EVENTs between them
+    size_t switches = 0; // other modules' SELECT_CHANNELs between them
+};
+
+// One module is refused while EVERY module of a full rig, itself included, has an event queued;
+// the application retries at once. `detail` bytes per event, and `delay_us` more turnaround on
+// every answer behind the event backplanes. With `switches`, every OTHER module is also asked to
+// switch at that instant.
+RetryWait retry_behind_events(size_t detail, uint64_t delay_us, bool switches) {
+    constexpr uint8_t kOthers = 111;
+    Rig rig;
+    rig.install_switchable(kEventBp, 1u, omgp::ERR_BUSY);
+    std::vector<uint8_t> bps;
+    std::vector<uint8_t> slots;
+    for (uint8_t left = kOthers, addr = kRefusingBp; left > 0u; ++addr) {
+        const uint8_t n = left < omgp::LIMIT_max_slots_per_backplane
+                              ? left
+                              : static_cast<uint8_t>(omgp::LIMIT_max_slots_per_backplane);
+        bps.push_back(addr);
+        slots.push_back(n);
+        rig.install_populated(addr, n, 0u);
+        left = static_cast<uint8_t>(left - n);
+    }
+    rig.run_until_discovered(kOthers + 1u, 6000u);
+    const uint8_t refused = rig.id_behind(kEventBp);
+    std::vector<ScriptedEvent> evs;
+    for (size_t i = 0; detail > 0u && i < MockL3Node::kEventQueueCapacity; ++i) {
+        evs.push_back(event_of(omgp::EVT_FAULT_RAISED, 0u, std::vector<uint8_t>(detail, 0x5Au)));
+    }
+    // MockL3Node holds eight events for an address: refilled every superframe, more than are
+    // drained from one backplane in that time.
+    const auto load = [&] {
+        for (const uint8_t bp : bps) {
+            rig.reload(bp);
+            rig.node().set_answer_delay(bp, delay_us);
+        }
+    };
+    for (size_t i = 0; i < bps.size(); ++i) {
+        rig.install_populated(bps[i], slots[i], 0u, evs);
+    }
+    load();
+    rig.run_superframes(20u); // the measured costs settle at what these answers take
+    const size_t from = rig.transcript().lines.size();
+    REQUIRE(rig.engine().select_channel(refused, 0u) == CoreStatus::Ok);
+    rig.run_until(
+        [&] { return rig.transcript().count_for(omgp::OP_SELECT_CHANNEL, refused) == 1u; }, 20u);
+    const std::vector<uint8_t> ids = rig.discovered_ids(); // no module leaves: checked at the end
+    for (const uint8_t id : ids) {
+        Bk::queue_drain(rig.engine(), id);
+    }
+    REQUIRE(Bk::event_queued(rig.engine()) == kOthers + 1u);
+    size_t retries = 0; // SELECT_CHANNELs to `refused` after the first
+    size_t counted = rig.transcript().lines.size();
+    bool asked = false;
+    uint32_t sf = rig.transcript().last_superframe();
+    size_t seen = 0;
+    rig.run_until(
+        [&] {
+            // Everything below changes only when a transaction or a superframe has been recorded.
+            if (rig.transcript().lines.size() == seen && rig.transcript().last_superframe() == sf) {
+                return false;
+            }
+            seen = rig.transcript().lines.size();
+            if (!asked &&
+                rig.recorder().count_for(LifecycleKind::ChannelSwitchRefused, refused) == 1u) {
+                REQUIRE(rig.engine().select_channel(refused, 0u) == CoreStatus::Ok);
+                asked = true;
+                for (const uint8_t id : ids) {
+                    if (switches && id != refused) {
+                        REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
+                    }
+                }
+            }
+            if (rig.transcript().last_superframe() != sf) {
+                sf = rig.transcript().last_superframe();
+                load();
+            }
+            // Later events, without end: each of the others has another as soon as it is drained.
+            // Not the refused module: with slow answers the others are all demoted (FR-028), so its
+            // own later event would go ahead of theirs and end the wait early.
+            for (const uint8_t id : ids) {
+                if (id != refused) {
+                    Bk::queue_drain(rig.engine(), id);
+                }
+            }
+            for (; counted < seen; ++counted) {
+                const TranscriptEntry& e = rig.transcript().lines[counted].entry;
+                retries += e.opcode == omgp::OP_SELECT_CHANNEL && e.node_id == refused ? 1u : 0u;
+            }
+            return retries == 1u;
+        },
+        1000u);
+    REQUIRE(rig.discovered_ids() == ids);
+    RetryWait out;
+    const Line* first = nullptr;
+    for (size_t i = from; i < rig.transcript().lines.size(); ++i) {
+        const Line& l = rig.transcript().lines[i];
+        if (l.entry.opcode == omgp::OP_SELECT_CHANNEL && l.entry.node_id != refused) {
+            ++out.switches;
+        } else if (l.entry.opcode == omgp::OP_SELECT_CHANNEL) {
+            if (first != nullptr) {
+                out.superframes = l.entry.superframe - first->entry.superframe;
+                out.us = l.at_us - first->at_us;
+                return out;
+            }
+            first = &l;
+        } else if (first != nullptr && l.entry.opcode == omgp::OP_GET_EVENT) {
+            ++out.drains;
+        }
+    }
+    FAIL("no retry");
+    return out;
+}
+
+// Bounds in superframes: a superframe always admits one demand item, so 112 drains, the others' 111
+// switches where there are any, and then the retry. The microseconds are reported, not asserted.
+void check_longest_wait(size_t detail, uint64_t delay_us, bool switches, uint32_t bound_sf) {
+    const RetryWait w = retry_behind_events(detail, delay_us, switches);
+    INFO("the retry waited " << w.superframes << " superframes, " << w.us << " us, behind "
+                             << w.drains << " event drains and " << w.switches << " switches");
+    CHECK(w.drains == 112u); // one for each event queued at the refusal, none for a later one
+    CHECK(w.switches == (switches ? 111u : 0u));
+    CHECK(w.superframes <= bound_sf);
+}
+
+// As late as a trunk answer may start (trunk §9's T_resp), less two byte times so that it is late
+// and not lost.
+uint64_t slowest_answer_us() {
+    return omgp::TRUNK_T_resp_us - omgp::TRUNK_T_turn_min_us - 2u * byte_us();
+}
+
+} // namespace
+
+// Every module had an event queued at the refusal. One case per answer shape, because the mutation
+// run gives a single case 20 s. Measured 2026-12-27: 56, 112, 113 and 224 superframes.
+TEST_CASE("#1431: the retry's longest wait — empty answers [events][us4]") {
+    check_longest_wait(0u, 0u, false, 113u);
+}
+
+TEST_CASE("#1431: the retry's longest wait — the longest answers [events][us4]") {
+    check_longest_wait(kMaxEventDetailBytes, 0u, false, 113u);
+}
+
+TEST_CASE("#1431: the retry's longest wait — the longest and slowest answers [events][us4]") {
+    check_longest_wait(kMaxEventDetailBytes, slowest_answer_us(), false, 113u);
+}
+
+TEST_CASE("#1431: the retry's longest wait — the longest and slowest answers, and a switch for "
+          "every other module [events][us4]") {
+    check_longest_wait(kMaxEventDetailBytes, slowest_answer_us(), true, 224u);
+}
+
 TEST_CASE("FR-026: a flooder is faulted by its run of 'more' answers, at the 256th, even while the "
           "FR-020 floor is engaged [events][us4]") {
     // #952 review round 6 [HIGH] 1. The floor spaces one node's drains two superframes apart
@@ -1970,14 +2582,71 @@ namespace {
 
 namespace l3 = omgp::l3;
 
+// A wire on which every request is answered at once by an empty frame with its own seq. For the
+// cases that discard each answer and only need the transaction over (Bare::finish_transaction()):
+// MockL3Node decodes the request and composes an L3 answer, which is most of such a case's time.
+class AckWire final : public omgp::link::ByteWire {
+  public:
+    explicit AckWire(omgp::Clock& clock) : clock_(clock) {}
+    uint64_t transmit(const uint8_t* bytes, size_t n, uint64_t now_us) override {
+        // trunk §4: FLAG, DST, SRC, CTRL. The addresses here and CTRL (seq << 4) need no stuffing.
+        answer_ = &answers()[bytes[3] >> 4];
+        sent_ = 0;
+        start_us_ = now_us + n * byte_us() + omgp::TRUNK_T_turn_min_us;
+        return now_us + n * byte_us();
+    }
+    bool receive(uint8_t& byte, uint64_t& start_us) override {
+        if (answer_ == nullptr || sent_ == answer_->len || start_us_ > clock_.now_us()) {
+            return false;
+        }
+        byte = answer_->bytes[sent_++];
+        start_us = start_us_;
+        start_us_ += byte_us();
+        return true;
+    }
+    uint32_t bit_rate() const override {
+        return omgp::TRUNK_bit_rate;
+    }
+    void set_bit_rate(uint32_t) override {}
+
+  private:
+    struct Answer {
+        uint8_t bytes[omgp::link::kMaxWire] = {};
+        size_t len = 0;
+    };
+    static const std::array<Answer, 16>& answers() { // one per seq, from the first backplane
+        static const std::array<Answer, 16> table = [] {
+            std::array<Answer, 16> t{};
+            for (size_t seq = 0; seq < t.size(); ++seq) {
+                omgp::link::FrameFields f{};
+                f.dst = omgp::ADDR_host;
+                f.src = omgp::ADDR_backplane_min;
+                f.response = true;
+                f.seq = static_cast<uint8_t>(seq);
+                REQUIRE(omgp::link::encode_frame(f, t[seq].bytes, sizeof t[seq].bytes,
+                                                 t[seq].len) == omgp::link::Status::Ok);
+            }
+            return t;
+        }();
+        return table;
+    }
+    omgp::Clock& clock_;
+    const Answer* answer_ = nullptr;
+    size_t sent_ = 0;
+    uint64_t start_us_ = 0;
+};
+
 // A bare engine: no scripts, no superframe run. Modules are placed straight into the node table.
 class Bare {
   public:
-    Bare() : node_(clock_) {
+    enum class Wire { Mock, Ack };
+    explicit Bare(Wire wire = Wire::Mock) : node_(clock_), ack_(clock_) {
+        omgp::link::ByteWire& w = wire == Wire::Mock ? static_cast<omgp::link::ByteWire&>(node_)
+                                                     : static_cast<omgp::link::ByteWire&>(ack_);
         callbacks_.ctx = &recorder_;
         callbacks_.on_lifecycle = &Recorder::on_lifecycle;
         callbacks_.on_param_result = &Recorder::on_param_result;
-        engine_ = std::make_unique<CoreEngine>(node_, clock_, omgp::ADDR_host, callbacks_);
+        engine_ = std::make_unique<CoreEngine>(w, clock_, omgp::ADDR_host, callbacks_);
     }
     CoreEngine& engine() {
         return *engine_;
@@ -1992,6 +2661,17 @@ class Bare {
         n.backplane_addr = backplane_addr;
         n.discovery = state;
     }
+    // `step_us`: how far time moves between two looks at the wire. A longer one is for a case that
+    // only needs the transaction over, not when.
+    void finish_transaction(uint64_t step_us = byte_us()) {
+        do {
+            now_us_ += step_us;
+            node_.advance_to(now_us_);
+        } while (Bk::wire_busy_after_poll(*engine_, now_us_));
+    }
+    uint64_t now_us() const {
+        return now_us_;
+    }
     // The engine's own queue, which `sweep`/`queue_drain` push to, as a node-id list in order.
     std::vector<uint8_t> queued() {
         std::vector<uint8_t> out;
@@ -2005,8 +2685,10 @@ class Bare {
     }
 
   private:
+    uint64_t now_us_ = 0;
     FakeClock clock_;
     MockL3Node node_;
+    AckWire ack_;
     Recorder recorder_;
     CoreCallbacks callbacks_{};
     std::unique_ptr<CoreEngine> engine_;
@@ -2846,4 +3528,1012 @@ TEST_CASE("FR-026/#1347: the key's RESIDUE — a flooder its backplane reports o
     CHECK(d.ev.node_id == kBp);
     CHECK(d.ev.slot == 0u);
     CHECK_FALSE(Bk::node(b.engine(), id).event_faulted); // the relocated module, still unheld
+}
+
+namespace {
+
+// The answer to `node_id`'s outstanding switch is ERR_BUSY.
+void answer_busy(Bare& b, uint8_t node_id) {
+    l3::ErrorResp err{};
+    err.code = omgp::ERR_BUSY;
+    uint8_t p[8];
+    size_t w = 0;
+    REQUIRE(l3::encode_error_resp(err, p, sizeof p, w) == l3::Status::Ok);
+    Msg m;
+    build_msg(m, omgp::OP_ERROR, node_id, p, w);
+    Bk::set_tx(b.engine(), kBp, node_id);
+    Bk::on_select_channel_answer(b.engine(), m.ev);
+}
+
+// `node_id`'s switch is refused ERR_BUSY.
+void refuse(Bare& b, uint8_t node_id) {
+    REQUIRE(b.engine().select_channel(node_id, 0u) == CoreStatus::Ok);
+    answer_busy(b, node_id);
+}
+
+// ... and the application has asked again: one retry queued.
+void refuse_and_retry(Bare& b, uint8_t node_id) {
+    refuse(b, node_id);
+    REQUIRE(b.engine().select_channel(node_id, 0u) == CoreStatus::Ok);
+}
+
+} // namespace
+
+TEST_CASE("#1431: a yielding switch gives way only to an event that can be issued, and keeps its "
+          "place while it waits [events][us4]") {
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint32_t kNow = 6;
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(0x22, kBp);
+    Bk::set_floor_anchor(b.engine(), 0u, kNow);
+    omgp::core::NodeRecord& ev_node = Bk::node(b.engine(), kEvent);
+
+    SECTION("no event pending: the retry goes out in this demand phase") {
+        refuse_and_retry(b, kRefused);
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the pending event was drained in an earlier superframe: nothing is left to wait for") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        REQUIRE(Bk::issue_demand(b.engine(), 0)); // the event
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, kNow + 1u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("an issuable event takes the slot, and the retry stays queued at the head") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+    }
+    SECTION("another module's switch is issued past it, and the retry keeps the head") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        REQUIRE(b.engine().select_channel(0x22, 0u) == CoreStatus::Ok);
+        REQUIRE(b.engine().select_channel(kEvent, 0u) == CoreStatus::Ok);
+        CHECK(Bk::issue_demand(b.engine(), 0)); // 0x22's: the first that does not yield
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+        CHECK(Bk::switches_queued(b.engine()) == 2u);
+        CHECK(Bk::switch_head(b.engine()) == kRefused);
+        CHECK(Bk::node(b.engine(), 0x22).switch_issued);
+        CHECK_FALSE(ev_node.switch_issued);
+    }
+    SECTION("an item dropped behind it does not disturb it") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        REQUIRE(b.engine().select_channel(0x22, 0u) == CoreStatus::Ok);
+        Bk::node(b.engine(), 0x22).in_use = false;
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        CHECK(Bk::switch_head(b.engine()) == kRefused);
+    }
+    SECTION("an issuable event BEHIND one that is not still counts") {
+        b.module(0x23, kBp);
+        Bk::node(b.engine(), 0x23).event_faulted = true;
+        Bk::queue_drain(b.engine(), 0x23);
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+    }
+    // Work-conserving: an event that cannot be issued now holds nothing up.
+    SECTION("the event's node is FR-026-faulted") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        ev_node.event_faulted = true;
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the event's node is backed off (trunk §7)") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        ev_node.busy.backoff = true;
+        ev_node.busy.until_us = 1u;
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the event's node has had its turn this superframe (FR-025)") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        ev_node.event_drained_superframe = kNow;
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the event's node has left Discovered") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        ev_node.discovery = DiscoveryState::DescriptorUnreadable;
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the event's node has left the table (FR-010)") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        ev_node.in_use = false;
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+}
+
+TEST_CASE(
+    "#1431: a retry waits for the events queued when its switch was refused, and for no later "
+    "one [events][us4]") {
+    // Ruled 2026-12-27 ("Maintainer rulings on five design choices", item 4).
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kOld = 0x21;
+    constexpr uint8_t kLate = 0x24;
+    Bare b;
+    b.module(kRefused, kBp);
+    for (uint8_t id = kOld; id <= kLate; ++id) {
+        b.module(id, kBp);
+    }
+    uint32_t sf = 1;
+    Bk::set_floor_anchor(b.engine(), 0u, sf);
+    // One demand item of one more superframe.
+    const auto next_item = [&] {
+        REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+    };
+
+    SECTION("a backlog that never ends holds it for exactly the events that were there first") {
+        const uint8_t old = GENERATE(uint8_t{1}, uint8_t{3});
+        for (uint8_t i = 0; i < old; ++i) {
+            Bk::queue_drain(b.engine(), static_cast<uint8_t>(kOld + i));
+        }
+        refuse_and_retry(b, kRefused);
+        size_t waited = 0;
+        while (Bk::switches_queued(b.engine()) == 1u && waited < 2u * omgp::LIMIT_max_nodes) {
+            // Every module has another event as soon as its last one is out.
+            for (uint8_t id = kOld; id <= kLate; ++id) {
+                bool queued = false;
+                for (size_t i = 0; i < Bk::event_queued(b.engine()); ++i) {
+                    queued = queued || Bk::queued_at(b.engine(), i) == id;
+                }
+                Bk::node(b.engine(), id).event_drain_pending = queued;
+                Bk::queue_drain(b.engine(), id);
+            }
+            next_item();
+            ++waited;
+        }
+        CHECK(waited == old + 1u); // the old events' items, then the retry's own
+    }
+    SECTION("nothing queued at the refusal: an event that arrives before the retry goes after it") {
+        refuse(b, kRefused);
+        Bk::queue_drain(b.engine(), kLate);
+        REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+    }
+    SECTION("an old event drained BEFORE the application retries is not owed again") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse(b, kRefused);
+        next_item();
+        REQUIRE(Bk::event_queued(b.engine()) == 0u);
+        Bk::queue_drain(b.engine(), kLate);
+        REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("a later event does not stand in for an old one that cannot be sent") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kOld).event_faulted = true;
+        Bk::queue_drain(b.engine(), kLate);
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("an old event that FR-028 demotes behind a later one does not hold the retry") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kOld).demoted = true;
+        Bk::queue_drain(b.engine(), kLate);
+        next_item(); // the next event out would be the later one
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(Bk::event_queued(b.engine()) == 2u);
+    }
+    SECTION("a demoted old event with no other to give way to still goes before the retry") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kOld).demoted = true;
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+    }
+    SECTION("every event demoted: they go in the order they came, so the old one is waited for") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::queue_drain(b.engine(), kLate);
+        Bk::node(b.engine(), kOld).demoted = true;
+        Bk::node(b.engine(), kLate).demoted = true;
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        CHECK(Bk::queue_head(b.engine()) == kLate);
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u); // the retry, ahead of the later one
+    }
+    SECTION("two old events, the first of them demoted: the retry waits for both") {
+        Bk::node(b.engine(), kOld).demoted = true;
+        Bk::queue_drain(b.engine(), kOld);
+        Bk::queue_drain(b.engine(), kOld + 1u); // both old, the second goes first
+        refuse_and_retry(b, kRefused);
+        next_item();
+        next_item();
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+    }
+    SECTION("the retry spends the yield: the old event still queued does not hold a later switch") {
+        Bk::queue_drain(b.engine(), kOld);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kOld).event_faulted = true;
+        next_item();
+        REQUIRE(Bk::switches_queued(b.engine()) == 0u);
+        Bk::tick_switch_timeouts(b.engine(), b.now_us()); // no declared window: over already
+        Bk::node(b.engine(), kOld).event_faulted = false;
+        REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+        next_item();
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+    }
+}
+
+TEST_CASE("#1431: another module's switches, one after another, go past a waiting retry only once "
+          "[events][us4]") {
+    // Red team on PR #1529 at df77d8a: a phase in which another module's switch went out sent no
+    // event, so it brought the retry no nearer, and a module whose switches settle could supply one
+    // for every phase: 512 of them, with neither the retry nor the event sent.
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kAccepting = 0x22;
+    constexpr uint8_t kAnother = 0x23;
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(kAccepting, kBp);
+    b.module(kAnother, kBp);
+    uint32_t sf = 1;
+    Bk::set_floor_anchor(b.engine(), 0u, sf);
+    Bk::queue_drain(b.engine(), kEvent);
+    refuse_and_retry(b, kRefused);
+    // The module's last switch settled and the application asks for the next at once.
+    const auto ask = [&](uint8_t id) {
+        omgp::core::NodeRecord& n = Bk::node(b.engine(), id);
+        if (n.switch_issued) {
+            n.switch_outstanding = false;
+            n.switch_issued = false;
+        }
+        if (!n.switch_outstanding) {
+            REQUIRE(b.engine().select_channel(id, 0u) == CoreStatus::Ok);
+        }
+    };
+    // Runs demand phases until the retry is on the wire; answers which phase sent what.
+    size_t retry_phase = 0;
+    size_t event_phase = 0;
+    const auto run = [&](const std::vector<uint8_t>& others) {
+        for (size_t phase = 1; phase <= 4u * omgp::LIMIT_max_nodes && retry_phase == 0u; ++phase) {
+            for (const uint8_t id : others) {
+                ask(id);
+            }
+            REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+            if (event_phase == 0u && Bk::event_queued(b.engine()) == 0u) {
+                event_phase = phase;
+            }
+            if (Bk::node(b.engine(), kRefused).switch_issued) {
+                retry_phase = phase;
+            }
+            b.finish_transaction();
+            Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        }
+    };
+
+    SECTION("control: no other module's switch") {
+        run({});
+        CHECK(event_phase == 1u);
+        CHECK(retry_phase == 2u);
+    }
+    SECTION("one other module") {
+        run({kAccepting});
+        CHECK(event_phase == 2u); // after that module's first switch, before its second
+        CHECK(retry_phase == 3u);
+    }
+    SECTION("two other modules: each has its one turn first (the 2026-12-22 burst order)") {
+        run({kAccepting, kAnother});
+        CHECK(event_phase == 3u);
+        CHECK(retry_phase == 4u);
+    }
+    SECTION("a switch another module sent BEFORE the retry was queued is not that turn") {
+        Bk::node(b.engine(), kRefused).switch_outstanding = false;
+        refuse(b, kRefused); // refused, and the application has not asked again yet
+        ask(kAccepting);
+        REQUIRE(
+            Bk::issue_demand(b.engine(), b.now_us())); // that module's switch, the next accepted
+        REQUIRE(Bk::node(b.engine(), kAccepting).switch_issued); // before the retry below
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+        run({kAccepting});
+        CHECK(event_phase == 2u);
+        CHECK(retry_phase == 3u);
+    }
+}
+
+TEST_CASE("#1431/FR-028: a DEMOTED refused module's retry is still passed only once by another "
+          "module's switches [events][us4]") {
+    // Red team on PR #1529 at 17a2275: demotion moves the retry behind the others in the ring, so
+    // they were looked at before it, and the once-only rule never saw that it was waiting.
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kAccepting = 0x22;
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(kAccepting, kBp);
+    uint32_t sf = 1;
+    Bk::set_floor_anchor(b.engine(), 0u, sf);
+    const bool demoted = GENERATE(false, true); // false is the control
+    const bool pending = GENERATE(false, true); // an event queued at the refusal, or none
+    CAPTURE(demoted, pending);
+    if (pending) {
+        Bk::queue_drain(b.engine(), kEvent);
+    }
+    refuse_and_retry(b, kRefused);
+    Bk::node(b.engine(), kRefused).demoted = demoted;
+    size_t event_phase = 0;
+    size_t retry_phase = 0;
+    for (size_t phase = 1; phase <= 4u * omgp::LIMIT_max_nodes && retry_phase == 0u; ++phase) {
+        omgp::core::NodeRecord& n = Bk::node(b.engine(), kAccepting);
+        if (n.switch_issued) { // its last switch settled
+            n.switch_outstanding = false;
+            n.switch_issued = false;
+        }
+        if (!n.switch_outstanding) {
+            REQUIRE(b.engine().select_channel(kAccepting, 0u) == CoreStatus::Ok);
+        }
+        REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+        if (pending && event_phase == 0u && Bk::event_queued(b.engine()) == 0u) {
+            event_phase = phase;
+        }
+        if (Bk::node(b.engine(), kRefused).switch_issued) {
+            retry_phase = phase;
+        }
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+    }
+    // The other module's one switch, the event, the retry. With no event to wait for, demotion
+    // costs the retry that one switch and no more.
+    CHECK(event_phase == (pending ? 2u : 0u));
+    CHECK(retry_phase == (pending ? 3u : (demoted ? 2u : 1u)));
+}
+
+namespace {
+
+// #1431's yield and once-only rule beside #1352's hold, fallback and turns: every module in one of
+// three places, one demand phase per superframe.
+struct Mixed {
+    static constexpr uint8_t kRefused = 0x20;
+    static constexpr uint8_t kEvent = 0x21;
+    static constexpr uint8_t kOther = 0x22;
+    static constexpr uint8_t kOwn = 0x23;  // unreachable on its own account once own_down() ran
+    static constexpr uint8_t kDown = 0x28; // and the next two: behind a SUSPECT backplane
+    static constexpr uint8_t kDownBp = kBp + 1u;
+    Bare b;
+    uint32_t sf = 1;
+
+    Mixed() {
+        for (uint8_t id = kRefused; id <= kOwn; ++id) {
+            b.module(id, kBp);
+        }
+        for (uint8_t id = kDown; id < kDown + 3u; ++id) {
+            b.module(id, kDownBp);
+        }
+        Bk::bridge_down(e(), kDownBp, kBp);
+        REQUIRE(node(kDown).suspect_or_worse);
+        Bk::set_floor_anchor(e(), 0u, sf);
+    }
+    CoreEngine& e() {
+        return b.engine();
+    }
+    omgp::core::NodeRecord& node(uint8_t id) {
+        return Bk::node(e(), id);
+    }
+    bool sent(uint8_t id) {
+        return node(id).switch_issued;
+    }
+    // The module's last switch, if one went out, is over; the application asks for the next.
+    void ask(uint8_t id) {
+        omgp::core::NodeRecord& n = node(id);
+        if (n.switch_issued) {
+            n.switch_outstanding = false;
+            n.switch_issued = false;
+        }
+        if (!n.switch_outstanding) {
+            REQUIRE(e().select_channel(id, 0u) == CoreStatus::Ok);
+        }
+    }
+    void own_down() {
+        node(kOwn).suspect_or_worse = true;
+    }
+    void turn_due() {
+        Bk::turn_wait(e()) = omgp::core::kUnreachableTurnSuperframes;
+    }
+    // One demand phase, in a superframe of its own; answers whether it sent anything.
+    bool phase() {
+        const bool issued = Bk::issue_demand(e(), b.now_us());
+        b.finish_transaction(omgp::TRUNK_T_resp_us);
+        Bk::set_floor_anchor(e(), 0u, ++sf);
+        return issued;
+    }
+};
+constexpr size_t kLongHorizon = 4u * omgp::LIMIT_max_nodes;
+
+} // namespace
+
+TEST_CASE("#1431: Ring::bring_to_front to a place behind the front leaves the items before it "
+          "[events][us4]") {
+    // Here and not beside its older cases in test_core_types: that binary links no engine code, and
+    // the mutation gate stops at the first of a diff's own binaries that leaves no survivor.
+    omgp::core::Ring<uint8_t, 4> ring;
+    uint8_t out = 0;
+    REQUIRE(ring.push(0u)); // wrapped, so an index from the buffer's base shows
+    REQUIRE(ring.pop(out));
+    for (uint8_t i = 10; i < 14u; ++i) {
+        REQUIRE(ring.push(i));
+    }
+    const auto holds = [&](const std::vector<uint8_t>& want) {
+        std::vector<uint8_t> have;
+        for (size_t i = 0; i < ring.size(); ++i) {
+            have.push_back(ring.at(i));
+        }
+        return have == want;
+    };
+    ring.bring_to_front(3, 1);
+    CHECK(holds({10u, 13u, 11u, 12u}));
+    ring.bring_to_front(0, 2); // nearer the front than the place asked for: left alone
+    CHECK(holds({10u, 13u, 11u, 12u}));
+    ring.bring_to_front(4, 1); // past the end: left alone
+    CHECK(holds({10u, 13u, 11u, 12u}));
+}
+
+TEST_CASE("#1431/#1352: behind retries that give way, the ring still serves the best switch first, "
+          "and moves nothing else [events][us4]") {
+    Mixed m;
+    Bk::queue_drain(m.e(), Mixed::kEvent);
+    refuse_and_retry(m.b, Mixed::kRefused);
+    SECTION("an unreachable module's switch stands before a reachable one's") {
+        m.node(Mixed::kOther).demoted = GENERATE(false, true);
+        m.ask(Mixed::kDown);
+        m.ask(Mixed::kOther);
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kOther)); // its first: the 2026-12-22 burst order
+        CHECK(Bk::switch_at(m.e(), 0) == Mixed::kRefused);
+        CHECK(Bk::switch_at(m.e(), 1) == Mixed::kDown);
+        REQUIRE(m.phase());
+        CHECK(Bk::event_queued(m.e()) == 0u);
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kRefused));
+    }
+    SECTION("two retries give way, and a demoted module's switch stands before another's") {
+        refuse_and_retry(m.b, Mixed::kOwn);
+        m.node(Mixed::kEvent).demoted = true;
+        m.ask(Mixed::kEvent);
+        m.ask(Mixed::kOther);
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kOther));
+        CHECK_FALSE(m.sent(Mixed::kEvent));
+        CHECK(Bk::switch_at(m.e(), 0) == Mixed::kRefused);
+        CHECK(Bk::switch_at(m.e(), 1) == Mixed::kOwn);
+    }
+}
+
+TEST_CASE("#1431/#1352: a retry gives way only to an event the hold on unreachable modules lets "
+          "out in this phase [events][us4]") {
+    Mixed m;
+    SECTION("the event queued at the refusal is held, and a reachable module's never end") {
+        Bk::queue_drain(m.e(), Mixed::kDown);
+        refuse_and_retry(m.b, Mixed::kRefused);
+        size_t retry_phase = 0;
+        for (size_t p = 1; p <= kLongHorizon && retry_phase == 0u; ++p) {
+            if (Bk::event_queued(m.e()) == 1u) {
+                m.node(Mixed::kEvent).event_drain_pending = false;
+                Bk::queue_drain(m.e(), Mixed::kEvent);
+            }
+            (void)m.phase();
+            retry_phase = m.sent(Mixed::kRefused) ? p : 0u;
+        }
+        CHECK(retry_phase == 1u);
+    }
+    SECTION("nothing is reachable: the event that goes is the ring's head, demoted or not") {
+        Bk::queue_drain(m.e(), Mixed::kDown);
+        refuse_and_retry(m.b, Mixed::kDown + 1u);
+        Bk::queue_drain(m.e(), Mixed::kDown + 2u); // later: not waited for
+        m.node(Mixed::kDown).demoted = true;
+        REQUIRE(m.phase());
+        CHECK_FALSE(m.sent(Mixed::kDown + 1u));
+        CHECK(Bk::queue_head(m.e()) == Mixed::kDown + 2u);
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kDown + 1u));
+    }
+    SECTION("a demoted but reachable module's event goes ahead of a held one") {
+        m.node(Mixed::kEvent).demoted = true;
+        Bk::queue_drain(m.e(), Mixed::kEvent);
+        refuse_and_retry(m.b, Mixed::kRefused);
+        Bk::queue_drain(m.e(), Mixed::kDown);
+        REQUIRE(m.phase());
+        CHECK_FALSE(m.sent(Mixed::kRefused));
+        CHECK(Bk::queue_head(m.e()) == Mixed::kDown);
+    }
+}
+
+TEST_CASE("#1431/#1352: a retry held back with its unreachable module holds nobody else back, and "
+          "one that can go out still does [events][us4]") {
+    Mixed m;
+    SECTION("held: another module's switches go on; served first once its backplane is back") {
+        refuse_and_retry(m.b, Mixed::kDown);
+        size_t sent = 0;
+        for (size_t p = 0; p < 32u; ++p) {
+            m.ask(Mixed::kOther);
+            m.node(Mixed::kEvent).event_drain_pending = Bk::event_queued(m.e()) != 0u;
+            Bk::queue_drain(m.e(), Mixed::kEvent); // so that no phase is left for a held item
+            (void)m.phase();
+            sent += m.sent(Mixed::kOther) ? 1u : 0u;
+        }
+        CHECK(sent == 32u);
+        CHECK_FALSE(m.sent(Mixed::kDown));
+        Bk::bridge_up(m.e(), Mixed::kDownBp);
+        REQUIRE_FALSE(m.node(Mixed::kDown).suspect_or_worse);
+        m.ask(Mixed::kOther);
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kDown));
+    }
+    SECTION("nothing is reachable: the once-only rule holds among the unreachable modules") {
+        Bk::queue_drain(m.e(), Mixed::kDown + 2u);
+        refuse_and_retry(m.b, Mixed::kDown);
+        size_t event_phase = 0;
+        size_t retry_phase = 0;
+        for (size_t p = 1; p <= kLongHorizon && retry_phase == 0u; ++p) {
+            m.ask(Mixed::kDown + 1u);
+            REQUIRE(m.phase());
+            event_phase = event_phase == 0u && Bk::event_queued(m.e()) == 0u ? p : event_phase;
+            retry_phase = m.sent(Mixed::kDown) ? p : 0u;
+        }
+        CHECK(event_phase == 2u);
+        CHECK(retry_phase == 3u);
+    }
+}
+
+TEST_CASE("#1431/#1352: an unreachable module's turn is not lost to the yield or the once-only "
+          "rule, and its own event still goes first [events][us4]") {
+    Mixed m;
+    SECTION("another module's event and an older retry wait, but not in this turn") {
+        Bk::queue_drain(m.e(), Mixed::kEvent);
+        refuse_and_retry(m.b, Mixed::kRefused);
+        m.ask(Mixed::kOwn);
+        REQUIRE(m.phase());
+        REQUIRE(m.sent(Mixed::kOwn)); // past the older retry, once
+        answer_busy(m.b, Mixed::kOwn);
+        m.node(Mixed::kOwn).switch_issued = false;
+        m.ask(Mixed::kOwn);
+        m.own_down();
+        m.turn_due();
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kOwn));
+        CHECK(Bk::turn_wait(m.e()) == 0u);
+        CHECK(Bk::event_queued(m.e()) == 1u);
+        CHECK(Bk::switches_queued(m.e()) == 1u);
+    }
+    SECTION("the module's own event, in a floor superframe too: the turn sends it, the next turn "
+            "the retry") {
+        m.b.module(0x3F, kBp, DiscoveryState::Undiscovered); // keeps the FR-020 floor engaged
+        Bk::queue_drain(m.e(), Mixed::kOwn);
+        refuse_and_retry(m.b, Mixed::kOwn);
+        m.own_down();
+        m.turn_due();
+        Bk::set_floor_anchor(m.e(), m.sf, m.sf + 1u);
+        m.sf += 1u;
+        REQUIRE(Bk::floor_defers(m.e()));
+        REQUIRE(m.phase());
+        CHECK_FALSE(m.sent(Mixed::kOwn));
+        CHECK(Bk::event_queued(m.e()) == 0u);
+        m.turn_due();
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kOwn));
+    }
+}
+
+TEST_CASE("#1431/#1352: turns add at most themselves to a reachable retry's wait, and serve the "
+          "unreachable module's own retries [events][us4]") {
+    // The refill that never ends, one demand item per superframe: a reachable module and an
+    // unreachable one whose switches are refused each time, one module whose switches settle, and
+    // events that never stop from both. A module behind a dead backplane has a retry held besides.
+    Mixed m;
+    const auto arrive = [&](uint8_t id) {
+        bool queued = false;
+        for (size_t q = 0; q < Bk::event_queued(m.e()); ++q) {
+            queued = queued || Bk::queued_at(m.e(), q) == id;
+        }
+        m.node(id).event_drain_pending = queued;
+        Bk::queue_drain(m.e(), id);
+    };
+    const auto refused_again = [&](uint8_t id) {
+        answer_busy(m.b, id);
+        m.node(id).switch_issued = false;
+        m.ask(id);
+    };
+    arrive(Mixed::kEvent);
+    arrive(Mixed::kOwn);
+    refuse_and_retry(m.b, Mixed::kDown);
+    refuse_and_retry(m.b, Mixed::kOwn);
+    refuse_and_retry(m.b, Mixed::kRefused);
+    m.own_down();
+    // One reachable module's event, and one switch each of the two others that can send one.
+    constexpr size_t kBound = 1u + 2u;
+    size_t waited = 0, turns_waited = 0, longest = 0, retries = 0, own_retries = 0, turns = 0;
+    for (size_t p = 0; p < 90u; ++p) {
+        m.ask(Mixed::kOther);
+        arrive(Mixed::kEvent);
+        arrive(Mixed::kOwn);
+        uint8_t& wait = Bk::turn_wait(m.e());
+        wait = static_cast<uint8_t>(wait + 1u); // one superframe
+        const bool due = wait >= omgp::core::kUnreachableTurnSuperframes;
+        (void)m.phase();
+        const bool turn = due && wait == 0u;
+        turns += turn ? 1u : 0u;
+        if (m.sent(Mixed::kOwn)) {
+            ++own_retries;
+            refused_again(Mixed::kOwn);
+        }
+        if (m.sent(Mixed::kRefused)) {
+            ++retries;
+            waited = 0;
+            turns_waited = 0;
+            refused_again(Mixed::kRefused);
+        } else {
+            ++waited;
+            turns_waited += turn ? 1u : 0u;
+            longest = std::max(longest, waited - turns_waited);
+        }
+    }
+    CHECK(longest <= kBound);
+    CHECK(retries >= 90u / (kBound + 2u));
+    CHECK(turns == 9u);
+    CHECK(own_retries == 3u); // one kind of its demand goes first in each three turns
+    CHECK_FALSE(m.sent(Mixed::kDown));
+}
+
+TEST_CASE(
+    "#1431: the event a retry waits for, and the oldest retry, are found wherever they stand in "
+    "a full ring [events][us4]") {
+    // Every other case queues a handful, so a walk that stopped short would go unseen.
+    constexpr uint8_t kRefused = omgp::ADDR_module_min;
+    constexpr uint8_t kLast = omgp::ADDR_module_max;
+    Bare b;
+    for (uint8_t id = kRefused; id <= kLast; ++id) {
+        b.module(id, kBp);
+    }
+    CoreEngine& e = b.engine();
+    Bk::set_floor_anchor(e, 0u, 1u);
+
+    SECTION("the only event that can be sent is the last of the ring") {
+        for (uint8_t id = kRefused + 1u; id <= kLast; ++id) {
+            Bk::queue_drain(e, id);
+            Bk::node(e, id).event_faulted = id != kLast;
+        }
+        refuse_and_retry(b, kRefused);
+        const size_t queued = Bk::event_queued(e);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        CHECK_FALSE(Bk::node(e, kRefused).switch_issued);
+        CHECK(Bk::event_queued(e) == queued - 1u);
+    }
+
+    SECTION("an empty ring that has been full names no event, whatever it held before") {
+        for (int round = 0; round < 2; ++round) { // every slot written, whatever the ring's size
+            for (uint8_t id = kRefused; id <= kLast; ++id) {
+                Bk::node(e, id).event_drain_pending = false;
+                Bk::queue_drain(e, id);
+            }
+            Bk::empty_event_ring(e);
+        }
+        refuse_and_retry(b, kRefused);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        CHECK(Bk::node(e, kRefused).switch_issued);
+    }
+
+    SECTION("a demoted retry stands behind every other demoted module's switch") {
+        // kLast has sent a switch since the retry was accepted, so its next one waits: what goes
+        // out is the first switch of one of the modules between them.
+        refuse(b, kRefused);
+        for (uint8_t id = kRefused; id < kLast; ++id) {
+            Bk::node(e, id).demoted = true;
+        }
+        for (uint8_t id = kRefused + 1u; id < kLast; ++id) {
+            REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
+        }
+        REQUIRE(e.select_channel(kRefused, 0u) == CoreStatus::Ok);
+        omgp::core::NodeRecord& last = Bk::node(e, kLast);
+        REQUIRE(e.select_channel(kLast, 0u) == CoreStatus::Ok);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        REQUIRE(last.switch_issued); // its first: not demoted, so ahead of them all
+        b.finish_transaction();
+        Bk::set_floor_anchor(e, 0u, 2u);
+        last.switch_outstanding = false; // settled
+        last.switch_issued = false;
+        REQUIRE(e.select_channel(kLast, 0u) == CoreStatus::Ok);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        CHECK_FALSE(last.switch_issued);
+        CHECK(Bk::node(e, kRefused + 1u).switch_issued);
+    }
+}
+
+namespace {
+
+enum class EventNode { Honest, Faulted, BackedOff };
+
+// The bound on every retry's wait, over combinations of demotion, the FR-020 floor, the budget and
+// several refused modules, for one state of the first event's module.
+void check_every_retry_is_bounded(EventNode kind) {
+    // One item is sent per demand phase. Every refused module is refused again whenever its retry
+    // goes out, every other module's switch settles at once, and both are asked again at once: the
+    // refill that never ends. What is counted for each retry is the items sent while it waits.
+    // The combinations are the ones listed here and no others.
+    constexpr uint8_t kRefused = 0x20;      // and the next two
+    constexpr uint8_t kEvents = 0x28;       // and the next two: one event each
+    constexpr uint8_t kAccepting = 0x30;    // and the next
+    constexpr uint8_t kNeverAnswers = 0x3F; // keeps the FR-020 floor engaged
+    constexpr size_t kOthers = 2;           // modules whose switches settle
+    constexpr size_t kEventNodes = 3;
+    size_t retries = 0;
+    for (unsigned mask = 0; mask < 32u; ++mask) {
+        for (unsigned opt = 0; opt < 8u; ++opt) {
+            for (size_t refusing = 1; refusing <= 3u; ++refusing) {
+                const bool floor = (opt & 1u) != 0u;
+                const bool late = (opt & 2u) != 0u;  // events keep arriving
+                const bool tight = (opt & 4u) != 0u; // each phase follows one with no budget
+                Bare b(Bare::Wire::Ack);
+                CoreEngine& e = b.engine();
+                const auto demote = [&](uint8_t id, unsigned bit) {
+                    b.module(id, kBp);
+                    Bk::node(e, id).demoted = (mask & (1u << bit)) != 0u;
+                    Bk::node(e, id).last_measured_duration_us = 1000u;
+                };
+                for (size_t i = 0; i < refusing; ++i) {
+                    demote(static_cast<uint8_t>(kRefused + i), i == 0u ? 0u : 1u);
+                }
+                for (size_t i = 0; i < kEventNodes; ++i) {
+                    demote(static_cast<uint8_t>(kEvents + i), i == 0u ? 2u : 3u);
+                }
+                for (size_t i = 0; i < kOthers; ++i) {
+                    demote(static_cast<uint8_t>(kAccepting + i), 4u);
+                }
+                if (floor) {
+                    b.module(kNeverAnswers, kBp, DiscoveryState::Undiscovered);
+                }
+                omgp::core::NodeRecord& first = Bk::node(e, kEvents);
+                first.event_faulted = kind == EventNode::Faulted;
+                first.busy.backoff = kind == EventNode::BackedOff;
+                first.busy.until_us = UINT64_MAX;
+                const auto arrive = [&] {
+                    const size_t events = Bk::event_queued(e);
+                    if (events == kEventNodes) {
+                        return; // one each: nothing to add
+                    }
+                    bool queued[kEventNodes] = {};
+                    for (size_t q = 0; q < events; ++q) {
+                        queued[Bk::queued_at(e, q) - kEvents] = true;
+                    }
+                    for (size_t i = 0; i < kEventNodes; ++i) {
+                        const uint8_t id = static_cast<uint8_t>(kEvents + i);
+                        Bk::node(e, id).event_drain_pending = queued[i];
+                        Bk::queue_drain(e, id);
+                    }
+                };
+                uint32_t sf = 1;
+                uint32_t anchor = 0;
+                Bk::set_floor_anchor(e, 0u, sf);
+                arrive();
+                size_t waited[3] = {};
+                size_t bound[3] = {};
+                const auto ask_again = [&](size_t i) {
+                    const uint8_t id = static_cast<uint8_t>(kRefused + i);
+                    answer_busy(b, id);
+                    // The events queued at the refusal, and one switch of each other module.
+                    bound[i] = Bk::event_queued(e) + (refusing - 1u) + kOthers;
+                    waited[i] = 0;
+                    Bk::node(e, id).switch_issued = false;
+                    REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
+                };
+                for (size_t i = 0; i < refusing; ++i) {
+                    REQUIRE(e.select_channel(static_cast<uint8_t>(kRefused + i), 0u) ==
+                            CoreStatus::Ok);
+                    ask_again(i);
+                }
+                INFO("demoted mask " << mask << ", event node " << static_cast<int>(kind)
+                                     << ", floor " << floor << ", late events " << late
+                                     << ", no budget first " << tight << ", refused modules "
+                                     << refusing);
+                // One flag each, checked once below: this is the inner loop of 768 runs a case,
+                // and the mutation run gives one case 20 s in all.
+                bool within = true;
+                bool accepted = true; // every switch the case asked for
+                bool one_sent = true; // one event or switch per phase, nothing behind them
+                bool kept = true;     // a phase with no budget loses nothing
+                for (size_t phase = 0; phase < 40u && within; ++phase) {
+                    for (size_t i = 0; i < kOthers; ++i) {
+                        const uint8_t id = static_cast<uint8_t>(kAccepting + i);
+                        omgp::core::NodeRecord& n = Bk::node(e, id);
+                        if (n.switch_issued || !n.switch_outstanding) {
+                            n.switch_outstanding = false;
+                            n.switch_issued = false;
+                            accepted = e.select_channel(id, 0u) == CoreStatus::Ok && accepted;
+                        }
+                    }
+                    if (late) {
+                        arrive();
+                    }
+                    if (tight) {
+                        Bk::spend_budget(e, 0u);
+                        const size_t before = Bk::switches_queued(e);
+                        kept = !Bk::issue_demand(e, b.now_us()) &&
+                               Bk::switches_queued(e) == before && kept;
+                        b.finish_transaction(omgp::TRUNK_T_resp_us);
+                        Bk::set_floor_anchor(e, anchor, ++sf);
+                    }
+                    const size_t switches = Bk::switches_queued(e);
+                    const size_t events = Bk::event_queued(e);
+                    // An event or a switch, never the non-event work behind them.
+                    one_sent =
+                        Bk::issue_demand(e, b.now_us()) &&
+                        Bk::switches_queued(e) + Bk::event_queued(e) + 1u == switches + events &&
+                        one_sent;
+                    if (floor && Bk::event_queued(e) < events) {
+                        anchor = sf;
+                    }
+                    b.finish_transaction(omgp::TRUNK_T_resp_us);
+                    for (size_t i = 0; i < refusing; ++i) {
+                        if (Bk::node(e, static_cast<uint8_t>(kRefused + i)).switch_issued) {
+                            ++retries;
+                            ask_again(i);
+                        } else {
+                            ++waited[i];
+                            within = within && waited[i] <= bound[i];
+                        }
+                    }
+                    Bk::set_floor_anchor(e, anchor, ++sf);
+                }
+                CHECK(within);
+                CHECK(accepted);
+                CHECK(one_sent);
+                CHECK(kept);
+            }
+        }
+    }
+    CHECK(retries > 0u);
+}
+
+} // namespace
+
+TEST_CASE(
+    "#1431: the bound on every retry's wait, over combinations of demotion, the FR-020 floor, "
+    "the budget and several refused modules — the first event's module honest [events][us4]") {
+    check_every_retry_is_bounded(EventNode::Honest);
+}
+
+TEST_CASE(
+    "#1431: the bound on every retry's wait, over combinations of demotion, the FR-020 floor, "
+    "the budget and several refused modules — the first event's module held by an FR-026 fault "
+    "[events][us4]") {
+    check_every_retry_is_bounded(EventNode::Faulted);
+}
+
+TEST_CASE(
+    "#1431: the bound on every retry's wait, over combinations of demotion, the FR-020 floor, "
+    "the budget and several refused modules — the first event's module held by a busy back-off "
+    "[events][us4]") {
+    check_every_retry_is_bounded(EventNode::BackedOff);
+}
+
+TEST_CASE("#1431/FR-005: a waiting retry and the superframe budget — nothing is lost, and each "
+          "superframe still sends one item [events][us4]") {
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint64_t kCostUs = 1000;
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(0x22, kBp);
+    Bk::set_floor_anchor(b.engine(), 0u, 1u);
+
+    SECTION("the event does not fit although the switch would: the next superframe sends it") {
+        Bk::queue_drain(b.engine(), kEvent);
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kEvent).last_measured_duration_us = kCostUs;
+        Bk::node(b.engine(), kRefused).last_measured_duration_us = 1u;
+        Bk::spend_budget(b.engine(), kCostUs - 1u);
+        CHECK_FALSE(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        b.finish_transaction(); // the next superframe's budget: its first item always fits
+        Bk::set_floor_anchor(b.engine(), 0u, 2u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, 3u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+    }
+    SECTION("the retry itself does not fit: it keeps its place and goes before a later event") {
+        refuse_and_retry(b, kRefused);
+        Bk::node(b.engine(), kRefused).last_measured_duration_us = kCostUs;
+        Bk::spend_budget(b.engine(), kCostUs - 1u);
+        Bk::queue_drain(b.engine(), kEvent);
+        CHECK_FALSE(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::switches_queued(b.engine()) == 1u);
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, 2u);
+        CHECK(Bk::issue_demand(b.engine(), b.now_us()));
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+    }
+}
+
+TEST_CASE("#1431/FR-020: a retry is not passed over in a floor superframe — non-event work never "
+          "goes ahead of a refused module's switch [events][us4]") {
+    // The yield gives way to an EVENT (ruling 2026-12-26, item 5) and to nothing else. In a
+    // superframe where the FR-020 floor defers the event ring, the event is not going out, so
+    // passing the switch over would hand the slot to an IDENTIFY, a descriptor chunk or a
+    // parameter operation — work no ruling puts ahead of it and FR-011 puts behind it.
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kNeverAnswers = 0x22; // keeps non_event_demand_pending() true for ever
+    Bare b;
+    b.module(kRefused, kBp);
+    b.module(kEvent, kBp);
+    b.module(kNeverAnswers, kBp, DiscoveryState::Undiscovered);
+    Bk::queue_drain(b.engine(), kEvent);
+    refuse_and_retry(b, kRefused);
+
+    SECTION("the switch goes out and the IDENTIFY does not") {
+        Bk::set_floor_anchor(b.engine(), 5u, 6u);
+        REQUIRE(Bk::floor_defers(b.engine()));
+        CHECK(Bk::issue_demand(b.engine(), 0));
+        CHECK(Bk::switches_queued(b.engine()) == 0u); // the retry reached the wire
+        CHECK(Bk::event_queued(b.engine()) == 1u);    // deferred by the floor, keeps its place
+        CHECK(Bk::node(b.engine(), kNeverAnswers).discovery == DiscoveryState::Undiscovered);
+    }
+    SECTION("so the wait is bounded in SUPERFRAMES too, with the floor engaged") {
+        // A steady honest event source — one fresh event per superframe — plus a module that never
+        // answers IDENTIFY, which is the worst case for the retry: every second superframe is a
+        // floor superframe. Each superframe either drains the event (the yield) or, being a floor
+        // superframe, issues the retry, so the retry waits for the one drain and no more.
+        uint32_t anchor = 0; // the superframe an event was last drained in, as the engine tracks it
+        uint32_t sf = 1;
+        size_t waited = 0;
+        for (; sf <= 2u * omgp::LIMIT_max_nodes; ++sf) {
+            Bk::node(b.engine(), kEvent).event_drain_pending = false;
+            if (Bk::event_queued(b.engine()) == 0u) {
+                Bk::queue_drain(b.engine(), kEvent);
+            }
+            Bk::set_floor_anchor(b.engine(), anchor, sf);
+            const size_t events_before = Bk::event_queued(b.engine());
+            REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+            if (Bk::switches_queued(b.engine()) == 0u) {
+                break; // the retry reached the wire
+            }
+            if (Bk::event_queued(b.engine()) < events_before) {
+                anchor = sf; // an event went out: the next superframe is a floor superframe
+            }
+            ++waited;
+            b.finish_transaction();
+        }
+        INFO("the retry waited " << waited << " superframes");
+        CHECK(Bk::switches_queued(b.engine()) == 0u);
+        CHECK(waited <= 2u); // measured 2026-12-27: 1 (printed by the INFO above on failure)
+    }
 }

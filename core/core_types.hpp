@@ -383,6 +383,18 @@ struct NodeRecord {
     // issued AND both the channel and the `seq` byte match. Fixed storage in the record (rule 5).
     bool switch_issued = false;
     uint8_t switch_seq = 0;
+    // #1431: this module's next switch gives way to the queued events OLDER than this, by
+    // EventDrainItem::order. Set by CoreEngine::on_select_channel_answer() on a REFUSED switch, to
+    // the order the next event will get, so it names exactly the events queued at that instant
+    // (ruling 2026-12-27, "Maintainer rulings on five design choices", item 4). 0 means that the
+    // last switch was not refused.
+    // Cleared when that next switch is issued. A settled or timed-out switch leaves it 0. Per
+    // enrolment: the record reset on a slot's release and assignment clears it (FR-010).
+    uint64_t switch_yields_to_before = 0;
+    // #1431: this module's last switch went on the wire after every switch with a lower
+    // ChannelSwitchItem::order was accepted. 0 for none yet. It answers whether this module has
+    // already gone past a retry that is still waiting.
+    uint64_t switch_sent_before = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,
@@ -629,6 +641,9 @@ static_assert(!is_l3_error_code(kParamFailureNoErrorCode),
 // drain per its own superframe turn (spec FR-025, R-07 correction).
 struct EventDrainItem {
     uint8_t node_id = 0;
+    // #1431: when this event was queued, counted in events queued by this engine. An item that is
+    // rotated keeps it. 64 bits, so that it never wraps: a refusal's mark may be read much later.
+    uint64_t order = 0;
 };
 
 // SELECT_CHANNEL to node_id (spec FR-011, protocol-l3 §3.1/§3.2), queued by
@@ -666,6 +681,9 @@ struct ChannelSwitchItem {
     // one"), carried so the request encodes from the item rather than being recomputed from state
     // that may have moved while it waited.
     uint8_t channel = 0;
+    // #1431: when this switch was accepted, counted in switches accepted by this engine. 64 bits,
+    // so that it never wraps.
+    uint64_t order = 0;
 };
 
 // Next READ_DESC chunk for node_id, starting at offset (R-09).
@@ -979,18 +997,20 @@ template <typename T, size_t N> class Ring {
         return storage_[(head_ + (i < count_ ? i : 0)) % N];
     }
 
-    // Moves the i-th item from the front to the front; every other item keeps its order. No-op
-    // when i is 0 or out of range. The items it passes are shifted one place rather than sent to
-    // the back one by one, because the latter reorders them against any left behind (#1352).
-    void bring_to_front(size_t i) {
-        if (i >= count_) {
+    // Moves the i-th item from the front to place `to`, at the front unless given; every other item
+    // keeps its order. No-op when i is `to` or nearer the front, or out of range. The items it
+    // passes are shifted one place rather than sent to the back one by one, because the latter
+    // reorders them against any left behind (#1352).
+    void bring_to_front(size_t i, size_t to = 0) {
+        // mutant-ok(equivalent, cxx_lt_to_le): i == to would write the item back where it is.
+        if (i >= count_ || i < to) {
             return;
         }
         const T item = storage_[(head_ + i) % N];
-        for (; i > 0; --i) {
+        for (; i > to; --i) {
             storage_[(head_ + i) % N] = storage_[(head_ + i - 1) % N];
         }
-        storage_[head_] = item;
+        storage_[(head_ + to) % N] = item;
     }
 
     size_t size() const {

@@ -102,6 +102,13 @@ struct NodeRecord {
     bool switch_outstanding = false;
     uint8_t switch_channel = 0;
     uint64_t switch_deadline_us = 0;  // set from the descriptor's SwitchingRec::settle_ms
+    uint64_t switch_yields_to_before = 0;  // after a REFUSED switch: this module's next switch
+                                      // gives way to the events queued before this order (§6).
+                                      // Cleared when that switch is issued and by the record
+                                      // reset (FR-010).
+    uint64_t switch_sent_before = 0;  // this module's last switch was sent after every switch with
+                                      // a lower order was accepted (§6)
+                                      // (Amended 2026-12-27, #1431: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 5, and 2026-12-27 "Maintainer rulings on five design choices", item 4.)
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     uint8_t events_drained_this_window = 0;  // count within event_rate_window_start_us
     uint64_t event_rate_window_start_us = 0;
@@ -240,7 +247,8 @@ order every superframe after status polls and the enrolment probe (spec FR-020, 
 fourth, drained ahead of all three (amended 2026-12-22, #1112; see the note after the block):
 
 ```cpp
-struct EventDrainItem { uint8_t node_id; };  // GET_EVENT to node_id; repeated while event_pending > 0
+struct EventDrainItem { uint8_t node_id; uint64_t order; };  // GET_EVENT to node_id; repeated while event_pending > 0.
+                                 // `order` counts events as they are queued (added 2026-12-27, #1431)
 
 struct DescChunkItem { uint8_t node_id; uint16_t offset; };  // next READ_DESC chunk (R-09)
 
@@ -267,8 +275,9 @@ fourth carries the accepted channel switch (spec FR-011, `contracts/core-cpp.md`
 `select_channel()`), also `LIMIT_max_nodes` deep and holding at most one item per node:
 
 ```cpp
-struct ChannelSwitchItem { uint8_t node_id; uint8_t channel; };  // SELECT_CHANNEL; absolute
-                                                                  // channel index (rule 2)
+struct ChannelSwitchItem { uint8_t node_id; uint8_t channel; uint64_t order; };
+                                 // SELECT_CHANNEL; absolute channel index (rule 2). `order` counts
+                                 // switches as they are accepted (added 2026-12-27, #1431)
 ```
 
 Drain order every superframe's demand phase: **channel switches first**, then the FR-020 floor
@@ -283,6 +292,26 @@ scratch harness before #1127 — not pinned by any committed case, and not an ex
 pins). The second pin was 111 until #1127 capped the status polls of a superframe at P. Both are
 longer than SC-002's period, and SC-002 excepts exactly this case (amended 2026-12-23, #1407); the
 same amendment is recorded at `research.md` R-07.
+
+*(Amended 2026-12-27, #1431: maintainer rulings in `docs/OPEN-QUESTIONS.md`: 2026-12-26 "Maintainer
+rulings on eight open design choices", item 5, and 2026-12-27 "Maintainer rulings on five design
+choices", item 4.)* One exception to "channel switches first": after a module's switch is
+**refused** (an `ERROR` answer, #1123), its next switch waits for the events that were already queued
+at the refusal, and for no later one. In each demand phase it is passed over if the event that would
+go out next is one of those. It is not passed over when no event was queued at the refusal, when those
+left cannot be issued (the node is faulted, backed off, has had its turn or is held as unreachable,
+#1352), when a later event would go out ahead of them (FR-028), or when the FR-020 floor defers the event ring. So non-event work never
+precedes a queued retry. While the retry is queued, wherever FR-028 has put it in the ring, each other
+module sends at most one switch ahead of it, but for a turn. The retry therefore waits, while its module
+is reachable, for at most one demand item for each event queued at the refusal, one for each other
+module, and the turns of unreachable modules (at most one in 10 superframes, #1352); a module enrolled
+again counts as another one. A retry whose own module is unreachable is held like any other item of
+that module, and holds no other module's switch back. In a turn it gives way only to its own module's
+event. A settled or timed-out switch earns no wait. With no retry queued nothing changes: a
+module whose switches keep settling still goes ahead of every event, and of a demoted module's ordinary
+switch, for as long as it does. Which case or argument each part rests on is tabled in the 2026-12-27
+"#1431: the yield after a refused channel switch, as applied" entry of `docs/OPEN-QUESTIONS.md`. The
+pins above (3 and 54) are unchanged.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 
