@@ -248,8 +248,8 @@ struct BusyState {
     //
     // Also counts, in the same run, a message protocol-l3 §3.1 does not let the host read as an
     // answer (#1367; red team BLOCKING-02/03 on PR #1538): no answer was read out of either class,
-    // and separate runs could be alternated for ever. §7 names the narrower class, so the
-    // extension awaits a ruling (docs/OPEN-QUESTIONS.md 2026-12-27, #1367). The name is kept
+    // and separate runs could be alternated for ever. §7 names both classes
+    // since the ruling of 2026-12-27 (docs/OPEN-QUESTIONS.md, #1367). The name is kept
     // rather than churned across #1240's cases and comments.
     uint8_t undecodable_run = 0;
 };
