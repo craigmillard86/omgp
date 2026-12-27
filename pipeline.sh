@@ -487,26 +487,22 @@ unit_sources_plain() {
 # `./pipeline.sh unit` printed "executed check count (12922844) below floor (12922845)" and did not
 # reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
 # reverted to total-5 before commit).
-# RE-MEASURED 2026-12-27 at 17a2275, the head of this branch after #1431's four later commits (the
-# 2026-12-27 item-4 ruling and the red-team [HIGH] fix, which together take test_core_events from
-# 2095909 to 2928027 checks). The value above was set at df77d8a and had become total-832123 — the
-# "total-5, never lowered" rule had stopped holding of the tree being gated, and the smallest binary
-# stopping would no longer have fired the gate. Restored to the rule: total 13754962 over 36
-# binaries, floor total-5 = 13754957 — demonstrated by `./pipeline.sh` at this head, "100% tests
-# passed out of 36", "unit: executed 13754962 check(s) (ctest path)".
-# PER-BINARY: the 36 EXECUTED lines of that run's build/native/Testing/Temporary/LastTest.log are
-# what stage_unit sums (pipeline.sh:632), the smallest being test_link_interfaces at 6 checks and the
-# next test_smoke at 8. So total-6 = 13754956 is BELOW this floor: dropping even the smallest binary
-# entirely reds the gate. Arithmetic over that run's lines and a property of the repo's current
-# contents, not a guarantee.
-# The #1523 collision recorded above still stands: that PR raises this same line to 13203657 on its
-# own tree, so whichever of #1523/#1529 lands second re-measures the total on the merged tree rather
-# than keeping either number.
-# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=13754963, one above the total,
-# `./pipeline.sh unit` printed "executed check count (13754962) below floor (13754963)" and did not
+# RE-MEASURED 2026-12-27 on this branch at 59cbd80, after #1431's last [HIGH] fix and the merge of main
+# at #1531 (c51c124). Most of the rise from 13754962 is in test_core_events, now 9813616 checks: one
+# #1431 case walks 2304 combinations. Total 20663479 over 36 binaries, floor total-5 = 20663474 --
+# demonstrated by `./pipeline.sh codegen quality build unit diffcheck scenarios` there, "100% tests
+# passed, 0 tests failed out of 36", "unit: executed 20663479 check(s) (ctest path)".
+# PER-BINARY: the 36 EXECUTED lines of that run's build/native/Testing/Temporary/LastTest.log sum to
+# the printed total, the smallest being test_link_interfaces at 6 checks and the next test_smoke at 8.
+# So total-6 = 20663473 is BELOW this floor: dropping even the smallest binary entirely reds the gate.
+# Arithmetic over that run's lines and a property of the repo's current contents, not a guarantee.
+# The #1523 collision recorded above still stands: whichever of #1523/#1529 lands second re-measures
+# the total on the merged tree rather than keeping either number.
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=20663480, one above the total,
+# `./pipeline.sh unit` printed "executed check count (20663479) below floor (20663480)" and did not
 # reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
 # reverted to total-5 before commit).
-UNIT_TEST_FLOOR=13754957
+UNIT_TEST_FLOOR=20663474
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables

@@ -10028,9 +10028,8 @@ retried at once, left a pending event with no GET_EVENT in 64 superframes. An ev
 after the refusals can now go after the retries already owed, but each of those is refused with the
 event queued, so the module's next one waits for it. While the event is the next one out and can be
 sent, it is passed by at most **one switch of each looping module**. The exception is a FR-020 floor
-superframe, in which no switch gives way; the floor never holds two superframes in a row. Measured,
-with no floor and no demotion, 2026-12-27 from the poll that
-reported the event to its GET_EVENT:
+superframe, in which no switch gives way; the floor never holds two superframes in a row. Measured
+2026-12-27, with no floor and no demotion, from the poll that reported the event to its GET_EVENT:
 
 | looping modules | switches ahead of the event | superframes | armed to delivered |
 |---|---|---|---|
@@ -10052,8 +10051,8 @@ at the refusal and more arriving without end, from the refused SELECT_CHANNEL to
 | longest payload, slowest legal start | 112 | 113 | 429190 us |
 | the same, and a switch asked of each of the 111 other modules | 112 | 224 | 787400 us |
 
-**Accepted by the maintainer on 2026-12-27** (item 4 of the rulings entry quotes both figures): with every module's event queued at once, the wait is still about 0.4 s,
-the size the ruling set out to avoid, and about 0.8 s if every other module is also asked to switch
+**Accepted by the maintainer on 2026-12-27** (item 4 of the rulings entry quotes both
+figures): with every module's event queued at once, the wait is still about 0.4 s, the size the ruling set out to avoid, and about 0.8 s if every other module is also asked to switch
 at that instant. It is now paid only for events that were there first and for one switch of each other
 module, and a backlog that never ends no longer adds to it. Link retries were not part of the rig and
 would lengthen it.
@@ -10067,7 +10066,7 @@ would lengthen it.
 2. A demoted module's event waits for the others' events (FR-028), however many come, as before.
 3. A module's switch that settled or timed out also frees the module for another switch at once,
    and earns no yield. The maintainer confirmed on #1431 that the ruling covers a refused switch
-   only. Neither route was measured here.
+   only. The timeout route was not measured here.
 4. A burst of first switches for different modules still goes ahead of every event, as ruled on
    2026-12-22. The pins are unchanged: 3 superframes behind 12 switches, 54 behind 111.
 
@@ -10079,10 +10078,11 @@ superframe ...`), and the clearing on issue and on release are each **demonstrat
 yield is **by construction** (one statement sets the mark, in the refusal path) and, for the timeout,
 demonstrated by "#1431: the yield is spent when the retry is issued ...". The bound on the
 retry's wait is **by construction**, argued at `drain_channel_switches()` in `core/core_engine.hpp`, and
-**demonstrated by** the cases in its table for the combinations they list, not for all. No rig-level scenario was
-added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.
+**demonstrated by** the cases in the table above for the combinations they list, not for all. No
+rig-level scenario was added: `tests/scenarios/SCHEMA.md` does not exist and scenarios are only linted at this head.
 
 **Ruling:** human, 2026-12-26 ("Maintainer rulings on eight open design choices", item 5) and
 2026-12-27 ("Maintainer rulings on five design choices", item 4); this entry applies both.
-**Amends:** the third claim label of the 2026-12-22 "#1112, gap 3 applied" entry, as stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
+**Amends:** the third claim label of the 2026-12-22 "#1112, gap 3 applied" entry, as
+stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
 #1123, FR-010, FR-011, FR-020, SC-002, R-07.
