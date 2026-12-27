@@ -1566,19 +1566,28 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
     // nothing below ever resets it. That is load-bearing: a history zeroed by an honest answer is
     // the consecutive rule again, and an oscillator would never collect N (issue #1322).
     // Demonstrated by `FR-028/SC-007: a backplane that answers honestly just before each run
-    // would demote it is demoted and reported all the same`, which fails with a reset in either
-    // place below.
+    // would demote it is demoted and reported all the same`, which fails if every honest charge
+    // resets it, and by `FR-028: a clear leaves the window as it was, so the next overrun can
+    // demote again`, which fails if only a clear does.
     history = static_cast<uint8_t>((static_cast<unsigned>(history) << 1u) | (over ? 1u : 0u));
+    unsigned overruns = 0;
+    for (uint8_t age = 0; age < kDemoteWindowCharges; ++age) {
+        overruns += (static_cast<unsigned>(history) >> age) & 1u;
+    }
+    // One count, two arms: once a demotion comes from this function, `demoted` equals
+    // `overruns >= N` after every charge. By construction: an honest charge shifts a 0 in, so it
+    // can only keep or lower the count and never demotes; an overrun shifts a 1 in, so it can only
+    // keep or raise the count and never clears.
     if (!over) {
         consecutive = 0u;
-        if (demoted) {
-            // FR-028: cleared as soon as one measured transaction is back inside the share.
-            // Deliberately asymmetric with the windowed threshold below — a target that has
-            // recovered should not go on being deprioritised while it proves it. The 2026-12-22
-            // ruling covers the demote side only; whether the clear should be windowed too is
-            // open (docs/OPEN-QUESTIONS.md 2026-12-26), and until then an oscillator is demoted
-            // and cleared repeatedly rather than kept demoted.
-            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
+        if (demoted && overruns < kDemoteAfterOverrunSuperframes) {
+            // FR-028: "A demotion clears when fewer than N = 3 of the last M = 5 charges are over
+            // the fair share" (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer
+            // rulings on eight open design choices", item 3; data-model.md §9). So a target whose
+            // overruns stay that dense stays demoted and is reported once. The accepted cost is
+            // the hold on a target that has recovered: at most three honest charges, by
+            // construction, since only M - 3 = 2 older outcomes are then left in the window.
+            // mutant-ok(equivalent, cxx_assign_const): clang 14 loads a bool as its low bit: 0.
             demoted = false;
             LifecycleEvent ev{};
             ev.kind = LifecycleKind::DemotionCleared;
@@ -1594,13 +1603,8 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
     if (consecutive < UINT8_MAX) {
         ++consecutive;
     }
-    unsigned overruns = 0;
-    for (uint8_t age = 0; age < kDemoteWindowCharges; ++age) {
-        overruns += (static_cast<unsigned>(history) >> age) & 1u;
-    }
-    // Only an overrunning charge reaches this test, so an honest answer never demotes, however
-    // full the window behind it is. And a standing demotion cannot be undone from here by
-    // anything wrapping, by construction: the one assignment of `false` is in the branch above.
+    // A standing demotion cannot be undone from here by anything wrapping, by construction: the
+    // one assignment of `false` is in the branch above.
     if (demoted || overruns < kDemoteAfterOverrunSuperframes) {
         return;
     }
@@ -1644,8 +1648,10 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
     //     an argument against charging them — a node reading an expensive descriptor does
     //     consume more than its share, and FR-028's answer to that is to reduce its demand
     //     PRIORITY, which rotate_past_deferred() does while still serving it (so a demoted node
-    //     is served last, never starved) and which clears on its next transaction inside the
-    //     share. Recorded, with the alternative that was tried first, in
+    //     is served last, never starved) and which clears once fewer than N of its last M charges
+    //     are over the share — up to three honest charged transactions, not one (ruling
+    //     2026-12-26, eight design choices, item 3; see set_demoted()). Recorded, with the
+    //     alternative that was tried first, in
     //     docs/OPEN-QUESTIONS.md (2026-10-08, superseding the same day's earlier entry).
     //   * IDENTIFY, BP_SLOT_MAP and the enrolment probe are charged to NOBODY. The probe
     //     because FR-003 makes it unconditional and its target is by definition not a
@@ -1697,10 +1703,12 @@ void CoreEngine::account_overrun(uint64_t duration_us, TxKind kind) {
         // instead, its GET_STATUS recurring on alternate superframes; giving a node one needs a
         // per-superframe charge or an aging rule, which is an artefact decision and not this
         // engine's — recorded and still pending, with the observable consequence (a node that
-        // goes quiet while demoted stays demoted, since only another charged transaction reaches
-        // set_demoted()'s not-over branch), in docs/OPEN-QUESTIONS.md 2026-10-08 (and 2026-12-26
-        // for the window). Both halves are pinned by `FR-028: a node's
-        // overrun counter advances once per CHARGED TRANSACTION, however far apart in time`.
+        // goes quiet while demoted stays demoted, since only charged transactions reach
+        // set_demoted()'s not-over branch and clearing takes up to three), in
+        // docs/OPEN-QUESTIONS.md 2026-10-08. The window itself is ruled to count charged
+        // transactions (2026-12-26, eight design choices, item 3). Both halves are pinned by
+        // `FR-028: a node's overrun counter advances once per CHARGED TRANSACTION, however far
+        // apart in time`.
         //
         // The TEST is killable (with `!=` the marker is never written, so no node is ever
         // charged and the node-demotion case fails); the WRITE below is not, with the oracle
