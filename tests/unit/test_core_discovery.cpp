@@ -3410,6 +3410,55 @@ TEST_CASE("issue_demand: the recovery sweep reaches ADDR_module_max, stops at th
     }
 }
 
+TEST_CASE("issue_demand: a chunk HELD for an unreachable target does not withhold the recovery "
+          "sweep from another node whose read was interrupted [discovery][mutation]") {
+    // #1352, red team PR #1527 round 1, finding 1. The hold keeps an unreachable module's own
+    // chunk off the trunk; it must not keep the sweep — the ONLY pass that serves a node left in
+    // ReadingDescriptor with NOTHING queued — from every other node, which is User Story 1 AS3's
+    // "does not block the discovery of any other slot or backplane".
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    const uint8_t down = omgp::ADDR_module_min;
+    const uint8_t up = static_cast<uint8_t>(omgp::ADDR_module_min + 1u);
+    // `down`: unreachable on its own account, its chunk queued and its entry incomplete — so the
+    // sweep WOULD resume it, and the assertions below can tell the skip from a sweep that simply
+    // found nothing to do.
+    reading(engine, down, 0x05, 100, 0x1111).received = 7;
+    Bk::node(engine, down).suspect_or_worse = true;
+    Bk::node(engine, down).last_measured_duration_us = 10;
+    REQUIRE(Bk::push_desc(engine, down, 7));
+    // `up`: reachable, in ReadingDescriptor with no entry of its own and nothing queued — what an
+    // abandoned read leaves behind (resume_desc_read() sends such a node back to IDENTIFY).
+    Bk::put_reading(engine, up, 0x06, 100, 0x2222);
+    Bk::node(engine, up).last_measured_duration_us = 10;
+    // Room for either node's transaction, so it is the hold and not the budget that decides.
+    Bk::budget(engine).remaining_us = 1000;
+
+    SECTION("this superframe has already issued demand traffic, so the hold is in force") {
+        Bk::demand_issued(engine) = true;
+
+        (void)Bk::issue_demand(engine, kT0);
+
+        CHECK(Bk::node(engine, up).discovery == DiscoveryState::Identifying);
+        // And the held module was still not addressed: the sweep skips it exactly as the ring
+        // does, rather than being withheld on its account.
+        CHECK_FALSE(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::desc_queue_size(engine) == 1u);
+        CHECK(Bk::node(engine, down).discovery == DiscoveryState::ReadingDescriptor);
+    }
+    SECTION("CONTROL: with nothing issued yet, the held chunk takes its fallback turn instead") {
+        // The same fixture with the one input that differs, so a sweep that never ran for any
+        // other reason cannot be read as the finding above.
+        Bk::demand_issued(engine) = false;
+
+        REQUIRE(Bk::issue_demand(engine, kT0));
+
+        CHECK(Bk::tx_node(engine) == down);
+        CHECK(Bk::read_desc_outstanding(engine));
+        CHECK(Bk::node(engine, up).discovery == DiscoveryState::ReadingDescriptor);
+    }
+}
+
 TEST_CASE("issue_demand: IDENTIFY and the stalled-read retry alternate by superframe parity, and "
           "the second is tried when the first has nothing [discovery][mutation]") {
     auto stalled_and_undiscovered = [](Seam4& rig, uint32_t superframe) {
