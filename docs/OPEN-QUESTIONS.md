@@ -10227,6 +10227,36 @@ otherwise stands. **Related:** #1240, #157, #1132, #1368, #1521, PR #1228, PR #1
 
 ---
 
+## 2026-12-27 — Maintainer ruling on #1356: a backplane that misaddresses its answers is not marked as failing
+
+**Context:** item 3 of the 2026-12-27 "Maintainer rulings on five design choices" entry accepts, as a
+cost, that a backplane answering for its modules under its own address "is marked as failing after
+three such answers in a row". The red team on PR #1528 (at `a6fdcf6`) showed that this holds only when
+nothing else is answered in between. In service the backplane's own status polls are, and each one
+resets its run of failures (trunk §7), so neither the backplane nor the module is ever reported.
+
+**Choices put to the maintainer:** (a) leave the backplane's state alone and cover the fault with the
+warning #1534 plans; (b) stop counting its own polls as proof that it works, so that it is marked;
+(c) charge the module.
+
+**Ruling:** human, 2026-12-27: (a). It matches the ruling of the same day on #1240, where a backplane
+whose own answers are unreadable is left in its state too. (b) departs from trunk §7, where a valid
+response ends the run. (c) blames a module that is not at fault. **Accepted cost:** until #1534, the
+application sees each refused Get or Set fail and `misaddressed_answers(src)` rise, and no
+`LifecycleEvent` names a device. A module whose `IDENTIFY` answers are refused is not discovered, and
+that is not reported either.
+
+**Claim labels:** no report of either party over nine refusals with answered polls between is
+**demonstrated by** `#1356: a refused answer is no silence of the module's ...`. Refusals with nothing
+answered between them do reach SUSPECT: **demonstrated by** `#1356: refused answers are failed
+transactions ...`.
+
+**Amends:** the "Accepted cost" sentence of item 3 of the 2026-12-27 "Maintainer rulings on five design
+choices" entry. The rest of item 3 stands. **Supersedes:** none. **Related:** #1356, #1534, #1240,
+#1074, PR #1528, `docs/trunk-link-layer.md` §7 and §8, `docs/protocol-l3.md` §3.
+
+---
+
 ## 2026-12-27 — #1431: the yield after a refused channel switch, as applied
 
 **Context:** item 5 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry says
@@ -10271,9 +10301,8 @@ before that event, against item 5 of 2026-12-26. A burst of switches for **diffe
 the 2026-12-22 order. The cost: a module's second switch waits until every retry that was queued when
 it sent its first has gone.
 
-**The bound on a retry's wait**, from the moment it is accepted and while its module is reachable: at
-most one demand item for each event queued at the refusal, one for each other module, and the turns of
-unreachable modules, at most one in 10 superframes (#1352, below). Each interaction, and what the claim rests on:
+**The bound on a retry's wait**, from the moment it is accepted: at most one demand item for each event
+queued at the refusal, and one for each other module. Each interaction, and what the claim rests on:
 
 | interaction | does the bound hold? | what shows it |
 |---|---|---|
@@ -10286,39 +10315,17 @@ unreachable modules, at most one in 10 superframes (#1352, below). Each interact
 | the refused module is released and enrolled again | the retry is gone, and the new enrolment owes no wait | `#1431/FR-010: ...` |
 | another module is released and enrolled again | it may go past once more each time, so the count grows with the enrolments | by construction (the record is reset); no test |
 | several retries queued at once | yes, for each of them | the combinations case, up to 3; by construction beyond that |
-| the event's module is unreachable | yes: its event is held, so it is not waited for | `#1431/#1352: a retry gives way only ...` |
-| another retry's module is unreachable | yes: a held retry holds nobody back | `#1431/#1352: a retry held back ...` |
-| a turn of an unreachable module | yes, plus the turn itself | `#1431/#1352: turns add at most themselves ...` |
-| the refused module is unreachable | **no**: see "With #1352" | `#1431/#1352: an unreachable module's turn ...` |
 
 "The combinations case" is `#1431: the bound on every retry's wait ...`, three cases that together walk
-2304 combinations of the rows above except the two on enrolment and the four on unreachable modules. A bus fault stops all demand items, so it stops the retry too.
-
-**With #1352.** The hold on unreachable modules, its fallback and its turns reached `main` while this was
-in review. The two changes merge without a text conflict in `core/core_engine.cpp`, and that merge was
-wrong. A retry waited for ever for an event that was held (448 demand phases tried). A held retry stopped
-another module's switches: 1 sent in 32 phases, not 32. An unreachable module's turn was not taken. Now
-both rules ask what can go out in this pass:
-
-- A retry gives way only to an event that is not held. In the fallback, where nothing reachable had
-  anything to send, it can give way to an unreachable module's event.
-- A held retry is not counted by the once-only rule. When its module is reachable again, it is.
-- A turn is one module's. Its retry gives way only to its own module's older event, which then takes that
-  turn. So no turn is lost to these rules, but that retry can need two rounds of the three kinds of
-  demand: within 6N turns for N such modules, where #1352's entry says 3N for a kind of demand. By
-  construction; one module's two consecutive turns are demonstrated.
-- While the refused module is unreachable its retry's wait has no bound of its own. It goes in a fallback
-  or a turn; behind a down backplane there are no turns, and it waits for the backplane, as #1352 rules
-  for all held demand.
+2304 combinations of the rows above except the two on enrolment. A bus fault stops all demand items, so it stops the retry too.
 
 **The refill stays bounded.** Before the change, two modules that answer every switch `ERR_BUSY`, each
 retried at once, left a pending event with no GET_EVENT in 64 superframes. An event that arrives
 after the refusals can now go after the retries already owed, but each of those is refused with the
 event queued, so the module's next one waits for it. While the event is the next one out and can be
 sent, it is passed by at most **one switch of each looping module**. The exception is a FR-020 floor
-superframe, in which no switch gives way; the floor never holds two superframes in a row. A turn of an
-unreachable module can also come first (#1352). Measured
-2026-12-27, with no floor, no demotion and no unreachable module, from the poll that reported the event to its GET_EVENT:
+superframe, in which no switch gives way; the floor never holds two superframes in a row. Measured
+2026-12-27, with no floor and no demotion, from the poll that reported the event to its GET_EVENT:
 
 | looping modules | switches ahead of the event | superframes | armed to delivered |
 |---|---|---|---|
@@ -10331,8 +10338,7 @@ waits for the others' (FR-028), as before. **One** looping module did not starve
 the change: the engine issues its next item before the application hears of the refusal.
 
 **The retry's longest wait.** Measured 2026-12-27 on a full rig, all 112 modules with an event queued
-at the refusal, more arriving without end and none unreachable, from the refused SELECT_CHANNEL to the
-retry's:
+at the refusal and more arriving without end, from the refused SELECT_CHANNEL to the retry's:
 
 | event answers | event drains waited for | superframes | time |
 |---|---|---|---|
@@ -10342,8 +10348,8 @@ retry's:
 | the same, and a switch asked of each of the 111 other modules | 112 | 224 | 787400 us |
 
 **Accepted by the maintainer on 2026-12-27** (item 4 of the rulings entry quotes both
-figures): with every module's event queued at once, the wait is still about 0.4 s, the size the ruling
-set out to avoid, and about 0.8 s if every other module is also asked to switch at that instant. It is now paid only for events that were there first and for one switch of each other
+figures): with every module's event queued at once, the wait is still about 0.4 s, the size the ruling set out to avoid, and about 0.8 s if every other module is also asked to switch
+at that instant. It is now paid only for events that were there first and for one switch of each other
 module, and a backlog that never ends no longer adds to it. Link retries were not part of the rig and
 would lengthen it.
 
@@ -10375,4 +10381,4 @@ rig-level scenario was added: `tests/scenarios/SCHEMA.md` does not exist and sce
 2026-12-27 ("Maintainer rulings on five design choices", item 4); this entry applies both.
 **Amends:** the third claim label of the 2026-12-22 "#1112, gap 3 applied" entry, as
 stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
-#1123, #1352, FR-010, FR-011, FR-020, SC-002, R-07.
+#1123, FR-010, FR-011, FR-020, SC-002, R-07.

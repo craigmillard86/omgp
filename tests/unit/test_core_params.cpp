@@ -273,6 +273,14 @@ class Rig {
         arm_params(&one, 1);
     }
 
+    // The backplane goes on answering for itself and gives nothing for a parameter request: the
+    // wildcard is what a class with no step of its own falls back to, so not after arm_params().
+    void arm_param_silence() {
+        std::vector<L3Step>& steps = scripts_[bp_addr_];
+        steps.push_back(L3Step::of(SilenceStep{}));
+        node_.set_script(bp_addr_, steps.data(), steps.size());
+    }
+
     // Makes this backplane answer NOTHING at all, so a transaction addressed to it or to one of
     // its modules ends in link::Master's own retry exhaustion (trunk §7) rather than in an L3
     // answer. A one-step {SilenceStep} script: the wildcard is the NODE's disposition, so every
@@ -2449,4 +2457,170 @@ TEST_CASE("#1470: a queued Set and Get whose id is held by the SAME enrolment ar
     CHECK(rig.recorder().results[0].ok);
     CHECK(rig.recorder().results[0].value == 42u);
     CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+}
+
+// =================================================================================================
+// #1356: a parameter answer is accepted only from the node that was asked
+// =================================================================================================
+//
+// protocol-l3 §3: the header's node_id is the "target for requests, source for responses". #158's
+// receiver rule (trunk §5) accepts any id in the answering backplane's own slots, so a backplane
+// answering for the WRONG slot of its own rig passes it. These cases are the addressee half.
+
+namespace {
+
+// A second module behind the same backplane as `node`: an id #158's rule accepts from it.
+uint8_t another_slots_module(Rig& rig, uint8_t node) {
+    for (unsigned id = omgp::ADDR_module_min; id <= omgp::ADDR_module_max; ++id) {
+        const uint8_t other = static_cast<uint8_t>(id);
+        if (other != node && rig.engine().discovery_state(other) == DiscoveryState::Discovered) {
+            REQUIRE(Bk::node(rig.engine(), other).backplane_addr ==
+                    Bk::node(rig.engine(), node).backplane_addr);
+            return other;
+        }
+    }
+    FAIL("this rig has only one discovered module");
+    return 0;
+}
+
+// One Get of (7, 2) for `node`, its answer's header naming `answered`; the delivered result.
+ParamResult get_answered_as(Rig& rig, uint8_t node, uint8_t answered) {
+    rig.node().set_answer_node_id(omgp::ADDR_backplane_min, answered);
+    ParamRequestId id = 0xA5;
+    REQUIRE(rig.engine().get_param(node, 7, 2, id) == CoreStatus::Ok);
+    rig.run_until("the Get to be reported",
+                  [&] { return Bk::results_pending(rig.engine()) == 1u; });
+    rig.engine().drain_callbacks();
+    REQUIRE(rig.recorder().results.size() == 1u);
+    CHECK(rig.recorder().result_ids[0] == id);
+    return rig.recorder().results[0];
+}
+
+} // namespace
+
+TEST_CASE("#1356: a GET_PARAM answer naming another slot's module is refused — reported not-ok "
+          "under the request's own id, its value never delivered") {
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 1234, 0});
+
+    const ParamResult r = get_answered_as(rig, node, another_slots_module(rig, node));
+
+    CHECK_FALSE(r.ok);
+    CHECK(r.value == 0u);
+    CHECK(r.reason == omgp::core::kParamFailureNoErrorCode);
+    // #158's rule accepted every one of these answers: this refusal is not that one.
+    CHECK(rig.engine().discarded_responses(omgp::ADDR_backplane_min) == 0u);
+}
+
+TEST_CASE("#1356: an ERROR answer naming another slot's module is refused too — its code is not "
+          "reported as the asked module's reason") {
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    rig.arm_params(ParamStep{false, 0, omgp::ERR_NOT_PERMITTED});
+
+    const ParamResult r = get_answered_as(rig, node, another_slots_module(rig, node));
+
+    CHECK_FALSE(r.ok);
+    CHECK(r.reason == omgp::core::kParamFailureNoErrorCode);
+}
+
+TEST_CASE("#1356: a GET_PARAM answer naming the host, a backplane, a reserved id or an unassigned "
+          "module id is refused") {
+    // protocol-l3 §2's ranges. ADDR_backplane_min is the answering backplane's OWN address, the
+    // one id here that #158's rule accepts; the others are refused by either rule.
+    const uint8_t answered = GENERATE(uint8_t{omgp::ADDR_host}, uint8_t{omgp::ADDR_backplane_min},
+                                      uint8_t{omgp::ADDR_backplane_max}, uint8_t{0x80},
+                                      uint8_t{0xFF}, uint8_t{omgp::ADDR_module_max});
+    INFO("answered as " << static_cast<unsigned>(answered));
+    Rig rig;
+    bring_up_quiet(rig);
+    REQUIRE_FALSE(Bk::node(rig.engine(), omgp::ADDR_module_max).in_use);
+    rig.arm_params(ParamStep{true, 1234, 0});
+
+    const ParamResult r = get_answered_as(rig, rig.a_discovered_node(), answered);
+
+    CHECK_FALSE(r.ok);
+    CHECK(r.value == 0u);
+}
+
+TEST_CASE("#1356: a SET_PARAM acceptance naming another slot's module does not complete the Set — "
+          "ParamSetFailed is delivered for the node that was asked") {
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    const uint8_t other = another_slots_module(rig, node);
+    rig.arm_params(ParamStep{true, 0, 0});
+    rig.node().set_answer_node_id(omgp::ADDR_backplane_min, other);
+
+    REQUIRE(rig.engine().set_param(node, 9, 1, 300) == CoreStatus::Ok);
+    rig.run_until("the refused Set to be reported", [&] {
+        return Bk::lifecycle_pending(rig.engine(), LifecycleKind::ParamSetFailed) == 1u;
+    });
+    rig.engine().drain_callbacks();
+
+    REQUIRE(rig.recorder().count(LifecycleKind::ParamSetFailed) == 1u);
+    const LifecycleEvent* ev = rig.recorder().first(LifecycleKind::ParamSetFailed);
+    REQUIRE(ev != nullptr);
+    CHECK(ev->node_id == node);
+    CHECK(ev->failed_param_id == 9u);
+    CHECK(ev->failed_scope == 1u);
+    CHECK(ev->failed_reason == omgp::core::kParamFailureNoErrorCode);
+}
+
+TEST_CASE("#1356: accepted-path twin — answers naming the node that was asked complete the Set "
+          "silently and deliver the Get's value") {
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    const ParamStep answers[] = {ParamStep{true, 0, 0}, ParamStep{true, 1234, 0}};
+    rig.arm_params(answers, 2);
+    REQUIRE(rig.engine().set_param(node, 9, 1, 300) == CoreStatus::Ok);
+
+    // Forged AS the addressee, so the header byte is the only thing the refused twins change.
+    const ParamResult r = get_answered_as(rig, node, node);
+
+    CHECK(r.ok);
+    CHECK(r.value == 1234u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+}
+
+TEST_CASE("#1356: a refused answer is no silence of the module's — the module is not reported "
+          "suspect for an answer its backplane misaddressed") {
+    // trunk §8's bracketing charges the module when its backplane answers for itself and gives
+    // NOTHING for the slot. A misaddressed answer is something, under the wrong id. Two controls:
+    // the same answer rightly addressed, and a slot that does give nothing, which IS charged.
+    enum Answer { Right, Misaddressed, None };
+    const Answer answer = GENERATE(Right, Misaddressed, None);
+    INFO("answer " << answer);
+    Rig rig;
+    bring_up_quiet(rig);
+    const uint8_t node = rig.a_discovered_node();
+    if (answer == None) {
+        rig.arm_param_silence();
+    } else {
+        rig.arm_params(ParamStep{true, 1234, 0});
+    }
+    rig.recorder().clear();
+    if (answer == Misaddressed) {
+        rig.node().set_answer_node_id(omgp::ADDR_backplane_min, omgp::ADDR_backplane_min);
+    }
+    const unsigned kGets = 3u * omgp::TRUNK_suspect_after_failures;
+    for (unsigned i = 0; i < kGets; ++i) {
+        // One at a time, so the backplane's own polls are answered between them.
+        ParamRequestId id = 0;
+        REQUIRE(rig.engine().get_param(node, 7, 2, id) == CoreStatus::Ok);
+        rig.run_until("the Get to be reported",
+                      [&] { return Bk::results_pending(rig.engine()) == 1u; });
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().results.back().ok == (answer == Right));
+    }
+    CHECK(rig.engine().misaddressed_answers(omgp::ADDR_backplane_min) ==
+          (answer == Misaddressed ? kGets : 0u));
+    CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == (answer == None ? 1u : 0u));
+    // Nor the backplane, whose own polls are answered in between: ruled 2026-12-27, until #1534.
+    CHECK(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
+    CHECK(Bk::node(rig.engine(), node).silence_unattributed == (answer == None));
 }

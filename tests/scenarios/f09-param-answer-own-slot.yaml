@@ -1,0 +1,38 @@
+# Scenario: the module that was asked answers its GET_PARAM (#1356 accepted-path twin of
+# f09-param-answer-foreign-slot.yaml).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_params.cpp, "#1356: accepted-path twin ..."
+# (maintainer evidence ruling 2026-12-20).
+#
+# Verifies (once the runner exists): the same rig as the foreign case, answering as the slot that
+# was asked. The value is delivered and no refusal is counted.
+name: f09-param-answer-own-slot
+requirement: "#1356 (protocol-l3 §3 node_id is the response's source; FR-024)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  - inject: {source: bp1, opcode: GET_PARAM, answer_as: bp1/slot0, count: 1}
+  - get_param: {node: bp1/slot0, param: 1, scope: 0}
+  - advance_ms: 10
+  - expect_param_result: {node: bp1/slot0, param: 1, ok: true}
+  - expect_counter: {name: misaddressed_answers, source: bp1, value: 0}
+  - expect_counter: {name: discarded_responses, source: bp1, value: 0}
