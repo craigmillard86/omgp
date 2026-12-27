@@ -47,6 +47,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 using omgp::core::CoreCallbacks;
@@ -138,6 +139,14 @@ struct CoreEngineTestSeam {
     }
     static const DescChunkItem& desc_hold(CoreEngine& engine) {
         return engine.desc_hold_;
+    }
+    // Drops every queued chunk, as FR-010 drops one whose reader's slot emptied: a node still
+    // ReadingDescriptor is then the recovery sweep's to serve (#1511).
+    static void forget_chunks(CoreEngine& engine) {
+        DescChunkItem dropped{};
+        while (engine.desc_queue_.pop(dropped)) {
+        }
+        engine.desc_held_ = false;
     }
     static const DescChunkItem& desc_at(CoreEngine& engine, size_t i) {
         return engine.desc_queue_.at(i);
@@ -362,6 +371,21 @@ class Rig {
         steps.push_back(
             L3Step::of(DescChunkStep{d.bytes.data(), static_cast<uint16_t>(d.bytes.size())}));
         steps.push_back(L3Step::of(ParamStep{true, 2048, 0}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // A one-slot backplane, occupied, whose module never gets as far as Discovered: with no
+    // `identity` every IDENTIFY, and otherwise every READ_DESC, is answered ERR_UNKNOWN_TARGET
+    // (trunk §8).
+    void install_failing(uint8_t addr, const Descriptor* identity) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x01u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(0)}));
+        if (identity != nullptr) {
+            steps.push_back(L3Step::of(IdentifyStep{identify_for(*identity)}));
+        }
+        steps.push_back(L3Step::of(ErrorStep{omgp::ERR_UNKNOWN_TARGET}));
         node_.set_script(addr, steps.data(), steps.size());
     }
 
@@ -2972,22 +2996,31 @@ void bring_up_with_spare_slot(Rig& rig) {
     rig.run_superframes(2u);
 }
 
-// Occupies the empty slot with a module serving `d`, exactly as the backplane's next BP_SLOT_MAP
-// answer would report it, and returns the node id the engine gave it.
-uint8_t plug_in(Rig& rig, const Descriptor& d) {
-    rig.install(kSpareBackplane, 1, 0x01u, d);
-    const uint8_t bits = 0x01u;
-    const omgp::l3::BpSlotMapResp map{1, omgp::l3::Bytes{&bits, 1}, omgp::l3::Bytes{&bits, 1}};
-    rig.engine().reconcile_slot_map(kSpareBackplane, map, rig.now_us());
+// Tells the engine what a one-slot backplane's next BP_SLOT_MAP answer would.
+void report_slot(Rig& rig, uint8_t addr, bool occupied) {
+    const uint8_t now = occupied ? 0x01u : 0x00u;
+    const uint8_t changed = 0x01u;
+    const omgp::l3::BpSlotMapResp map{1, omgp::l3::Bytes{&now, 1}, omgp::l3::Bytes{&changed, 1}};
+    rig.engine().reconcile_slot_map(addr, map, rig.now_us());
+}
+
+// Reports `addr`'s one slot occupied and returns the node id the engine gave it.
+uint8_t occupy(Rig& rig, uint8_t addr) {
+    report_slot(rig, addr, true);
     for (unsigned n = omgp::ADDR_module_min; n <= omgp::ADDR_module_max; ++n) {
         const uint8_t id = static_cast<uint8_t>(n);
-        if (rig.engine().node_in_use(id) &&
-            Bk::node(rig.engine(), id).backplane_addr == kSpareBackplane) {
+        if (rig.engine().node_in_use(id) && Bk::node(rig.engine(), id).backplane_addr == addr) {
             return id;
         }
     }
     FAIL("the newly occupied slot was given no node id");
     return 0;
+}
+
+// Occupies the empty slot with a module serving `d`.
+uint8_t plug_in(Rig& rig, const Descriptor& d) {
+    rig.install(kSpareBackplane, 1, 0x01u, d);
+    return occupy(rig, kSpareBackplane);
 }
 
 // `depth` SET_PARAMs, round the eight modules of the loaded backplanes.
@@ -3020,9 +3053,23 @@ struct Delays {
     uint32_t stall;      // the longest the backlog went from one operation to the next
 };
 
-Delays plug_in_against(size_t depth, const Descriptor& d) {
+// Which of the two had the last contested turn before the module was plugged in, and so which of
+// them goes second now.
+enum class Last { Parameters, Discovery };
+
+Delays plug_in_against(size_t depth, const Descriptor& d, Last last = Last::Parameters) {
     Rig rig;
     bring_up_with_spare_slot(rig);
+    if (last == Last::Discovery) {
+        // A module of the model already cached comes and goes: one IDENTIFY.
+        const Descriptor cached = make_descriptor();
+        const uint8_t id = plug_in(rig, cached);
+        rig.run_until(
+            [&] { return rig.engine().discovery_state(id) == DiscoveryState::Discovered; }, 40u);
+        rig.install(kSpareBackplane, 1, 0x00u);
+        report_slot(rig, kSpareBackplane, false);
+        REQUIRE_FALSE(rig.engine().node_in_use(id));
+    }
     // Both at a superframe's first status poll, so neither has had a demand slot of it yet.
     const uint32_t from = open_next_superframe(rig);
     queue_backlog(rig, depth);
@@ -3078,6 +3125,211 @@ TEST_CASE("US1 AS3/FR-004/FR-020: how long a newly occupied slot waits for its d
         CHECK(got.backlog == row.want.backlog);
         CHECK(got.stall == row.want.stall);
     }
+    // The bound (maintainer ruling 2026-12-26, item 8). A discovery with nothing else in progress
+    // contests ONE slot with the parameter ring, its IDENTIFY's: a chunk goes ahead of that ring
+    // already (R-07). Taking turns costs a contested slot at most the one superframe the
+    // operations have first, whatever the depth.
+    constexpr uint32_t kBacklogAddsAtMost = 1u;
+    for (const size_t bytes : {size_t{0}, largest}) {
+        const Descriptor d = make_descriptor(0x5151, bytes);
+        const uint32_t alone = plug_in_against(0, d).discovered;
+        for (const size_t depth : {size_t{1}, size_t{8}, size_t{40}, full}) {
+            for (const Last last : {Last::Parameters, Last::Discovery}) {
+                INFO("descriptor padded to " << bytes << " bytes, backlog of " << depth);
+                INFO("discovery had the last turn: " << (last == Last::Discovery));
+                CHECK(plug_in_against(depth, d, last).discovered <= alone + kBacklogAddsAtMost);
+            }
+        }
+    }
+}
+
+namespace {
+
+// The spare backplane and a second like it, so that two slots can want different things.
+constexpr uint8_t kOtherSpareBackplane = kSpareBackplane + 1u;
+
+// What superframe `sf`'s first demand request was for: E an event, C a channel switch, R a
+// descriptor chunk, P a parameter operation, I an IDENTIFY; - with none.
+char first_demand(Rig& rig, uint32_t sf) {
+    for (const uint8_t op : rig.transcript().opcodes_in(sf)) {
+        switch (op) {
+        case omgp::OP_GET_EVENT:
+            return 'E';
+        case omgp::OP_SELECT_CHANNEL:
+            return 'C';
+        case omgp::OP_READ_DESC:
+            return 'R';
+        case omgp::OP_SET_PARAM:
+            return 'P';
+        case omgp::OP_IDENTIFY:
+            return 'I';
+        default:
+            break; // a status poll or the probe
+        }
+    }
+    return '-';
+}
+
+// `span` superframes with the parameter ring never empty, one letter each. `each_step` runs after
+// every step, for whatever else the case holds in place.
+template <typename EachStep>
+std::string first_demands(Rig& rig, uint32_t span, EachStep each_step) {
+    const uint8_t target = rig.discovered_ids()[0];
+    const auto refill = [&] {
+        while (Bk::param_queued(rig.engine()) < 4u) {
+            REQUIRE(rig.engine().set_param(target, 1, 0, 1) == CoreStatus::Ok);
+        }
+        each_step();
+    };
+    refill();
+    const uint32_t from = open_next_superframe(rig);
+    rig.run_until(
+        [&] {
+            refill();
+            return rig.transcript().last_superframe() >= from + span;
+        },
+        span + 2u);
+    std::string out;
+    for (uint32_t sf = from; sf < from + span; ++sf) {
+        out += first_demand(rig, sf);
+    }
+    return out;
+}
+
+// Whether `s` is `unit` over and over, from any point in it.
+bool repeats(const std::string& s, const std::string& unit) {
+    std::string whole;
+    while (whole.size() < s.size() + unit.size()) {
+        whole += unit;
+    }
+    return whole.find(s) != std::string::npos;
+}
+
+// The spare rig with both spare slots enrolled, empty, on scripts whose modules never get as far as
+// Discovered: `unidentified` answers every IDENTIFY with trunk §8's ERR_UNKNOWN_TARGET,
+// `unreadable` identifies itself and answers every READ_DESC with it.
+void bring_up_two_spare_slots(Rig& rig) {
+    rig.install(kOtherSpareBackplane, 1, 0x00u);
+    bring_up_with_spare_slot(rig);
+    rig.run_until([&] { return rig.engine().backplane_enrolled(kOtherSpareBackplane); }, 40u);
+}
+
+uint8_t plug_in_unidentified(Rig& rig) {
+    rig.install_failing(kOtherSpareBackplane, nullptr);
+    return occupy(rig, kOtherSpareBackplane);
+}
+
+uint8_t plug_in_unreadable(Rig& rig, const Descriptor& d) {
+    rig.install_failing(kSpareBackplane, &d);
+    const uint8_t id = occupy(rig, kSpareBackplane);
+    // Its read has stalled, so only the retry pass serves it from here on.
+    rig.run_until([&] { return Bk::node(rig.engine(), id).desc_stalled_superframe != 0u; }, 40u);
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("#1511/FR-020: discovery work and queued parameter operations take turns at a "
+          "superframe's first demand slot, whichever pass has the discovery work "
+          "[scheduler][us2]") {
+    // Maintainer ruling 2026-12-26, item 8, and its clarification on #1511: "a discovery pass" is
+    // the recovery sweep, the stalled-read retry and the IDENTIFY scan. Each is given work that
+    // never ends here, against a parameter ring that never empties, so an order that preferred
+    // either side would show as a run of one letter.
+    Rig rig;
+    const Descriptor own = make_descriptor(0x5151, omgp::LIMIT_max_descriptor_bytes);
+    bring_up_two_spare_slots(rig);
+
+    SECTION("the IDENTIFY scan") {
+        plug_in_unidentified(rig);
+        const std::string got = first_demands(rig, 24u, [] {});
+        INFO(got);
+        CHECK(repeats(got, "PI"));
+    }
+    SECTION("the stalled-read retry, which leaves room for an operation behind it") {
+        plug_in_unreadable(rig, own);
+        const std::string got = first_demands(rig, 24u, [] {});
+        INFO(got);
+        CHECK(repeats(got, "PR"));
+    }
+    SECTION("the recovery sweep") {
+        const uint8_t id = plug_in(rig, own);
+        rig.run_until(
+            [&] { return rig.engine().discovery_state(id) == DiscoveryState::ReadingDescriptor; },
+            40u);
+        // Interrupted at the start of every superframe: nothing is queued for a read in progress.
+        uint32_t opened = 0;
+        const std::string got = first_demands(rig, 16u, [&] {
+            if (rig.transcript().last_superframe() != opened) {
+                opened = rig.transcript().last_superframe();
+                Bk::forget_chunks(rig.engine());
+            }
+        });
+        INFO(got);
+        CHECK(rig.engine().discovery_state(id) == DiscoveryState::ReadingDescriptor);
+        CHECK(repeats(got, "PR"));
+    }
+}
+
+TEST_CASE("#1511/US1 AS3: with one demand item to a superframe, the turns reach every kind of work "
+          "that never ends [scheduler][us2]") {
+    // Each target costed at a whole period, so a superframe admits its first item and no other. A
+    // turn that always came in superframes of one parity would hand every one of discovery's to the
+    // same pass, for issue_discovery() alternates the retry and the IDENTIFY scan by that parity.
+    Rig rig;
+    const Descriptor own = make_descriptor(0x5151);
+    bring_up_two_spare_slots(rig);
+    std::vector<uint8_t> ids = rig.discovered_ids();
+    const uint8_t loaded = ids[1];
+    const auto costly = [&] {
+        for (const uint8_t id : ids) {
+            Bk::node(rig.engine(), id).last_measured_duration_us = omgp::TRUNK_T_poll_us;
+        }
+    };
+    const auto costly_with_events = [&] {
+        costly();
+        if (Bk::event_queued(rig.engine()) == 0u) {
+            REQUIRE(Bk::push_event(rig.engine(), loaded));
+        }
+    };
+
+    SECTION("a module nobody can identify and one nobody can read, neither ahead of the other") {
+        ids.push_back(plug_in_unidentified(rig));
+        ids.push_back(plug_in_unreadable(rig, own));
+        const std::string got = first_demands(rig, 32u, costly);
+        INFO(got);
+        CHECK(repeats(got, "PRPI"));
+    }
+    SECTION("with events pending too, the event floor's share is what the turns divide") {
+        ids.push_back(plug_in_unidentified(rig));
+        const std::string got = first_demands(rig, 32u, costly_with_events);
+        INFO(got);
+        CHECK(repeats(got, "EPEI"));
+    }
+    SECTION("and all four at once") {
+        ids.push_back(plug_in_unidentified(rig));
+        ids.push_back(plug_in_unreadable(rig, own));
+        const std::string got = first_demands(rig, 40u, costly_with_events);
+        INFO(got);
+        CHECK(repeats(got, "EPEREPEI"));
+    }
+}
+
+TEST_CASE("#1511: discovery work that can send nothing costs the parameter ring no slot, and has "
+          "the first turn once it can [scheduler][us2]") {
+    Rig rig;
+    bring_up_two_spare_slots(rig);
+    const uint8_t id = plug_in_unidentified(rig);
+    // trunk §7's ERR_BUSY back-off (#157), held in place.
+    Bk::node(rig.engine(), id).busy.backoff = true;
+    Bk::node(rig.engine(), id).busy.until_us = UINT64_MAX;
+    const std::string held = first_demands(rig, 12u, [] {});
+    INFO(held);
+    CHECK(repeats(held, "P"));
+    Bk::node(rig.engine(), id).busy.backoff = false;
+    const std::string free = first_demands(rig, 12u, [] {});
+    INFO(free);
+    CHECK(repeats(free, "IP"));
 }
 
 // --- T031: all three demand kinds pay into ONE budget, on the same terms ------------------------
