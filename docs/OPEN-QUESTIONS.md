@@ -10105,3 +10105,62 @@ team's measurement, which is a defect fix and not a ruling on the question.
 work?" paragraph of the entry above — the answer built is now "yes, while any ring holds reachable
 work the engine can issue". **Related:** #1352, #1067, PR #1527, spec FR-004, FR-005, FR-020,
 FR-028, `research.md` R-03 and R-07, CLAUDE.md rule 11.
+
+---
+
+## 2026-12-27 — #1352: one held-back request is let through every 10 rounds, whatever else is waiting
+
+**Context:** the two entries above hold demand for an unreachable module until a superframe has
+nothing reachable to send, and leave the resulting wait open as a risk they call "bounded" and
+"assumed". Red team on PR #1527 (round 3, finding 1) measured it: with one endless, honest event
+backlog on another module, a module whose bridge answered every request had 0 transactions in 200
+superframes and `NodeRecovered` was never reported. The wait had no bound. The same rig without the
+backlog recovered the module.
+
+**Ruling:** human, 2026-12-27 (accepted by the maintainer in session, in the wording of the
+maintainer's local agent session): "Let one held-back request through every 10 rounds. The spec
+already polls failing backplanes at that rate (trunk §7: a SUSPECT node is polled once per 10
+superframes). Accepted cost: if the module is still dead, that round loses some time waiting for it."
+
+**What was built:** `CoreEngine::issue_unreachable_turn()`, asked before the two passes. When 10
+superframes have been counted since the last such turn, one held item takes the superframe's first
+demand slot though reachable work is waiting. The two passes, and the fallback when nothing
+reachable has work, are unchanged. The number is `link::kSuspectPollPeriod_us / TRUNK_T_poll_us`,
+link/'s own symbol for trunk §7's cadence; no protocol value was added.
+
+Choices the ruling does not state, each the smallest found:
+
+1. **Only a module unreachable on its OWN account gets turns.** One behind a SUSPECT or OFFLINE
+   backplane does not: that backplane's own polls bring it back (R-03), and a turn would be a retry
+   window spent for nothing.
+2. **Turns go round the modules in node id order, then round each module's kinds of demand** (channel
+   switch; event; descriptor read or parameter operation), so neither a module nor a ring keeps them.
+   A module's own items in one ring keep their order.
+3. **A fallback transaction does not postpone the next turn.** The fallback serves the first ring's
+   head, so counting it would let one module's recurring events use up another module's turns.
+4. **The count runs while such a module exists, with or without demand queued.** Demand that arrives
+   after a long wait may therefore be served at once. Turns are never closer than 10 superframes.
+5. **In a turn, a descriptor read whose last chunk failed is resumed too.** Otherwise one failed turn
+   would end that module's turns.
+
+**Claim labels:** that turns are at least 10 superframes apart, that a turn not taken stays due, that
+a wrap of the superframe counter cannot reach the count, and that at most one unreachable target is
+served per superframe are **by construction** (one saturating counter, restarted only by an issued
+turn, taken only as a superframe's first demand item). That such a module is served and recovers
+under an endless event backlog is **demonstrated by** `#1352: an endless honest event backlog on
+another module does not hold an unreachable module off the trunk for ever`. The bound for N such
+modules with demand queued, a turn each within 10 x N superframes and each kind within 30 x N, is
+**demonstrated by** `#1352: several unreachable modules take turns ...` for N = 3; for other N it is
+argued from the two cursors, not measured. It counts superframes that open while the module's
+backplane is up, and no turn is taken during a bus fault (trunk §7). That a turn delays reachable
+events or parameter writes by at most one more superframe under FR-020's floor is **demonstrated by**
+`#1352/FR-020: turns leave the event floor its alternation ...` for one mix of traffic.
+
+**Not covered:** a module still owed IDENTIFY has no held demand and gets no turn; its place behind
+the rings is unchanged. The time one failed turn costs was not measured.
+
+**Amends:** `research.md` R-07's 2026-12-27 amendment, in the same PR. **Supersedes:** the open
+question of the two 2026-12-27 #1352 entries above, whose PENDING rulings this answers, and the
+second one's statement that the wait is bounded. **Related:** #1352, #1067, PR #1527, the liveness
+re-probe deferred on 2026-12-20 (still deferred; this does not decide it), spec FR-004, FR-005,
+FR-020, `research.md` R-03 and R-07, trunk §7.

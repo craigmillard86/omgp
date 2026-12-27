@@ -382,12 +382,12 @@ so:
   Discovered modules only, so this is the one signal for a node whose descriptor is still being read.
 
 A ring whose every target is unreachable makes one pass and serves its original head, as FR-028's
-all-demoted ring does. That is also the only route back for a module unreachable on its own account,
-which recovers only by answering a module-addressed request (R-03). It is served only as a
-superframe's first demand item, so all four rings together spend at most one trunk §7 retry window
-per superframe on unreachable targets. Items passed over keep their order among themselves, so two
-writes to one parameter are never swapped. FR-002's status poll and FR-003's enrolment probe are not
-demand items and are untouched, and FR-010 remains the only drop.
+all-demoted ring does. That and the turn below are the only routes back for a module unreachable on
+its own account, which recovers only by answering a module-addressed request (R-03). It is served
+only as a superframe's first demand item, so all four rings together spend at most one trunk §7
+retry window per superframe on unreachable targets. Items passed over keep their order among
+themselves, so two writes to one parameter are never swapped. FR-002's status poll and FR-003's
+enrolment probe are not demand items and are untouched, and FR-010 remains the only drop.
 
 That fallback is asked once per SUPERFRAME and not once per ring (amended 2026-12-27 by the same
 issue, red team PR #1527 round 2, finding 1). The rings are consulted in a fixed order, so a ring
@@ -400,6 +400,16 @@ neither issued nor refused, with the hold released, and the ring order then deci
 unreachable item takes the slot. A pass the BUDGET refused is not a superframe with nothing
 reachable to do, so it ends the phase as before. The two discovery passes are not re-run on the
 fallback pass: neither consults the hold, and the recovery sweep changes the node state they read.
+
+The hold does not last for ever for a module unreachable on its own account (maintainer ruling
+2026-12-27, "Let one held-back request through every 10 rounds"; red team PR #1527 round 3, finding
+1). While reachable work never ends the fallback is never reached, and nothing else addresses such a
+module. So once 10 superframes have been counted since the last such turn — trunk §7's own SUSPECT
+cadence — one of its held items takes the superframe's first demand slot, ahead of reachable work
+(`CoreEngine::issue_unreachable_turn()`). Turns go round the modules in node id order and round each
+module's kinds of demand, so with N such modules each has one within 10 x N superframes. A module
+behind a SUSPECT or OFFLINE backplane gets none: the backplane's own polls bring it back. The
+accepted cost is the retry window of a turn whose module is still dead.
 
 The descriptor recovery sweep — which is not a ring, and serves a node left in `ReadingDescriptor`
 with nothing queued at all — holds the same way, per node: it passes over a node whose demand is
