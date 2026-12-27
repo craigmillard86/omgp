@@ -1949,8 +1949,10 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // this request asked is refused HERE too, so it is the same failed transaction (trunk §7) and
     // is reported by the same !answered route below (spec FR-023).
     link::MasterEvent ev = raw;
-    if (ev.kind == link::MasterEvent::Answered &&
-        (!screen_response(ev.response) || !screen_addressee(kind, ev.response))) {
+    const bool discarded = ev.kind == link::MasterEvent::Answered && !screen_response(ev.response);
+    const bool misaddressed = ev.kind == link::MasterEvent::Answered && !discarded &&
+                              !screen_addressee(kind, ev.response);
+    if (discarded || misaddressed) {
         // cxx_assign_const changes the constant this statement stores, and nothing else — not
         // which statement runs, so the two mutants here are about what the local carries
         // afterwards. For this one the mutant differs from the original only if the constant
@@ -2092,8 +2094,13 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
             : answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
                        : ModuleEvidence::Inconclusive;
         note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
-        if (!answered && bp_idx != kNoNodeIndex && backplanes_[bp_idx].own_transaction_answered) {
+        if (!answered && !misaddressed && bp_idx != kNoNodeIndex &&
+            backplanes_[bp_idx].own_transaction_answered) {
             // Half a bracket. The other half is the backplane's next own-behalf outcome.
+            // Not for an answer the addressee rule refused (#1356): that is no silence. The
+            // backplane did produce something for its slot, under the wrong id, and it alone was
+            // charged for it above (maintainer ruling 2026-12-27, item 3). Demonstrated by `#1356:
+            // a refused answer is no silence of the module's ...`.
             nodes_[node_idx].silence_unattributed = true;
             backplanes_[bp_idx].bridged_silence_outstanding = true;
         }
