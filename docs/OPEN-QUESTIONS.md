@@ -9911,3 +9911,41 @@ are brought into line with the recommendation in the PR that carries it. **Super
 does not overturn the 2026-12-21 #1259 entry or item 16 of 2026-12-22; it reads where they meet.
 **Related:** #1341, #1259, #1257, PR #1524, `docs/protocol-l3.md` §4.1 record 0x21 and §4.2,
 CLAUDE.md rule 7.
+
+---
+
+## 2026-12-27 — #1520: the windowed demotion clear as built, and the quiet demoted node it holds for longer
+
+**Context.** Item 3 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry
+decides Question 1 of that day's "#1322: the demotion window's numbers" entry: a demotion clears
+when fewer than N = 3 of the last M = 5 charges are over the fair share. It also settles that
+entry's Question 2: a node's window keeps counting charged transactions, not superframes. This
+entry records what was built from it and one consequence that is still open.
+
+**What was built.** `CoreEngine::set_demoted()` counts the window once and both arms read it. No
+constant and no field was added. The window still advances on every charge and nothing resets it.
+
+**What follows from it.**
+
+- A recovering target is held for at most three honest charges in a row, **by construction**: after
+  three, only two older outcomes are left in the window. After a standing overrun it is exactly
+  three: **demonstrated by** `FR-028: a target recovering from a standing overrun is held for three
+  honest charges, and only charges count`.
+- The #1322 oscillator is demoted once and stays demoted: **demonstrated by** `FR-028/SC-007: a
+  backplane that answers honestly just before each run would demote it is demoted and reported all
+  the same`. This holds while a pattern keeps three overruns in every five charges. A sparser one is
+  still never demoted, **by construction**, so the density hole the #1322 entry records is unchanged.
+
+**Question — should a demotion age out on a node that goes quiet?** The 2026-10-08 "T028 (#699): a
+node's demotion counter counts charged TRANSACTIONS" entry records that a demoted node with no more
+demand traffic keeps `demoted`. This change lengthens that: such a node now needs up to three
+honest charged transactions to clear, where it needed one. It costs nothing in the scheduler, since
+a node with no demand item has no priority to lose, but the application sees a `Demoted` with no
+`DemotionCleared`. **Recommendation:** no aging rule; rule it with that entry, whose option (a)
+covers it. An aging horizon would be one more undefined constant.
+
+**Ruling:** PENDING — human, on the question above only. **Amends:** none by itself; the R-11 and
+`data-model.md` §9 clear clauses are amended in this entry's PR under item 3. **Supersedes:**
+Question 1 of the 2026-12-26 "#1322: the demotion window's numbers" entry, as decided by item 3.
+**Related:** #1520, #1322, #699, PR #1519 (the ruling's record), PR #1514, item 3 of the 2026-12-26
+rulings, spec FR-028, SC-007, R-11.

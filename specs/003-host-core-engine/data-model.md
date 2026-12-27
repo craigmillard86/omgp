@@ -528,16 +528,22 @@ not protocol limits.
 - **State.** `uint8_t overrun_history` on both the node record (§3) and the backplane record (§4):
   the last eight outcomes, newest in bit 0, 1 = over share. The test counts the low M bits.
 - **Demote.** Tested on an overrunning charge only; an honest charge never demotes.
-- **Clear.** One charge measured back inside the share clears `demoted` and resets
-  `consecutive_overrun_superframes`. It does **not** reset `overrun_history`, which advances on
-  every charge event whatever `demoted` is: a history an honest answer could wipe is the
-  consecutive rule again. A target that keeps oscillating is therefore demoted again by its next
-  overrun that finds N in the window, rather than staying demoted.
+- **Clear** *(amended 2026-12-27, #1520: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md`
+  "Maintainer rulings on eight open design choices", item 3; one honest charge used to clear)*.
+  `demoted` clears when **fewer than N of the last M** charges are over the share, tested on an
+  honest charge only, since an overrunning one can never lower the count. A target that keeps
+  oscillating therefore stays demoted, and is reported once, while N of its last M charges are
+  over. The accepted cost is that a target recovering from a standing overrun is held for three
+  honest charges, and no target for more than three in a row. The clear does **not** reset
+  `overrun_history`, which advances on every charge event whatever `demoted` is: a history an
+  honest answer could wipe is the consecutive rule again. `consecutive_overrun_superframes` does
+  reset, on every honest charge, whether or not the demotion clears.
 - **`consecutive_overrun_superframes`** keeps its meaning — the length of the current unbroken run
   of overrunning charges — and no longer decides demotion.
 
-What this bounds is density: a target over its share fewer than N times in every M charges is not
-demoted, by construction of the count.
+What this bounds is density, in both directions and by construction of the count: a target over
+its share fewer than N times in every M charges is not demoted, and one demoted stays so exactly
+while its last M charges hold at least N overruns.
 
 ## 10. `BP_SLOT_MAP` response payload (R-01, new protocol addition)
 
