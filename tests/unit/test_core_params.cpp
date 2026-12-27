@@ -48,6 +48,7 @@ using omgp::core::LifecycleKind;
 using omgp::core::ParamOpItem;
 using omgp::core::ParamRequestId;
 using omgp::core::ParamResult;
+using omgp::core::TranscriptEntry;
 using omgp_test::DescChunkStep;
 using omgp_test::FakeClock;
 using omgp_test::IdentifyStep;
@@ -78,6 +79,17 @@ struct CoreEngineTestSeam {
     }
     static NodeRecord& node(CoreEngine& engine, uint8_t node_id) {
         return engine.nodes_[CoreEngine::node_index(node_id)];
+    }
+    // #1470: every request the engine begins, one line each (T023's sink).
+    static void set_transcript(CoreEngine& engine, TranscriptFn fn, void* ctx) {
+        engine.transcript_ = fn;
+        engine.transcript_ctx_ = ctx;
+    }
+    // #1470: leaves the shared §8a lifecycle ring with no room, by the engine's own producer.
+    static void fill_lifecycle(CoreEngine& engine) {
+        while (!engine.pending_lifecycle_.full()) {
+            REQUIRE(engine.enqueue_lifecycle(LifecycleEvent{}));
+        }
     }
     // The producer T030 is on the real path: a decoded answer enqueued against its request id.
     // Used directly by the cases that want to reach delivery — and so the release of the id —
@@ -2238,4 +2250,175 @@ TEST_CASE("#1355: an id released by a backplane SHRINKING keeps its generation, 
                   [&] { return rig.engine().discovery_state(id) == DiscoveryState::Discovered; });
     REQUIRE(Bk::node(rig.engine(), id).slot == 3u);
     CHECK(Bk::node(rig.engine(), id).enrol_generation == static_cast<uint8_t>(g + 1u));
+}
+
+// =================================================================================================
+// #1470 (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open
+// design choices", item 7): a queued Set or Get is refused at ISSUE when its node id belongs to
+// another enrolment than the one it was accepted for (spec FR-009/FR-010).
+//
+// HOW THE STATE IS REACHED: the hand-over is the engine's own reconcile_slot_map(), run between two
+// superframes, but the new module's Discovered state is written through the seam. Discovering it by
+// superframes would first drain the parameter ring, which drops the item while the record is still
+// Undiscovered. So these cases show what the gate does in the state, not that a rig reaches it.
+// =================================================================================================
+
+namespace {
+
+struct IssueLog {
+    std::vector<TranscriptEntry> lines;
+    static void record(void* ctx, const TranscriptEntry& entry) {
+        static_cast<IssueLog*>(ctx)->lines.push_back(entry);
+    }
+    size_t count(uint8_t opcode, uint8_t node_id) const {
+        size_t n = 0;
+        for (const TranscriptEntry& e : lines) {
+            n += (e.opcode == opcode && e.node_id == node_id) ? 1u : 0u;
+        }
+        return n;
+    }
+};
+
+// Slot 0's id goes to a new enrolment, in `new_slot`, that is already Discovered, with no
+// superframe run in between: whatever is queued for the id has not been examined.
+void reassign_unexamined(Rig& rig, uint8_t id, uint8_t new_slot) {
+    const uint8_t before = Bk::node(rig.engine(), id).enrol_generation;
+    rig.unplug_slot(0);
+    rig.plug_slot(new_slot);
+    REQUIRE(Bk::node(rig.engine(), id).in_use);
+    REQUIRE(Bk::node(rig.engine(), id).slot == new_slot);
+    REQUIRE(Bk::node(rig.engine(), id).enrol_generation != before);
+    Bk::node(rig.engine(), id).discovery = DiscoveryState::Discovered;
+}
+
+// Runs until the parameter ring is empty, then long enough for a transaction it issued to be
+// answered and reported: an item that was issued and one that was refused both leave the ring.
+void run_ring_out(Rig& rig) {
+    rig.run_until("the parameter ring to empty",
+                  [&] { return Bk::param_queued(rig.engine()) == 0u; });
+    for (int i = 0; i < 400; ++i) {
+        rig.step(byte_us());
+    }
+}
+
+} // namespace
+
+TEST_CASE("#1470: a queued Set whose id now belongs to another enrolment is not issued, and its "
+          "report is suppressed and counted [params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    IssueLog log;
+    Bk::set_transcript(engine, &IssueLog::record, &log);
+    const uint8_t id = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 0, 0}); // the wrong module WOULD accept it
+    REQUIRE(engine.set_param(id, 9, 1, 300) == CoreStatus::Ok);
+    SECTION("the id went to a module in another slot") {
+        reassign_unexamined(rig, id, 4);
+    }
+    SECTION("the same slot was emptied and filled again") {
+        reassign_unexamined(rig, id, 0);
+    }
+    const uint32_t dropped_before = engine.dropped_deliveries();
+
+    run_ring_out(rig);
+    CHECK(log.count(omgp::OP_SET_PARAM, id) == 0u);
+
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
+    CHECK(engine.suppressed_param_reports() == 1u);
+    CHECK(engine.dropped_deliveries() == dropped_before);
+}
+
+TEST_CASE("#1470: a queued Get whose id now belongs to another enrolment is not issued, and fails "
+          "under its own request id [params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    IssueLog log;
+    Bk::set_transcript(engine, &IssueLog::record, &log);
+    const uint8_t id = rig.a_discovered_node();
+    rig.arm_params(ParamStep{true, 42, 0}); // the wrong module WOULD answer 42
+    // Two, so that the second request id is not 0, the value an unwritten one would read as.
+    ParamRequestId first = 0;
+    ParamRequestId second = 0;
+    REQUIRE(engine.get_param(id, 3, 0, first) == CoreStatus::Ok);
+    REQUIRE(engine.get_param(id, 4, 0, second) == CoreStatus::Ok);
+    REQUIRE(second != 0u);
+    reassign_unexamined(rig, id, 4);
+
+    run_ring_out(rig);
+    CHECK(log.count(omgp::OP_GET_PARAM, id) == 0u);
+
+    engine.drain_callbacks(kParamCapacity * 4u);
+    REQUIRE(rig.recorder().result_ids == std::vector<ParamRequestId>{first, second});
+    for (const ParamResult& r : rig.recorder().results) {
+        CHECK_FALSE(r.ok);
+        CHECK(r.value == 0u);
+        CHECK(r.reason == 0u); // no L3 code: no module was asked
+    }
+    CHECK(engine.suppressed_param_reports() == 0u); // a Get's failure is delivered, not suppressed
+    // R-10: both ids are back in the pool.
+    ParamRequestId next = 0xFF;
+    REQUIRE(engine.get_param(id, 3, 0, next) == CoreStatus::Ok);
+    CHECK(next == first);
+}
+
+TEST_CASE("#1470: a refused Set whose report has no room is parked, and does not hold up another "
+          "module's Set [params][us2]") {
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    IssueLog log;
+    Bk::set_transcript(engine, &IssueLog::record, &log);
+    const uint8_t id = rig.a_discovered_node();
+    const auto healthy = static_cast<uint8_t>(id + 1u);
+    REQUIRE(engine.discovery_state(healthy) == DiscoveryState::Discovered);
+    rig.arm_params(ParamStep{true, 0, 0});
+    REQUIRE(engine.set_param(id, 9, 1, 300) == CoreStatus::Ok);
+    REQUIRE(engine.set_param(healthy, 9, 1, 300) == CoreStatus::Ok);
+    reassign_unexamined(rig, id, 4);
+    Bk::fill_lifecycle(engine);
+
+    rig.run_until("the other module's Set to be issued",
+                  [&] { return log.count(omgp::OP_SET_PARAM, healthy) == 1u; });
+    for (int i = 0; i < 400; ++i) {
+        rig.step(byte_us());
+    }
+    CHECK(log.count(omgp::OP_SET_PARAM, id) == 0u);
+    CHECK(Bk::param_queued(engine) == 1u); // parked for its report
+
+    engine.drain_callbacks(kParamCapacity * 4u);
+    run_ring_out(rig);
+    engine.drain_callbacks(kParamCapacity * 4u);
+    CHECK(log.count(omgp::OP_SET_PARAM, id) == 0u);
+    CHECK(engine.suppressed_param_reports() == 1u);
+}
+
+TEST_CASE("#1470: a queued Set and Get whose id is held by the SAME enrolment are both issued "
+          "[params][us2]") {
+    // The control, passing before the change too. The hand-over happens BEFORE the calls, so the
+    // generation compared is not the first one.
+    Rig rig;
+    bring_up_quiet_with_spare(rig);
+    CoreEngine& engine = rig.engine();
+    const uint8_t id = hand_slot0_id_to_slot4(rig);
+    engine.drain_callbacks(kParamCapacity * 4u);
+    rig.recorder().clear();
+    IssueLog log;
+    Bk::set_transcript(engine, &IssueLog::record, &log);
+    const ParamStep answers[] = {ParamStep{true, 0, 0}, ParamStep{true, 42, 0}};
+    rig.arm_params(answers, 2);
+    ParamRequestId req = 0;
+    REQUIRE(engine.set_param(id, 9, 1, 300) == CoreStatus::Ok);
+    REQUIRE(engine.get_param(id, 3, 0, req) == CoreStatus::Ok);
+
+    run_ring_out(rig);
+    CHECK(log.count(omgp::OP_SET_PARAM, id) == 1u);
+    CHECK(log.count(omgp::OP_GET_PARAM, id) == 1u);
+    engine.drain_callbacks(kParamCapacity * 4u);
+    REQUIRE(rig.recorder().results.size() == 1u);
+    CHECK(rig.recorder().results[0].ok);
+    CHECK(rig.recorder().results[0].value == 42u);
+    CHECK(rig.recorder().count(LifecycleKind::ParamSetFailed) == 0u);
 }
