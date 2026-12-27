@@ -1485,7 +1485,7 @@ void CoreEngine::set_demoted(uint8_t id, bool is_backplane, uint8_t& consecutive
             // overruns stay that dense stays demoted and is reported once. The accepted cost is
             // the hold on a target that has recovered: at most three honest charges, by
             // construction, since only M - 3 = 2 older outcomes are then left in the window.
-            // mutant-ok(equivalent, cxx_assign_const): clang 14 loads a bool as its low bit: 0.
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             demoted = false;
             LifecycleEvent ev{};
             ev.kind = LifecycleKind::DemotionCleared;
