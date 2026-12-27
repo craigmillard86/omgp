@@ -422,6 +422,7 @@ const said = (w, re) => w.log.some(l => re.test(l));
     ['a cancelled run with no newer run', [wfRun(1, 10, 'cancelled')]],
     ['a cancelled run that is NEWER than the green one', [wfRun(1, 12, 'cancelled'), wfRun(2, 11, 'success')]],
     ['a run that failed, though a newer one is green', [wfRun(1, 10, 'failure'), wfRun(2, 11, 'success')]],
+    ['a run that timed out, though a newer one is green', [wfRun(1, 10, 'timed_out'), wfRun(2, 11, 'success')]],
     ['a newer run that also was cancelled', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'cancelled')]],
     ['a newer run still in progress', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, null)]],
     ['a newer green run of ANOTHER workflow', [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success', {workflow_id: 2})]],
@@ -434,6 +435,16 @@ const said = (w, re) => w.log.some(l => re.test(l));
   }
   w = await withRuns([...twice, job(3, 'budgets', 'failure')], [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success'), wfRun(3, 5, 'failure', {workflow_id: 3})]);
   check('a real failure beside a superseded run still blocks, and is the only one named', !mergedIt(w) && said(w, /checks not green: budgets=failure$/));
+  // Red-team round 1 on PR #1533: the newer run must have passed the SAME check.
+  const pair = [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success')];
+  w = await withRuns([job(9, 'score', 'success'), job(1, 'deep-verify', 'failure'), job(2, 'native', 'success')], pair);
+  check('a check the newer run does not have still blocks', !mergedIt(w) && said(w, /checks not green: deep-verify=failure$/));
+  w = await withRuns([job(9, 'score', 'success'), job(1, 'deep-verify', 'failure'), job(2, 'deep-verify', 'skipped')], pair);
+  check('a check the newer run SKIPPED still blocks', !mergedIt(w));
+  for (const id of [undefined, null]) {
+    w = await withRuns([job(9, 'score', 'success'), job(id, 'native', 'failure'), job(2, 'native', 'success')], [wfRun(id, 10, 'cancelled'), wfRun(2, 11, 'success')]);
+    check(`a check and a run that share the suite id ${id} -> not merged`, !mergedIt(w));
+  }
   w = await withRuns([job(9, 'score', 'success'), {name: 'external', status: 'completed', conclusion: 'cancelled'}], [wfRun(1, 10, 'cancelled'), wfRun(2, 11, 'success')]);
   check('a cancelled check that belongs to no workflow run blocks', !mergedIt(w));
 

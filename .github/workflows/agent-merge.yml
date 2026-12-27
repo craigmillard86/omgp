@@ -256,14 +256,19 @@ jobs:
               let red = checks.filter(c => !['success', 'neutral', 'skipped'].includes(c.conclusion));
               // Every run is its own check suite, so when one push starts a workflow twice the
               // cancelled run's checks stay listed beside the green ones for ever (PR #1526). A
-              // run's checks are ignored only if the RUN was cancelled and a later run of the same
-              // workflow, for the same event, branch and head, succeeded. A failed run always counts.
+              // run's check is ignored only if the RUN was cancelled and a later run of the same
+              // workflow, for the same event, branch and head, succeeded AND passed the check of that
+              // name itself: a later run may skip a job (ci's deep-verify depends on the tier). A
+              // failed run always counts.
               if (red.length) {
                 const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {owner, repo, head_sha: head, per_page: 100});
-                const superseded = new Set(runs.filter(r => r.conclusion === 'cancelled' && runs.some(n =>
-                  n.conclusion === 'success' && n.run_number > r.run_number && n.workflow_id === r.workflow_id &&
-                  n.event === r.event && n.head_branch === r.head_branch)).map(r => r.check_suite_id));
-                red = red.filter(c => !(c.check_suite && superseded.has(c.check_suite.id)));
+                const suiteOf = c => (c.check_suite || {}).id;
+                const passedIn = (suite, name) => Number.isInteger(suite) &&
+                  checks.some(c => suiteOf(c) === suite && c.name === name && c.conclusion === 'success');
+                red = red.filter(c => !runs.some(r => Number.isInteger(r.check_suite_id) && r.check_suite_id === suiteOf(c) &&
+                  r.conclusion === 'cancelled' && runs.some(n =>
+                    n.conclusion === 'success' && n.run_number > r.run_number && n.workflow_id === r.workflow_id &&
+                    n.event === r.event && n.head_branch === r.head_branch && passedIn(n.check_suite_id, c.name))));
               }
               const bad = red.map(c => `${c.name}=${c.conclusion}`);
               if (bad.length) { skip(number, `checks not green: ${bad.join(', ')}`); continue; }
