@@ -1283,7 +1283,6 @@ uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
     // From there in ring order, once round: drain_events() moves each item it passes over to the
     // back, so this is the order it looks at them in. With every item demoted `head` is `queued`,
     // and the remainder starts the walk at 0.
-    // mutant-ok(equivalent, cxx_lt_to_le): an extra pass repeats an item already passed over.
     for (size_t i = 0; i < queued; ++i) {
         const EventDrainItem& item = event_queue_.at((head + i) % queued);
         const size_t idx = node_index(item.node_id);

@@ -3710,6 +3710,57 @@ TEST_CASE("#1431/FR-028: a DEMOTED refused module's retry is still passed only o
     CHECK(retry_phase == (pending ? 3u : (demoted ? 2u : 1u)));
 }
 
+TEST_CASE(
+    "#1431: the event a retry waits for, and the oldest retry, are found wherever they stand in "
+    "a full ring [events][us4]") {
+    // Every other case queues a handful, so a walk that stopped short would go unseen.
+    constexpr uint8_t kRefused = omgp::ADDR_module_min;
+    constexpr uint8_t kLast = omgp::ADDR_module_max;
+    Bare b;
+    for (uint8_t id = kRefused; id <= kLast; ++id) {
+        b.module(id, kBp);
+    }
+    CoreEngine& e = b.engine();
+    Bk::set_floor_anchor(e, 0u, 1u);
+
+    SECTION("the only event that can be sent is the last of the ring") {
+        for (uint8_t id = kRefused + 1u; id <= kLast; ++id) {
+            Bk::queue_drain(e, id);
+            Bk::node(e, id).event_faulted = id != kLast;
+        }
+        refuse_and_retry(b, kRefused);
+        const size_t queued = Bk::event_queued(e);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        CHECK_FALSE(Bk::node(e, kRefused).switch_issued);
+        CHECK(Bk::event_queued(e) == queued - 1u);
+    }
+
+    SECTION("a demoted retry stands behind every other demoted module's switch") {
+        // kLast has sent a switch since the retry was accepted, so its next one waits: what goes
+        // out is the first switch of one of the modules between them.
+        refuse(b, kRefused);
+        for (uint8_t id = kRefused; id < kLast; ++id) {
+            Bk::node(e, id).demoted = true;
+        }
+        for (uint8_t id = kRefused + 1u; id < kLast; ++id) {
+            REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
+        }
+        REQUIRE(e.select_channel(kRefused, 0u) == CoreStatus::Ok);
+        omgp::core::NodeRecord& last = Bk::node(e, kLast);
+        REQUIRE(e.select_channel(kLast, 0u) == CoreStatus::Ok);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        REQUIRE(last.switch_issued); // its first: not demoted, so ahead of them all
+        b.finish_transaction();
+        Bk::set_floor_anchor(e, 0u, 2u);
+        last.switch_outstanding = false; // settled
+        last.switch_issued = false;
+        REQUIRE(e.select_channel(kLast, 0u) == CoreStatus::Ok);
+        REQUIRE(Bk::issue_demand(e, b.now_us()));
+        CHECK_FALSE(last.switch_issued);
+        CHECK(Bk::node(e, kRefused + 1u).switch_issued);
+    }
+}
+
 namespace {
 
 enum class EventNode { Honest, Faulted, BackedOff };
