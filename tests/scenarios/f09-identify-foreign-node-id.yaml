@@ -1,0 +1,43 @@
+# Scenario: a backplane answers slot 0's IDENTIFY as the module in slot 1 (#1356).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_discovery.cpp, "#1356: an IDENTIFY answer naming
+# another slot's module teaches the asked node nothing ..."
+# (maintainer evidence ruling 2026-12-20).
+#
+# Verifies (once the runner exists): slot 0's module is re-inserted and its IDENTIFY is answered
+# under slot 1's node id. Nothing is learned for slot 0, which stays un-identified and is asked again;
+# once bp1 answers faithfully the module is discovered.
+name: f09-identify-foreign-node-id
+requirement: "#1356 (protocol-l3 §3 node_id is the response's source; FR-006)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  - remove: {node: bp1/slot0}
+  - advance_ms: 20
+  - inject: {source: bp1, opcode: IDENTIFY, answer_as: bp1/slot1}
+  - insert: {node: bp1/slot0, module: virtual-modules/dual-drive.json}
+  - advance_ms: 20
+  - expect: {node: bp1/slot0, discovery: IDENTIFYING}
+  - expect: {node: bp1/slot1, state: READY}
+  - clear_inject: {source: bp1}
+  - advance_ms: 50
+  - expect: {node: bp1/slot0, state: READY}

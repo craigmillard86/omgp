@@ -87,6 +87,14 @@ struct CoreEngineTestSeam {
     static bool screen_response(CoreEngine& engine, const omgp::link::FrameFields& f) {
         return engine.screen_response(f);
     }
+    // #1356: the addressee check's one entry point, for a transaction of `kind` (CoreEngine::TxKind
+    // is private: 0 None, 1 StatusPoll, 2 SlotMap, 3 Probe, 4 Identify, 5 ReadDesc, 6 EventDrain,
+    // 7 ParamSet, 8 ParamGet, 9 SelectChannel) addressed to `node`.
+    static bool screen_addressee(CoreEngine& engine, int kind, uint8_t node,
+                                 const omgp::link::FrameFields& f) {
+        engine.tx_node_ = node;
+        return engine.screen_addressee(static_cast<CoreEngine::TxKind>(kind), f);
+    }
 };
 } // namespace omgp::core
 
@@ -537,6 +545,15 @@ uint32_t total_discards(const CoreEngine& engine) {
     return n;
 }
 
+// The same for #1356's own counter.
+uint32_t total_misaddressed(const CoreEngine& engine) {
+    uint32_t n = engine.misaddressed_answers_unattributed();
+    for (unsigned a = 0; a <= 0xFFu; ++a) {
+        n += engine.misaddressed_answers(static_cast<uint8_t>(a));
+    }
+    return n;
+}
+
 // Every delivery that names `node_id`, of any kind.
 size_t deliveries_naming(const Recorder& r, uint8_t node_id) {
     size_t n = 0;
@@ -875,6 +892,7 @@ TEST_CASE(
                   kHorizon);
     CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, kBp1) == 1u);
     CHECK(total_discards(rig.engine()) == 0u);
+    CHECK(rig.engine().misaddressed_answers(kBp1) >= omgp::TRUNK_suspect_after_failures);
 }
 
 TEST_CASE(
@@ -889,4 +907,97 @@ TEST_CASE(
     rig.run_superframes(60u);
     CHECK(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
     CHECK(total_discards(rig.engine()) == 0u);
+}
+
+TEST_CASE(
+    "#1356: one refusal is counted once, against the answering src alone and apart from #158's "
+    "discards; a faithful answer counts nothing") {
+    Rig rig;
+    const uint8_t module = rig.bring_up(kBp1);
+    rig.arm_answering(kBp1);
+    rig.module_transaction(module);
+    CHECK(total_misaddressed(rig.engine()) == 0u);
+
+    rig.forge(kBp1, kBp1); // accepted by #158; not the module the Get asks
+    rig.module_transaction(module);
+
+    CHECK(rig.engine().misaddressed_answers(kBp1) == 1u);
+    CHECK(total_misaddressed(rig.engine()) == 1u); // so 0 for every other address
+    CHECK(total_discards(rig.engine()) == 0u);
+}
+
+TEST_CASE("#1356: an answer #158 discards is counted by #158 alone") {
+    Rig rig;
+    const uint8_t module = rig.bring_up(kBp1);
+    rig.arm_answering(kBp1);
+    rig.forge(kBp1, omgp::ADDR_module_max); // assigned to no slot
+    rig.module_transaction(module);
+    CHECK(rig.engine().discarded_responses(kBp1) >= 1u);
+    CHECK(total_misaddressed(rig.engine()) == 0u);
+}
+
+TEST_CASE(
+    "#1356: the check is an equality with the addressee for GET/SET, IDENTIFY and BP_SLOT_MAP, "
+    "over every node_id, and judges no other transaction kind") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    constexpr uint8_t kAsked = 0x11;
+    uint8_t msg[omgp::l3::HEADER_LEN] = {omgp::OP_GET_PARAM, 0, 1, omgp::FLAG_response, 0};
+    omgp::link::FrameFields f{};
+    f.src = kBp1;
+    f.response = true;
+    f.len = static_cast<uint8_t>(sizeof msg);
+    f.payload = msg;
+    // A payload_len the codec refuses does not exempt an answer: the node_id byte is present.
+    msg[4] = GENERATE(uint8_t{0}, uint8_t{0xFF});
+    uint32_t refused = 0;
+    for (int kind = 1; kind <= 9; ++kind) {
+        const bool policed = kind == 2 || kind == 4 || kind == 7 || kind == 8;
+        for (unsigned id = 0; id <= 0xFFu; ++id) {
+            INFO("kind " << kind << " node_id " << id);
+            msg[1] = static_cast<uint8_t>(id);
+            const bool want = !policed || id == kAsked;
+            CHECK(Bk::screen_addressee(engine, kind, kAsked, f) == want);
+            refused += want ? 0u : 1u;
+        }
+    }
+    CHECK(engine.misaddressed_answers(kBp1) == refused);
+    CHECK(total_misaddressed(engine) == refused);
+}
+
+TEST_CASE("#1356: an answer too short to hold a header names no node and is left to the decoders") {
+    Rig rig;
+    const std::vector<uint8_t> bytes(omgp::l3::HEADER_LEN - 1u,
+                                     0xFF); // exact, so ASan sees a read past
+    omgp::link::FrameFields f{};
+    f.src = kBp1;
+    f.response = true;
+    f.payload = bytes.data();
+    for (size_t len = 0; len <= bytes.size(); ++len) {
+        f.len = static_cast<uint8_t>(len);
+        CHECK(Bk::screen_addressee(rig.engine(), 8, 0x11, f));
+    }
+    f.payload = nullptr;
+    f.len = omgp::l3::HEADER_LEN;
+    CHECK(Bk::screen_addressee(rig.engine(), 8, 0x11, f));
+    CHECK(total_misaddressed(rig.engine()) == 0u);
+}
+
+TEST_CASE(
+    "#1356: a refusal whose src has no entry in the per-address table is counted at bus level, "
+    "and refusing allocates nothing") {
+    const uint8_t outside = GENERATE(uint8_t{0x10}, uint8_t{0x20});
+    INFO("src " << static_cast<unsigned>(outside));
+    Rig rig;
+    const uint8_t msg[omgp::l3::HEADER_LEN] = {omgp::OP_GET_PARAM, 0x12, 1, omgp::FLAG_response, 0};
+    omgp::link::FrameFields f{};
+    f.src = outside;
+    f.response = true;
+    f.len = static_cast<uint8_t>(sizeof msg);
+    f.payload = msg;
+    bool accepted = true;
+    HEAP_FREE_SCOPE({ accepted = Bk::screen_addressee(rig.engine(), 8, 0x11, f); });
+    CHECK_FALSE(accepted);
+    CHECK(rig.engine().misaddressed_answers_unattributed() == 1u);
+    CHECK(total_misaddressed(rig.engine()) == 1u);
 }
