@@ -240,6 +240,62 @@ const said = (w, re) => w.log.some(l => re.test(l));
     check(`a PENDING entry (${shape}) still merges`, mergedIt(w));
   }
 
+  // #1463: an entry can record a decision by its HEADING alone, with no `Ruling:` field at all.
+  for (const h of ['## 2026-12-23 — Maintainer rulings on the review follow-ups (#1111)', '## 2026-12-21 — Maintainer ruling: option (a)',
+                   '## 2026-09-11 — Ruling: the clause is dropped', '### Maintainer’s ruling', '## 2026-09-13 — Ruling recorded: counted per bus']) {
+    w = oqPR([oq('@@\n+' + h + '\n+\n+1. **#1111 — adopted.** Do it.\n')]);
+    await run(w);
+    check(`a ruling recorded by heading (${h.slice(0, 44)}) is held`, !mergedIt(w) && said(w, /ruling/i));
+  }
+  for (const h of ['## 2026-11-24 — T039 (#710): PROPOSED ruling — a floor for events', '## 2026-12-26 — #1112: the delay, and which ruling it applies',
+                   '## 2026-12-22 — A module advertising `desc_len = 0` (applying the 2026-12-21 ruling)']) {
+    w = oqPR([oq('@@\n+' + h + '\n+\n+**Ruling:** PENDING — human\n')]);
+    await run(w);
+    check(`a heading that only mentions a ruling (${h.slice(0, 44)}) still merges`, mergedIt(w));
+  }
+  // Round 1 on #1516: a guard on heading words is evaded by a synonym, so the entry must say PENDING.
+  for (const h of ['## 2026-12-26: Maintainer rulings on the follow-ups', '## 2026-12-26 — Maintainer decisions on the follow-ups',
+                   '## 2026-09-11 — Decision: the clause is dropped', '## 2026-12-26 — #1111 follow-ups: rulings (index entry)',
+                   '## 2026-12-26 — T039 (#710): RATIFIED — the floor', '   ## 2026-12-26 — Owner rulings', '### 2026-12-26 — Maintainer decisions on the follow-ups', '###### 2026-12-26 — Maintainer decisions', '## 2026-12-26 — Maintainer answers']) {
+    w = oqPR([oq('@@\n+' + h + '\n+\n+1. **#1425 — as recommended.** Record-only.\n')]);
+    await run(w);
+    check(`an added entry with no PENDING ruling (${h.trim().slice(0, 48)}) is held`, !mergedIt(w) && said(w, /PENDING/));
+  }
+  for (const [h, f] of [['#', 'Ruling'], ['###', 'Ruling'], ['##', 'Decision'], ['##', 'Resolution']]) {
+    w = oqPR([oq(`@@\n+${h} 2026-12-26 — a question\n+\n+**${f}:** PENDING — human\n`)]);
+    await run(w);
+    check(`an added ${h} entry with "${f}: PENDING" still merges`, mergedIt(w));
+  }
+  w = oqPR([oq('@@\n+## 2026-12-26 — a question\n+**Ruling:** PENDING — human\n+\n+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n')]);
+  await run(w);
+  const answers = '+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n';
+  let v = oqPR([oq('@@ -10,2 +10,4 @@\n' + answers + '@@ -90,2 +92,3 @@\n text\n+**Ruling:** PENDING — human\n')]);
+  await run(v);
+  check('a PENDING line in another hunk does not cover for an entry', !mergedIt(v) && said(v, /Maintainer answers/));
+  v = oqPR([oq('@@\n+# Open Questions\n+\n+1. **#1425 — as recommended.**\n')]);
+  await run(v);
+  check('a second copy of the title is no exemption', !mergedIt(v) && said(v, /PENDING/));
+  v = oqPR([oq('@@\n+## 2026-12-26 — Maintainer answers\n+1. **#1425 — as recommended.**\n **Ruling:** PENDING — human\n')]);
+  await run(v);
+  check('a PENDING line already in the file does not cover for an added heading', !mergedIt(v) && said(v, /PENDING/));
+  v = oqPR([oq('@@\n+## Open questions\n+1. **#1425 — as recommended.**\n')]);
+  await run(v);
+  check('only the title may be headed "Open questions" without PENDING', !mergedIt(v) && said(v, /PENDING/));
+  v = oqPR([oq('@@\n+## 2026-12-26 — a question\n+\n+### Evidence\n+text\n+\n+**Ruling:** PENDING — human\n')]);
+  await run(v);
+  check('a sub-heading without its own PENDING is held: erring towards the maintainer', !mergedIt(v) && said(v, /PENDING/));
+  v = oqPR([oq('@@\n+## 2026-12-26 — a question\n+\n+**Ruling:** PENDING — human\n+### Maintainer decisions\n+1. **#1425 — adopted.**\n')]);
+  await run(v);
+  check('a decision under a sub-heading of a PENDING entry is held', !mergedIt(v) && said(v, /Maintainer decisions/));
+  v = oqPR([oq('@@\n ## 2026-12-26 — an existing entry\n+### Maintainer answers\n+1. **#1425 — as recommended.**\n')]);
+  await run(v);
+  check('a sub-heading added under an existing entry needs its own PENDING', !mergedIt(v) && said(v, /PENDING/));
+  check('one PENDING entry does not cover for the next entry', !mergedIt(w) && said(w, /Maintainer answers/));
+
+  w = oqPR([oq('@@ -1,2 +1,4 @@\n ## 2026-12-23 — Maintainer rulings on the review follow-ups\n+\n+## 2026-12-24 — a question\n+\n+**Ruling:** PENDING — human\n')]);
+  await run(w);
+  check('an existing ruling heading shown as diff context does not hold', mergedIt(w));
+
   w = oqPR([oq('@@\n+**Ruling:** PENDING — human. Recommended: keep `agent_retry_max` at 0.\n')]);
   await run(w);
   check('a PENDING entry with a recommendation still merges', mergedIt(w));
@@ -267,7 +323,10 @@ const said = (w, re) => w.log.some(l => re.test(l));
   for (const [name, f] of [['protocol YAML', 'protocol/omgp-protocol.yaml'], ['golden vectors', 'tests/vectors/v1.json'],
                            ['spec doc', 'docs/protocol-l3.md'], ['governance', 'docs/GOVERNANCE.md'],
                            ['workflows', '.github/workflows/ci.yml'], ['CLAUDE.md', 'CLAUDE.md'],
-                           ['pipeline definition', 'pipeline.sh'], ['mutation policy', 'tools/mutate.cfg']]) {
+                           ['pipeline definition', 'pipeline.sh'], ['mutation policy', 'tools/mutate.cfg'],
+                           ['agent instructions', '.claude/skills/speckit-plan/SKILL.md'], ['agent settings', '.claude/settings.json'],
+                           ['a nested skill', 'tools/.claude/skills/x/SKILL.md'], ['a nested CLAUDE.md', 'sim/CLAUDE.md'],
+                           ['third-party pins', 'tools/requirements.txt']]) {
     w = world({prs: [PR(['agent-authored', 'risk:t1'])], comments: {94: clean(HEAD)}, files: {94: [f]}});
     await run(w);
     check(`CODEOWNERS: ${name} (${f}) is never auto-merged`, !mergedIt(w) && said(w, /CODEOWNERS-owned path/));

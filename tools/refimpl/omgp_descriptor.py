@@ -198,9 +198,7 @@ def decode_value(t: int, v: bytes):
     if t == G.TLV_MODULE_TYPE:
         if n != 1:
             raise _err("MalformedRecord", t)
-        if v[0] not in G.MODULE_TYPE_NAMES:
-            raise _err("OutOfRange", t, "module type")
-        return ModuleTypeRec(v[0])
+        return ModuleTypeRec(v[0])  # any code: §4.2 "Unallocated enum codes" (#1341)
     if t == G.TLV_MODEL_ID:
         if n != 6:
             raise _err("MalformedRecord", t)
@@ -222,8 +220,7 @@ def decode_value(t: int, v: bytes):
             raise _err("MalformedRecord", t)
         name = _utf8(t, v[5:])
         default = struct.unpack("<H", v[3:5])[0]
-        if v[2] not in G.KIND_NAMES:
-            raise _err("OutOfRange", t, "kind")
+        # v[2] (kind) may be any code: §4.2 "Unallocated enum codes" (#1341)
         if default > G.LIMIT_param_value_max:
             raise _err("OutOfRange", t, "default")
         return ParamRec(v[0], v[1], v[2], default, name)
@@ -287,8 +284,6 @@ def encode_value(rec) -> tuple[int, bytes]:
         if isinstance(rec, ProtocolRec):
             return t, struct.pack("<BB", rec.major, rec.minor)
         if isinstance(rec, ModuleTypeRec):
-            if rec.type not in G.MODULE_TYPE_NAMES:
-                raise _err("OutOfRange", t, "module type")
             return t, struct.pack("<B", rec.type)
         if isinstance(rec, ModelIdRec):
             return t, struct.pack("<HHH", rec.vendor_model, rec.hw_rev, rec.fw_rev)
@@ -300,8 +295,6 @@ def encode_value(rec) -> tuple[int, bytes]:
             return t, struct.pack("<BH", rec.flags, rec.settle_ms)
         if isinstance(rec, ParamRec):
             name = _utf8_bytes(t, rec.name)
-            if rec.kind not in G.KIND_NAMES:
-                raise _err("OutOfRange", t, "kind")
             if rec.default > G.LIMIT_param_value_max:
                 raise _err("OutOfRange", t, "default")
             return t, struct.pack("<BBBH", rec.param_id, rec.scope, rec.kind, rec.default) + name

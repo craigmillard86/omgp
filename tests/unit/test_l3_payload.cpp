@@ -80,7 +80,7 @@ TEST_CASE("SET_PARAM carries absolute values and refuses out-of-range", "[rules]
     REQUIRE((d.param_id == 1 && d.scope == 0xFF && d.value == 4095));
 }
 
-TEST_CASE("IDENTIFY response layout and module-type range", "[rules]") {
+TEST_CASE("IDENTIFY response layout: any module-type code, bounded desc_len", "[rules]") {
     uint8_t buf[8];
     size_t n;
     IdentifyResp r{1, 0, omgp::MT_TUBE_PREAMP, 612, 0x4A3F};
@@ -88,9 +88,45 @@ TEST_CASE("IDENTIFY response layout and module-type range", "[rules]") {
     REQUIRE(hx("01 00 03 64 02 3F 4A") == std::vector<uint8_t>(buf, buf + n));
     IdentifyResp d;
     auto w = hx("01 00 63 64 02 3F 4A");
-    REQUIRE(decode_identify_resp(w.data(), w.size(), d) == Status::OutOfRange);
+    // INVERTED by #1341 (this asserted OutOfRange): protocol-l3 §4.2 "Unallocated enum codes" — the
+    // IDENTIFY response stays readable whatever module_type it carries. Maintainer ruling
+    // 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core backlog", item 16.
+    REQUIRE(decode_identify_resp(w.data(), w.size(), d) == Status::Ok);
+    REQUIRE((d.major == 1 && d.minor == 0 && d.module_type == 0x63 && d.desc_len == 612 &&
+             d.desc_crc == 0x4A3F));
+    // Both directions, every code, byte for byte.
+    for (unsigned code = 0; code <= 0xFF; ++code) {
+        INFO("module type " << code);
+        w[2] = static_cast<uint8_t>(code);
+        REQUIRE(decode_identify_resp(w.data(), w.size(), d) == Status::Ok);
+        REQUIRE(d.module_type == code);
+        REQUIRE(encode_identify_resp(d, buf, sizeof buf, n) == Status::Ok);
+        REQUIRE(w == std::vector<uint8_t>(buf, buf + n));
+    }
     r.desc_len = 2049;
     REQUIRE(encode_identify_resp(r, buf, sizeof buf, n) == Status::OutOfRange);
+    // ...and the length bound holds for an unknown type too, in both directions.
+    r.module_type = 0x7F;
+    REQUIRE(encode_identify_resp(r, buf, sizeof buf, n) == Status::OutOfRange);
+    w = hx("01 00 7F 01 08 3F 4A"); // desc_len 2049
+    REQUIRE(decode_identify_resp(w.data(), w.size(), d) == Status::OutOfRange);
+}
+
+TEST_CASE("#1341: an IDENTIFY line names an unknown module type in hex and refuses one wider than "
+          "u8",
+          "[rules]") {
+    std::vector<uint8_t> out;
+    std::string err;
+    const std::string head = "op=IDENTIFY node=0x10 seq=1 flags=0x01 major=1 minor=0 mt=";
+    const std::string tail = " desc_len=612 desc_crc=0x4A3F";
+    REQUIRE(omgp::canon::encode_message(head + "0x7F" + tail, out, err));
+    REQUIRE(omgp::canon::render_message(out.data(), out.size()) == head + "0x7F" + tail);
+    // The text codec narrows to u8: without its own width check 259 would encode as 0x03.
+    for (const char* wide : {"256", "259", "300"}) {
+        INFO(wide);
+        REQUIRE_FALSE(omgp::canon::encode_message(head + wide + tail, out, err));
+        REQUIRE(err == "ERR OutOfRange");
+    }
 }
 
 TEST_CASE("READ_DESC request/response including the tail bound", "[rules]") {

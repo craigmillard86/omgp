@@ -157,7 +157,8 @@ jobs:
               //    add a fresh file at the old path in the same PR, and two entries match; GitHub
               //    lists files by name, so the attacker chose which one was inspected. Every
               //    matching entry is checked, and a rename in EITHER direction is refused.
-              const oqfs = changed.filter(f => f.filename === OQ || f.previous_filename === OQ);
+              const oqfs = changed.filter(f => f.filename === OQ || f.previous_filename === OQ)
+                .sort((a, b) => Boolean(b.previous_filename) - Boolean(a.previous_filename));   // report a rename first
               let held = null;
               for (const oqf of oqfs) {
                 if (oqf.filename !== OQ || oqf.previous_filename) {
@@ -201,6 +202,27 @@ jobs:
                   return !(/^PENDING\b/i.test(m[1].trim()) && !DECISION.test(l));
                 });
                 if (ruling) { held = `records a ruling in docs/OPEN-QUESTIONS.md (${ruling.slice(1).trim().slice(0, 60)}) — a decision is the maintainer's, never an autonomous merge`; break; }
+                // #1463: an entry headed "Maintainer ruling(s) …" or "Ruling: …" records a decision
+                // whether or not it carries a `Ruling:` field. Added headings only; one that merely
+                // mentions a ruling, or says PROPOSED, does not match.
+                const headed = lines.find(l => /^\+#{1,6}\s+(?:\d{4}-\d{2}-\d{2}\s*[—–-]+\s*)?(?:Maintainer(?:['’]s)?\s+)?rulings?\b/i.test(l));
+                if (headed) { held = `adds a ruling entry to docs/OPEN-QUESTIONS.md (${headed.slice(1).trim().slice(0, 60)}) — a decision is the maintainer's, never an autonomous merge`; break; }
+                // ...and heading words have synonyms ("decisions", "RATIFIED", "answers"; round 1 on
+                // #1516), so an added entry must also SAY it is undecided: each needs a PENDING
+                // ruling field of its own. An entry without one is the maintainer's to merge.
+                // A hunk break ends an entry: the lines between are unseen. Every heading, at any
+                // level, needs its own PENDING: a sub-heading can record a decision too, so this errs
+                // towards the maintainer.
+                const entries = [];
+                let open = null;
+                for (const l of lines) {
+                  const h = /^[+ ] {0,3}#{1,6}\s/.test(l);
+                  if (l.startsWith('@@')) open = null;
+                  else if (h) entries.push(open = {head: l, pending: false});
+                  else if (open && l.startsWith('+') && /^(?:Ruling|Decision|Resolution)(?:\s*\([^)]*\))?\s*:\s*PENDING\b/i.test(bare(l))) open.pending = true;
+                }
+                const undecided = entries.find(e => e.head.startsWith('+') && !e.pending);
+                if (undecided) { held = `adds an entry to docs/OPEN-QUESTIONS.md with no PENDING ruling (${undecided.head.slice(1).trim().slice(0, 60)}) — only an open question may merge autonomously`; break; }
                 const removed = lines.filter(l => l.startsWith('-'));
                 if (removed.length) { held = `docs/OPEN-QUESTIONS.md is append-only and this diff removes ${removed.length} line(s) — supersede by appending, or let the maintainer merge it`; break; }
               }
