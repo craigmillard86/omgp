@@ -469,7 +469,25 @@ unit_sources_plain() {
 # test_core_events): total 12718014 over 36 binaries, floor total-5 = 12718009. Falsifier, demonstrated
 # there: at 12718015, one above the total, `./pipeline.sh unit` printed "executed check count (12718014)
 # below floor (12718015)".
-UNIT_TEST_FLOOR=12718009
+# Raised again 2026-12-27 by #1431 (the yield cases in test_core_events, including the FR-020 floor
+# case added in review-fix round 1), on this branch's tree, which merges main at #1522 (9c44c5a):
+# total 12922844 over 36 binaries, floor total-5 = 12922839 — demonstrated by `./pipeline.sh unit`
+# at this head, "100% tests passed out of 36", "unit: executed 12922844 check(s) (ctest path)".
+# PER-BINARY: the 36 EXECUTED lines of that run's build/native/Testing/Temporary/LastTest.log sum to
+# the printed 12922844, the smallest being test_link_interfaces at 6 checks and the next test_smoke
+# at 8 (test_core_events itself contributes 2095909). So total-6 = 12922838 is BELOW this floor:
+# deleting even the smallest binary entirely reds the gate. Arithmetic over that run's lines and a
+# property of the repo's current contents, not a guarantee.
+# WHICH ENVIRONMENT: measured locally on this branch. PR #1523 (issue #1240) raises this same
+# constant to 13203657 on its own tree; the two edits collide on this line by design, so whichever
+# of #1523/#1529 lands second re-measures the total on the merged tree rather than keeping either
+# number. A later main commit that ADDS checks re-opens the margin (gate weaker, never falsely red);
+# one that REMOVES checks could push CI below this floor (falsely red), as the notes above record.
+# The gate is live at this value by the falsifier: at UNIT_TEST_FLOOR=12922845, one above the total,
+# `./pipeline.sh unit` printed "executed check count (12922844) below floor (12922845)" and did not
+# reach "pipeline green" while all 36 binaries passed (demonstrated on this branch; constant
+# reverted to total-5 before commit).
+UNIT_TEST_FLOOR=12922839
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
