@@ -338,6 +338,10 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     probe_issued_ = false;
     // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
     demand_issued_ = false;
+    // #1511: the order issue_non_event_demand() keeps for the whole of this superframe.
+    discovery_leads_ = discovery_leads_next_;
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
+    lead_taken_ = false;
     // data-model.md §9: the period is TRUNK_T_poll_us, read from the generated header and never
     // restated (CLAUDE.md rule 4); the budget is reset to it at the start of every superframe
     // and debited by each transaction's own MEASURED duration as it concludes (FR-027).
@@ -709,7 +713,7 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
             //
             // So a stalled node loses its PLACE, not its retry: the item is dropped here, and
             // retry_stalled_desc() below retries the node — at most once per superframe, from its
-            // own rotating cursor, and alternating with the IDENTIFY scan by superframe parity.
+            // own rotating cursor, and alternating with the IDENTIFY scan.
             // Dropping is safe because the item carries nothing the entry does not: the node stays
             // in ReadingDescriptor and is resumed at the bytes already read, and READ_DESC is
             // idempotent (CLAUDE.md rule 2).
@@ -735,13 +739,35 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
         }
         return Resume::Refused;
     }
-    // R-07's third ring, after the chunks and before the discovery passes: a parameter
-    // operation is the lowest-priority demand item, and a descriptor read already in flight
-    // releases a node to Discovered where a parameter set changes nothing another node waits on.
-    const Resume param_outcome = drain_params(now_us);
-    if (param_outcome != Resume::Nothing) {
-        return param_outcome;
+    // R-07's third ring and the discovery passes, after the chunks: a descriptor read already in
+    // flight releases a node to Discovered where a parameter set changes nothing another node waits
+    // on. Between those two neither is always first (#1511, maintainer ruling 2026-12-26, item 8):
+    // a queued operation used to end this call, so a module plugged in during a burst waited for
+    // the whole ring, 65 superframes with it full. They take turns instead at the first slot the
+    // chunks leave, one superframe each, and the one that leads stays first for that superframe.
+    //
+    // By construction: open_superframe() gives the lead to whichever did NOT have it last, and only
+    // an item that was ISSUED counts as having had it. So a lead the budget refused, or one spent
+    // wholly on an event or a chunk, is still owed, and while both have something to send neither
+    // leads twice running. Work-conserving: with nothing to send, the leader leaves the slot to the
+    // other. A read in progress is in the chunk ring and holds the parameter ring as it always did,
+    // so what the backlog waits for is one module's whole descriptor: 37 superframes for the
+    // largest, MEASURED by `#1511/R-07: a queued backlog waits for one new module's descriptor at a
+    // time ...`.
+    bool discovery = discovery_leads_;
+    Resume outcome = discovery ? issue_discovery(now_us) : drain_params(now_us);
+    if (outcome == Resume::Nothing) {
+        discovery = !discovery;
+        outcome = discovery ? issue_discovery(now_us) : drain_params(now_us);
     }
+    if (outcome == Resume::Issued && !lead_taken_) {
+        lead_taken_ = true;
+        discovery_leads_next_ = !discovery;
+    }
+    return outcome;
+}
+
+CoreEngine::Resume CoreEngine::issue_discovery(uint64_t now_us) {
     // Recovery sweep, reached only with NOTHING in the chunk ring servable this superframe. A node
     // in ReadingDescriptor with nothing queued for it is one whose read was interrupted: the entry
     // it was waiting on was abandoned, or the node that was filling it had its own slot emptied
@@ -783,24 +809,27 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
             return outcome;
         }
     }
-    // The IDENTIFY scan and the stalled-read retry ALTERNATE by superframe parity, and neither is
-    // permanently ahead of the other. Fixing an order between them starves whichever comes second,
-    // in whichever direction the order is fixed, because BOTH can have work for ever:
+    // The IDENTIFY scan and the stalled-read retry ALTERNATE, and neither is permanently ahead of
+    // the other. Fixing an order between them starves whichever comes second, in whichever
+    // direction the order is fixed, because BOTH can have work for ever:
     //
     //   * the IDENTIFY scan includes nodes already Identifying (see its own note), and a module
     //     that never answers stays Identifying by design (AS3: retried, never abandoned) — so with
     //     the scan first, a single unanswering slot means the retry pass is never REACHED at all,
     //     and one spec-mandated ERR_BUSY (trunk §8) loses an otherwise-honest module for ever;
     //   * a node whose READ_DESC is refused for ever is stalled again the moment it is retried —
-    //     so with the retry first and no parity, it takes the first demand item of every
-    //     superframe and, when the budget admits only one, no node is ever identified.
+    //     so with the retry always first, it takes the first demand item of every superframe and,
+    //     when the budget admits only one, no node is ever identified.
     //
     // Both directions are AS3's own criterion ("does not block the discovery of any other slot or
-    // backplane"), so the schedule has to satisfy it both ways. Parity does: each pass gets the
-    // whole demand phase of every second superframe ahead of the other, so neither can be held off
-    // for more than one superframe however the other behaves. The parity is read from superframe_,
-    // which is also what makes the transcript a pure function of the plan (FR-019/SC-001) — no
-    // wall-clock, no call count.
+    // backplane"), so the schedule has to satisfy it both ways. The one that did NOT issue last
+    // goes first, so neither is held off for more than one item of the other's. Before either has
+    // issued, the superframe's parity decides. Parity alone decided every time until #1511, which
+    // needs every superframe to come to this function: parameter operations or events that take
+    // every second one leave it superframes of ONE parity, and so the same pass first every time.
+    // `#1511/US1 AS3: with one demand item to a superframe, the turns reach every kind of work that
+    // never ends` fails on that. Both inputs are the engine's own state, no wall clock and no call
+    // count, so the transcript stays a pure function of the plan (FR-019/SC-001).
     //
     // NOT re-run on the fallback pass (#1352): neither pass consults the hold, so neither has
     // anything further to offer a held target — but both act on NODE STATE, and the sweep above
@@ -813,7 +842,9 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
     // such a superframe issues. Nor in a turn, for the first of those reasons: what they issue
     // would be some other node's.
     if (!unreachable_fallback_pass_ && turn_node_ == kBusNodeId) {
-        const bool retry_first = (superframe_ & 1u) != 0u;
+        const bool retry_first = last_discovery_pass_ == DiscoveryPass::None
+                                     ? (superframe_ & 1u) != 0u
+                                     : last_discovery_pass_ == DiscoveryPass::Identify;
         // `pass < 2u` -> `pass <= 2u` adds a third pass, and for pass >= 1 `retry` is
         // !retry_first, so it repeats pass 1's call. That call returned Nothing (anything else
         // returned above) and left nothing a repeat could act on: scan_identify() changes no state
@@ -823,6 +854,9 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
         for (unsigned pass = 0; pass < 2u; ++pass) {
             const bool retry = ((pass == 0u) == retry_first);
             const Resume outcome = retry ? retry_stalled_desc(now_us) : scan_identify(now_us);
+            if (outcome == Resume::Issued) {
+                last_discovery_pass_ = retry ? DiscoveryPass::Retry : DiscoveryPass::Identify;
+            }
             if (outcome != Resume::Nothing) {
                 return outcome;
             }

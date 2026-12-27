@@ -3095,10 +3095,8 @@ TEST_CASE("US1 AS3/FR-004/FR-020: how long a newly occupied slot waits for its d
     // 3197 and 4000) are 10 us steps of test_core_params.cpp's run_until() and not superframes: a
     // step there is one byte time, a superframe's period is TRUNK_T_poll_us, 2000 us.
     //
-    // The order is BY CONSTRUCTION of CoreEngine::issue_non_event_demand(): drain_params() is
-    // called ahead of the recovery sweep, the stalled-read retry and the IDENTIFY scan, and an
-    // operation it issues, or the budget refuses, ends the call. So no IDENTIFY goes out while one
-    // is queued. The figures are MEASURED on this rig.
+    // The turns are BY CONSTRUCTION of CoreEngine::issue_non_event_demand(), and the cases after
+    // this one demonstrate them. The figures here are MEASURED on this rig.
     //
     // Two descriptors: §4.1's minimum, two chunks, and LIMIT_max_descriptor_bytes, 37 chunks at the
     // chunk size the host asks for (R-09). MockL3Node always serves a whole chunk; a module that
@@ -3110,13 +3108,17 @@ TEST_CASE("US1 AS3/FR-004/FR-020: how long a newly occupied slot waits for its d
     };
     const size_t largest = omgp::LIMIT_max_descriptor_bytes;
     const size_t full = omgp::LIMIT_max_nodes; // the parameter ring's capacity
-    // Two operations fit a superframe, so the backlog adds half its depth to the discovery.
+    // Before #1511 the module waited for the backlog: 2, 5, 21 and 65 superframes to Discovered at
+    // depths 1, 8, 40 and 128 with the small descriptor, 37, 40, 56 and 100 with the large one. The
+    // backlog, two operations to a superframe, was done in 0, 3, 19 and 63 with either and never
+    // stalled for more than one. Now it is the backlog that waits, for the module's IDENTIFY and
+    // then for its descriptor, whose chunks go ahead of the parameter ring as they always did.
     const Row rows[] = {
-        {0, 0, {1, 0, 0}},          {0, 1, {2, 0, 0}},
-        {0, 8, {5, 3, 1}},          {0, 40, {21, 19, 1}},
-        {0, full, {65, 63, 1}},     {largest, 0, {36, 0, 0}},
-        {largest, 1, {37, 0, 0}},   {largest, 8, {40, 3, 1}},
-        {largest, 40, {56, 19, 1}}, {largest, full, {100, 63, 1}},
+        {0, 0, {1, 0, 0}},           {0, 1, {1, 2, 2}},
+        {0, 8, {1, 5, 2}},           {0, 40, {1, 21, 2}},
+        {0, full, {1, 65, 2}},       {largest, 0, {36, 0, 0}},
+        {largest, 1, {36, 37, 37}},  {largest, 8, {36, 40, 37}},
+        {largest, 40, {36, 56, 37}}, {largest, full, {36, 100, 37}},
     };
     for (const Row& row : rows) {
         const Delays got = plug_in_against(row.depth, make_descriptor(0x5151, row.bytes));
@@ -3313,6 +3315,38 @@ TEST_CASE("#1511/US1 AS3: with one demand item to a superframe, the turns reach 
         INFO(got);
         CHECK(repeats(got, "EPEREPEI"));
     }
+}
+
+TEST_CASE("#1511/R-07: a queued backlog waits for one new module's descriptor at a time, and has a "
+          "superframe between two of them [scheduler][us2]") {
+    // The operations' side of the ruling. A chunk goes ahead of the parameter ring (R-07, not
+    // changed by it), so a read in progress holds the backlog until it ends; the turn after the
+    // read is the backlog's, so the next module's cannot follow straight on.
+    Rig rig;
+    const Descriptor first = make_descriptor(0x5151, omgp::LIMIT_max_descriptor_bytes);
+    const Descriptor second = make_descriptor(0x6161, omgp::LIMIT_max_descriptor_bytes);
+    bring_up_two_spare_slots(rig);
+    const uint32_t from = open_next_superframe(rig);
+    queue_backlog(rig, 40u);
+    const uint8_t a = plug_in(rig, first);
+    rig.install(kOtherSpareBackplane, 1, 0x01u, second);
+    const uint8_t b = occupy(rig, kOtherSpareBackplane);
+    rig.run_until(
+        [&] {
+            return rig.engine().discovery_state(a) == DiscoveryState::Discovered &&
+                   rig.engine().discovery_state(b) == DiscoveryState::Discovered;
+        },
+        400u);
+    const uint32_t both = rig.transcript().last_superframe() - from;
+    rig.run_until([&] { return Bk::param_queued(rig.engine()) == 0u; }, 400u);
+    // MEASURED: one chunk to a superframe, so 37 superframes for each read, and 74 for both.
+    CHECK(both == 74u);
+    const std::vector<uint32_t> at = param_superframes(rig, from);
+    REQUIRE(at.size() == 40u);
+    CHECK(at[0] == 37u); // the two that go between the reads
+    CHECK(at[1] == 37u);
+    CHECK(at[2] == 75u);
+    CHECK(at[39] == 93u);
 }
 
 TEST_CASE("#1511: discovery work that can send nothing costs the parameter ring no slot, and has "

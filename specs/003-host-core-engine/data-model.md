@@ -320,6 +320,23 @@ switch, for as long as it does. Which case or argument each part rests on is tab
 "#1431: the yield after a refused channel switch, as applied" entry of `docs/OPEN-QUESTIONS.md`. The
 pins above (3 and 54) are unchanged.
 
+*(Amended 2026-12-27, #1511: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on eight open design choices", item 8.)* The parameter ring is not always last. The discovery
+work that has no ring (the descriptor recovery sweep, the stalled-read retry and the IDENTIFY scan)
+takes turns with it at the first demand slot the descriptor chunks leave: while both have something to
+send, neither leads two such superframes running. The other three rings keep their places. State:
+
+```cpp
+bool discovery_leads;       // in this superframe; fixed when it opens
+bool discovery_leads_next;  // in the next one: set by the superframe's first issued item of the two
+bool lead_taken;            // whether either has issued in this superframe yet
+enum class DiscoveryPass : uint8_t { None, Retry, Identify } last_discovery_pass;
+                            // the retry and the IDENTIFY scan alternate: the one that did not issue
+                            // last goes first; before either has, the superframe's parity decides
+```
+
+What each side waits was measured and is recorded at `research.md` R-07.
+
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 
 One discriminated struct, not a class hierarchy (matches `link::Notice` + `addr`):

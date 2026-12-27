@@ -483,7 +483,11 @@ unit_sources_plain() {
 # test_core_discovery), on the tree that merges main at 639d64e (#1431): total 19104477 over 36
 # binaries, floor total-5 = 19104472. Falsifier, demonstrated there: at 19104478, one above the
 # total, `./pipeline.sh unit` printed "executed check count (19104477) below floor (19104478)".
-UNIT_TEST_FLOOR=19104472
+# Raised again 2026-12-27 by #1511 (the turn cases in test_core_scheduler), on the tree that branches
+# from main at 749b540 (#1461): total 20481464 over 36 binaries, floor total-5 = 20481459. Falsifier,
+# demonstrated there: at 20481465, one above the total, `./pipeline.sh unit` printed "executed check
+# count (20481464) below floor (20481465)".
+UNIT_TEST_FLOOR=20481459
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
