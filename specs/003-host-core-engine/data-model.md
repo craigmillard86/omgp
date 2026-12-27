@@ -500,7 +500,8 @@ left is carried over, not counted, when this limit leaves no room for it (§6, F
 What this gives is that no run of module events, however long, takes the last
 `kLifecycleReserveSlots` slots. It does not give "no health notice is ever lost": more reserved
 notices than the ring has free slots still overflow it, and the surplus is counted. The depth and
-the event-fault classification await ratification (`docs/OPEN-QUESTIONS.md` 2026-12-26, #1348).
+the event-fault classification were ratified on 2026-12-27 (`docs/OPEN-QUESTIONS.md` 2026-12-26,
+#1348).
 
 *(Amended 2026-12-22, #1113.)* **Per-stream counts (#1061).** Every refusal increments
 `dropped_deliveries_` and exactly one of the two per-stream counts, so an application can tell a

@@ -832,7 +832,7 @@ constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
 // reserved, one sweep can owe LIMIT_bp_slot_map_max_slots less the 112-id pool = 120 of them, and
 // two cases in tests/unit/test_core_discovery.cpp (`R-06: a standing node-id shortage ...` is one)
 // require all 120 to be delivered. 8 is the deepest reserve that leaves room for them. The value
-// is tunable and awaits ratification; docs/OPEN-QUESTIONS.md 2026-12-26 (#1348) records that, and
+// was ratified on 2026-12-27; docs/OPEN-QUESTIONS.md 2026-12-26 (#1348) records that, and
 // what no depth can buy: a burst of reserved notices still overflows the ring.
 constexpr size_t kLifecycleReserveSlots =
     static_cast<size_t>(LIMIT_max_nodes) / 16u; // literal-ok: a fraction, not a protocol value

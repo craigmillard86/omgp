@@ -10299,7 +10299,8 @@ report that it is a flood.
 **Recommendation:** ratify both as built. To have 16 slots, a maintainer would also need either to
 make `NodeIdPoolExhausted` a reserved kind or to authorise a change to the two cases named above.
 
-**Ruling:** pending — human, on the depth and on the event-fault pair. The reserve itself is ruled.
+**Ruling:** human, 2026-12-27: both ratified as built. The depth is 8 slots, and the event-fault pair is
+reserved. The reserve itself was ruled on 2026-12-22.
 **Amends:** `specs/003-host-core-engine/data-model.md` §8a and
 `specs/003-host-core-engine/contracts/core-cpp.md`, in the same commit as the code. **Supersedes:**
 none. **Related:** #1348, #1113, #1066, #1061, #983, #1005, #952, spec FR-016, FR-017, FR-022,
