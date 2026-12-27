@@ -3466,7 +3466,8 @@ bool CoreEngine::screen_addressee(TxKind kind, const link::FrameFields& response
     // answer's is written by the backplane (trunk §5: module ids are never trunk addresses), so
     // one answering for the wrong slot of its own rig passes the receiver rule and is caught only
     // here. That covers an error it answers on the module's behalf (trunk §8), which carries the
-    // module's id too: maintainer ruling 2026-12-27, item 3. An equality, not a lookup: total over §2's whole id range by construction.
+    // module's id too: maintainer ruling 2026-12-27, item 3. An equality, not a lookup: total over
+    // §2's whole id range by construction.
     if (hdr.node_id == tx_node_) {
         return true;
     }
