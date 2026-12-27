@@ -120,6 +120,13 @@ struct NodeRecord {
     uint8_t enrol_generation = 0;     // which enrolment of this id: advanced on every slot
                                       // assignment (skipping 0), KEPT across the record reset
                                       // like ever_discovered. (Amended 2026-12-22, #1355: OPEN-QUESTIONS 2026-12-22 f3-core rulings, item 12.)
+    bool ever_discovered = false;     // the application has been TOLD of this id at least once: set
+                                      // when the §8a ring accepts a presence event for it, KEPT
+                                      // across the record reset; splits NodeDiscovered from
+                                      // NodeRediscovered (§7)
+    bool presence_owed = false;       // the ring refused this module's presence event; it is
+                                      // re-offered, and its health reports wait for it (§7, §8a)
+                                      // (Amended 2026-12-27, #1461: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 6.)
     // trunk §7 ERR_BUSY budget (#157, amended 2026-12-21): see BusyState below.
     BusyState busy{};
 };
@@ -423,10 +430,11 @@ already reached `Discovered` (§2) — the one transition on which `NodeDiscover
 `NodeRediscovered` is *offered* to the application. A slot that is occupied but not yet
 `Discovered` is reported no liveness at all, whether the liveness would arise
 from the module's own polling, from its backplane's cascade, or from a settled bridged silence.
-What makes it true is a `Discovered` gate in four of the **five** paths that reach a
-`report()` of one of those kinds: `complete_request()` and `settle_bridged_silence()` (both through
-`note_module_outcome()`), `degrade_nodes_behind()` (through `degrade_node()`) and
-`restore_nodes_behind()`. The fifth is treated in the paragraph after this one; it has no such gate.
+What makes it true is a `Discovered` gate in four of the **five** transition paths that reach
+`report_node_health()`, the one function that enqueues those kinds: `complete_request()` and
+`settle_bridged_silence()` (both through `note_module_outcome()`), `degrade_nodes_behind()` (through
+`degrade_node()`) and `restore_nodes_behind()`. The fifth is treated in the paragraph after this one;
+it has no such gate.
 Two of the four gates are observable, and each is pinned by a named case
 that fails when its gate is removed: `US5 AS1/AS4: no liveness is reported for a module the
 application was never told was discovered` (`tests/unit/test_core_lifecycle.cpp`, the module's own
@@ -445,40 +453,37 @@ on a gate. `tick_node_liveness()` — trunk §7's SUSPECT -> OFFLINE dwell, run 
 producer of the `NodeOffline` transition, since `degrade_node()` reports that kind only under the
 cascade's `to_offline`. So for that one transition the "**only**" above is held up by the
 `suspect_or_worse` invariant of the previous paragraph — which this section labels a control on the
-current transitions and not a guarantee — and not by a test of `discovery` (by construction from
-`core/core_engine.cpp:3887-3896` and its single call site at `:230`). Enumerating the five paths
-takes two greps, not one, because paths and functions are not the same count.
-`grep -n "report(LifecycleKind::Node\(Suspect\|Offline\|Recovered\)" core/core_engine.cpp` returns
-six `report()` sites in **four** functions — `restore_nodes_behind()` (`:3777`), `degrade_node()`
-(`:3825`, `:3829`), `note_module_outcome()` (`:3853`, `:3877`) and `tick_node_liveness()` (`:3896`).
-`grep -n "note_module_outcome\|degrade_node(" core/core_engine.cpp` then resolves the two of those
-four that only report on a caller's behalf: `note_module_outcome()` is called from
-`complete_request()` (`:1855`) and from `settle_bridged_silence()` (`:3808`), and `degrade_node()`
-only from `degrade_nodes_behind()` (`:3730`). The other two, `restore_nodes_behind()` and
-`tick_node_liveness()`, are paths in their own right. Four report-site functions, five paths;
-`complete_request()`, `settle_bridged_silence()` and `degrade_nodes_behind()` hold no matching
-`report()` line of their own, which is why one grep cannot enumerate the paths. Giving the dwell its
-own gate would change `core/`, not this ruling, and is out of scope for #1353. Every
-`core/core_engine.cpp:NNNN` in this section is a line number in that file **as it stands on this
-branch**; the function and case names are the stable anchors, and the two greps above re-derive the
-numbers after any edit that shifts them (they shifted by +7 once already in this PR's history, when
-#1331 landed on `main` and was merged in).
+current transitions and not a guarantee — and not by a test of `discovery` (by construction of that
+function and of its single call site). A gate of its own was declined (#1462).
 
-Each of those four gates tests the *state*, so "already reached `Discovered`" is the whole of the
-claim: it is not "the application has been told", and under §8a the two come apart.
-`mark_discovered()` discards the
-result of its `enqueue_lifecycle()`, so a `NodeDiscovered`/`NodeRediscovered` that the drop-newest
-ring refuses is counted in `dropped_deliveries()` and never re-offered, while the node stays
-`Discovered` — an application that lets the ring fill can therefore be handed `NodeSuspect` or
-`NodeOffline` for an id it has seen no presence event for (by construction from
-`core/core_engine.cpp:2909`, `:2921`, `:3061` and the gate at `:3721`; the precondition that the
-ring does refuse is demonstrated by `R-06: a standing node-id shortage is reported once per slot,
-and the presence events behind it are still delivered` in `tests/unit/test_core_discovery.cpp`,
-which asserts `dropped_deliveries() > 0u`). The loss is never
-silent — it is counted — but it is counted, not ordered. `reconcile_slot_map()`'s
-`NodeIdPoolExhausted` notice does draw the stronger "has been TOLD" distinction, setting its
-told-bit only when the enqueue succeeded; `mark_discovered()` carries no such bit. Closing that gap
-would change `core/`, not this ruling, and is out of scope for #1353.
+*(Amended 2026-12-27, #1461.)* The five paths meet in one place. `report_node_health()` is called by
+`restore_nodes_behind()`, `degrade_node()`, `note_module_outcome()` and `tick_node_liveness()` for a
+transition, and by `reoffer_node_health()` once per superframe for what is still owed (§8a). It is
+the only function that names the three kinds to an enqueue. That is true of the current contents of
+`core/`, not of the language; `grep -n "report_node_health(" core/core_engine.cpp` re-derives it.
+
+**The application is told of presence before health** *(Amended 2026-12-27, #1461: maintainer ruling
+2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on eight open design choices", item 6)*.
+The four gates test the *state*, and a node can be `Discovered` before the application has heard so:
+§8a's ring may refuse its `NodeDiscovered`/`NodeRediscovered`. Such an event is **owed**
+(`NodeRecord::presence_owed`). It is offered again once per superframe until it lands, ahead of any
+owed health report, and `report_node_health()` offers nothing for that node until it has. So while a
+module stays in its slot, no `NodeSuspect`, `NodeOffline` or `NodeRecovered` for it is enqueued ahead
+of its presence event: by construction of `report_node_health()`, given that it is the one function
+above, and because the ring is a FIFO. It is demonstrated by the `#1461: ...` cases in
+`tests/unit/test_core_lifecycle.cpp`. Held health reports are not lost; they follow in trunk §7's
+order, or are cancelled as §8a describes.
+
+- **Which presence kind.** The split follows what the application has been *told*: the first presence
+  event it receives for a node id is `NodeDiscovered`, and any later one is `NodeRediscovered`.
+  `NodeRecord::ever_discovered` is therefore set when the ring accepts the event, not when the node
+  reaches `Discovered`. The two differ only after a refusal.
+- **Departure.** An owed presence event goes with the module's record, because delivering it later
+  would announce a module that is no longer there. `NodeRemoved` is unchanged: it is reported whether
+  or not the application was told of the module, so it can still arrive for an id with no presence
+  event ahead of it.
+- **Not covered.** Only the three health kinds wait. A `ModuleEvent`, or any other kind that names the
+  node, can still be delivered ahead of an owed presence event.
 
 ## 8. Parameter request result (R-10)
 
@@ -569,6 +574,15 @@ stream alone, so a count here would name nothing the application could re-read. 
 docs/OPEN-QUESTIONS.md (2026-12-22) as a ruling a maintainer may overturn. Drop-newest, and its
 counting, are unchanged for every other kind, this backplane's own
 `BackplaneSuspect`/`BackplaneOffline` and a departing module's `NodeRemoved` included.
+
+*(Amended 2026-12-27, #1461: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on eight open design choices", item 6.)* **Owed presence events.** A `NodeDiscovered` or
+`NodeRediscovered` the lifecycle ring refuses is counted, as any other kind is, **and** is owed: it is
+offered again once per superframe until it lands or the module leaves its slot (§7). It is counted
+once, at the refusal. A re-offer is made only into a ring with room, so it never counts. This is
+`NodeIdPoolExhausted`'s rule rather than the health reports': an owed presence event can still be
+lost, when the module leaves first, and is then already counted. So for these two kinds a count means
+"refused", and the event may still arrive.
 
 ## 9. Superframe budget state (R-11)
 

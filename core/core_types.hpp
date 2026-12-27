@@ -284,12 +284,20 @@ struct NodeRecord {
     uint16_t desc_len = 0;
     uint16_t desc_crc = 0;                            // IdentifyResp::desc_crc, once known
     const DescriptorCacheEntry* descriptor = nullptr; // set once Discovered (hit or fresh read)
-    // Whether this node id has ever reached DiscoveryState::Discovered, for the
-    // NodeDiscovered / NodeRediscovered split (§7, contracts/core-cpp.md §Node-ID assignment).
-    // Deliberately NOT cleared when the slot frees: "has this node id ever been discovered
-    // before" is a question about the id's whole history, which is what makes a re-inserted
-    // module's second arrival a NodeRediscovered rather than a second NodeDiscovered.
+    // Whether the APPLICATION has ever been told of this node id, for the NodeDiscovered /
+    // NodeRediscovered split (§7, contracts/core-cpp.md §Node-ID assignment): set when the §8a ring
+    // ACCEPTS a presence event for it, so the first one the application receives is always
+    // NodeDiscovered, even after an earlier one was refused and its module left (#1461).
+    // Deliberately NOT cleared when the slot frees: it is a question about the id's whole history,
+    // which is what makes a re-inserted module's second arrival a NodeRediscovered rather than a
+    // second NodeDiscovered.
     bool ever_discovered = false;
+    // #1461 (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open
+    // design choices", item 6): this module reached Discovered and the §8a ring REFUSED its
+    // presence event. The event is re-offered every superframe until it lands, and the module's
+    // health reports wait for it (CoreEngine::report_node_health()). Reset with the record: a
+    // presence event delivered after its module left would announce a module that is not there.
+    bool presence_owed = false;
     // #1355 (maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the
     // f3-core backlog", item 12): which enrolment of this node id this record is. Advanced every
     // time the id is ASSIGNED to a slot, and kept across the record resets exactly as

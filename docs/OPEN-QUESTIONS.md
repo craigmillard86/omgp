@@ -10439,6 +10439,66 @@ stated under Context. **Supersedes:** none. **Related:** #1431, #1112,
 
 ---
 
+## 2026-12-27 — #1461: the owed presence event as built, and two sentences of `contracts/core-cpp.md` it leaves behind
+
+**Context:** item 6 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry rules
+that a module's health reports wait until its presence has been reported, and that a presence notice
+the delivery ring refuses is kept owed and offered again. Recommendation (a) of the 2026-12-19 "T043
+(#714), review round 1: liveness events for a node no presence event ever announced" entry said "a
+node already announced". What was built then tested whether the node had *reached* `Discovered`. It is
+read here as "the application has been told", which is what item 6 says.
+
+**What was built.** `CoreEngine::offer_presence()` records whether the ring took the event
+(`NodeRecord::presence_owed`). `reoffer_presence()` offers an owed one once per superframe, ahead of
+the owed health reports, and `report_node_health()` offers nothing for a node while its presence event
+is owed. The four `Discovered` gates are unchanged.
+
+Choices item 6 does not state:
+
+1. **A refused presence event is still counted, once.** The alternative is the health reports' rule,
+   which counts nothing. It was not taken because an owed presence event can be lost: if the module
+   leaves first, the event is dropped with its record. Not counting it would hide that loss. The cost
+   is that `dropped_lifecycle_deliveries()` can count a presence event that arrives later, as it
+   already can a `NodeIdPoolExhausted`. The §8a sentence "Drop-newest, and its counting, are
+   unchanged for every other kind" stays true.
+2. **`NodeRecord::ever_discovered` now means "the application has been told of this id".** It was
+   "this id has reached `Discovered`". Otherwise a module whose first presence event was refused, and
+   which left and came back, would be announced as `NodeRediscovered` to an application that had never
+   heard of it.
+3. **An owed presence event does not outlive the module's stay in its slot.** `NodeRemoved` is
+   untouched and still reported in every case. So an application can still receive a `NodeRemoved` for
+   an id it was not told of, as already ruled.
+
+**Question — may `specs/003-host-core-engine/contracts/core-cpp.md` be amended to match?** Agents do
+not edit `contracts/`. Two sentences are affected:
+
+- In the `reconcile_slot_map()` block, "depending on whether this node id has ever reached Discovered
+  before" is no longer exact (choice 2). **Recommended wording:** "depending on whether the
+  application has been told of this node id before (#1461)".
+- In the comment on the per-ring counters, nothing is false, but presence is not mentioned.
+  **Recommended addition**, after the sentence on health reports: "A refused presence event
+  (`NodeDiscovered`, `NodeRediscovered`) is counted once and is also owed: it is offered again until
+  it lands or its module leaves, and a re-offer is never counted (#1461)."
+
+**Not covered.** Only the three health kinds wait. A `ModuleEvent`, a `ChannelSwitch*` report or any
+other kind that names the node can still be delivered ahead of its owed presence event. The issue put
+those out of scope.
+
+**Claim labels (CLAUDE.md rule 11).** That no health report for a module is enqueued ahead of its
+presence event is **by construction** of `report_node_health()`, given that it is the only function
+that enqueues those three kinds, which is true of the current contents of `core/` and not a
+guarantee. That order, the single count, the kind delivered and the re-offer at both ends of the
+module address range are each **demonstrated by** a `#1461: ...` case in
+`tests/unit/test_core_lifecycle.cpp`. `tests/scenarios/f3-presence-report-owed.yaml` is lint-only until
+F4's runner exists and demonstrates nothing yet.
+
+**Ruling:** PENDING — human, on the two wordings and on choices 1 to 3. The behaviour item 6 rules is
+built meanwhile. **Amends:** none by itself; the `data-model.md` §3, §7 and §8a and `research.md` R-04
+amendments ride with this entry's PR. **Supersedes:** none. **Related:** #1461, #1066, #1061, #1353,
+#1348, #1451, spec US5 AS1/AS4, FR-017, FR-021, FR-022.
+
+---
+
 ## 2026-12-27 — #1367: what bounds a node that sends only messages that are not answers
 
 **Context.** `docs/protocol-l3.md` §3.1 (amended 2026-12-22, ruling item 11) says that a message with

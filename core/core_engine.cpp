@@ -351,6 +351,9 @@ void CoreEngine::open_superframe(uint64_t now_us) {
     // module that has stopped answering is issued no further request once its discovery and demand
     // work are done, so no outcome of its own could ever notice that its dwell had run out.
     tick_node_liveness(now_us);
+    // #1461: an owed presence event first, because its module's owed health reports wait for it and
+    // then follow in this same superframe if the ring has room for them too.
+    reoffer_presence();
     // #1066: any NodeSuspect/NodeOffline/NodeRecovered the full §8a ring refused is re-offered
     // here, once per superframe, after the tick — a transition the tick has just latched was
     // already offered by the tick itself, and is re-offered only if that offer was refused.
@@ -3621,14 +3624,35 @@ void CoreEngine::mark_discovered(NodeRecord& node, uint8_t node_id,
         0; // FR-026: a (re)discovered node starts its run of "more" answers afresh
     // data-model.md §7 / spec FR-017: presence is reported on reaching Discovered ("fully
     // identified and described"), never on the slot merely being occupied — and this and
-    // reconcile_slot_map()'s NodeRemoved are the only two emission points for it.
+    // reconcile_slot_map()'s NodeRemoved are the only two transitions that report it.
+    offer_presence(node, node_id);
+}
+
+void CoreEngine::offer_presence(NodeRecord& node, uint8_t node_id) {
     LifecycleEvent lifecycle{};
     lifecycle.kind =
         node.ever_discovered ? LifecycleKind::NodeRediscovered : LifecycleKind::NodeDiscovered;
     lifecycle.node_id = node_id;
     lifecycle.slot = node.slot;
-    node.ever_discovered = true;
-    (void)enqueue_lifecycle(lifecycle);
+    // Both fields record what the application has been TOLD, so both follow the ring's answer, as
+    // set_exhaustion_reported() does for R-06's notice (#1461).
+    const bool told = enqueue_lifecycle(lifecycle);
+    node.presence_owed = !told;
+    if (told) {
+        node.ever_discovered = true;
+    }
+}
+
+void CoreEngine::reoffer_presence() {
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        NodeRecord& node = nodes_[node_index(id)];
+        // Only into a ring with room, asked before each event: the refusal was counted when it
+        // happened (offer_presence() from mark_discovered()), and a re-offer is not a second loss
+        // (data-model.md §8a). Both presence kinds are reserved, so either names the same limit.
+        if (node.presence_owed && lifecycle_admissible(LifecycleKind::NodeDiscovered)) {
+            offer_presence(node, id);
+        }
+    }
 }
 
 void CoreEngine::release_descriptor(NodeRecord& node) {
@@ -4671,6 +4695,12 @@ bool CoreEngine::offer_node_health(const LifecycleEvent& ev) {
 }
 
 void CoreEngine::report_node_health(NodeRecord& node, uint8_t node_id) {
+    // #1461 (ruling 2026-12-26, item 6): nothing about this module's health before the application
+    // has been told of the module (US5 AS1). A hold and not a loss: the latches keep the state, so
+    // reoffer_node_health() offers whatever is still true once the presence event has landed.
+    if (node.presence_owed) {
+        return;
+    }
     LifecycleEvent ev{};
     ev.node_id = node_id;
     // NodeRecovered first: an episode the application was TOLD of has closed — the module is not
