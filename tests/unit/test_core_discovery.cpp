@@ -3762,3 +3762,202 @@ TEST_CASE("#1356: scope boundary — a READ_DESC answer naming the backplane, no
     Bk::complete_request(engine, chunk.ev, 20);
     CHECK(e->received == 40u);
 }
+
+// =================================================================================================
+// #1367: protocol-l3 §3.1's response/error-flag rules at the three discovery handlers. "A message
+// with bit1 set and bit0 clear is not a response and is not read as an answer", and one carrying
+// the request's own opcode with bit1 set is malformed: its payload is not interpreted. Each refused
+// shape is the control's own bytes with only the flags byte changed.
+// =================================================================================================
+
+namespace {
+
+constexpr uint8_t kFlagsBoth = static_cast<uint8_t>(omgp::FLAG_response | omgp::FLAG_error);
+// The first three have bit0 clear; the last two are bit0 AND bit1 on the request's own opcode.
+constexpr uint8_t kRefusedFlags[] = {0x00u, omgp::FLAG_error, 0xFEu, kFlagsBoth, 0xFFu};
+// An ordinary answer, without and with the reserved bits a receiver ignores (protocol-l3 §3).
+constexpr uint8_t kOrdinaryFlags[] = {omgp::FLAG_response, 0xFDu};
+
+// The flags byte is the header's fourth (protocol-l3 §3). Written over the encoded message because
+// encode_header() refuses to emit a reserved bit.
+void set_flags(ForgedAnswer& a, uint8_t flags) {
+    a.message[3] = flags;
+    omgp::l3::Header h{};
+    omgp::l3::Bytes body{};
+    REQUIRE(omgp::l3::decode_message(a.ev.response.payload, a.ev.response.len, h, body) ==
+            omgp::l3::Status::Ok);
+    REQUIRE(h.flags == flags); // the premise: the message DECODES
+}
+
+// Every conforming answer that carries no payload these handlers read. Each keeps the outcome it
+// had before #1367.
+struct ConformingAnswer {
+    const char* what;
+    uint8_t opcode;
+    uint8_t flags;
+    std::vector<uint8_t> payload;
+};
+std::vector<ConformingAnswer> conforming_answers() {
+    uint8_t unallocated = 0;
+    for (unsigned c = 0xFFu; c > 0u && unallocated == 0u; --c) {
+        bool known = false;
+        for (const uint8_t k : omgp::ERROR_CODES) {
+            known = known || k == static_cast<uint8_t>(c);
+        }
+        unallocated = known ? uint8_t{0} : static_cast<uint8_t>(c);
+    }
+    REQUIRE(unallocated != 0u);
+    return {
+        {"an ERROR with bit0 only", omgp::OP_ERROR, omgp::FLAG_response, {omgp::ERR_BUSY}},
+        {"an ERROR with bit0 and bit1", omgp::OP_ERROR, kFlagsBoth, {omgp::ERR_BUSY}},
+        {"an unknown opcode with bit0", 0xFEu, omgp::FLAG_response, {0x01u, 0x01u}},
+        {"an ERROR with an unallocated code", omgp::OP_ERROR, kFlagsBoth, {unallocated}},
+        {"an ERROR with an over-long detail", omgp::OP_ERROR, kFlagsBoth,
+         std::vector<uint8_t>(omgp::LIMIT_error_detail_max + 2u, omgp::ERR_INTERNAL)},
+    };
+}
+
+} // namespace
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a BP_SLOT_MAP answer that is not a response, "
+          "or carries the error flag, reconciles nothing — no slot assigned, none released") {
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    // Slot 0 is occupied when the answer arrives, which says either "slot 1 too" (would assign) or
+    // "nothing" (would release).
+    for (const uint8_t claimed : {uint8_t{0b11u}, uint8_t{0b00u}}) {
+        auto in_use_after = [&](uint8_t flags, const ConformingAnswer* other) {
+            Rig rig;
+            CoreEngine& engine = rig.engine();
+            const uint8_t before[1] = {0b01u};
+            omgp::l3::BpSlotMapResp map{};
+            map.slot_count = 2;
+            map.occupied.data = before;
+            map.occupied.len = 1;
+            map.changed = map.occupied;
+            engine.reconcile_slot_map(bp, map, 0);
+            REQUIRE(rig.in_use_count() == 1u);
+
+            ForgedAnswer answer;
+            if (other != nullptr) {
+                answer.set(other->opcode, bp, other->payload.data(), other->payload.size());
+            } else {
+                map.occupied.data = &claimed;
+                map.changed.data = &claimed;
+                uint8_t payload[omgp::LIMIT_max_l3_payload];
+                size_t len = 0;
+                REQUIRE(omgp::l3::encode_bp_slot_map_resp(map, payload, sizeof payload, len) ==
+                        omgp::l3::Status::Ok);
+                answer.set(omgp::OP_BP_SLOT_MAP, bp, payload, len);
+            }
+            set_flags(answer, flags);
+            Bk::set_tx(engine, 2, bp, bp, 0, 0);
+            Bk::complete_request(engine, answer.ev, 10);
+            return rig.in_use_count();
+        };
+        CAPTURE(static_cast<unsigned>(claimed));
+        for (const uint8_t flags : kRefusedFlags) {
+            INFO("flags " << static_cast<unsigned>(flags));
+            CHECK(in_use_after(flags, nullptr) == 1u);
+        }
+        for (const uint8_t flags : kOrdinaryFlags) {
+            INFO("CONTROL: flags " << static_cast<unsigned>(flags));
+            CHECK(in_use_after(flags, nullptr) == (claimed == 0u ? 0u : 2u));
+        }
+        for (const ConformingAnswer& c : conforming_answers()) {
+            INFO("CONTROL: " << c.what);
+            CHECK(in_use_after(c.flags, &c) == 1u);
+        }
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): an IDENTIFY answer that is not a response, or "
+          "carries the error flag, teaches the node nothing and it stays Identifying") {
+    const uint8_t id = omgp::ADDR_module_min;
+    auto check = [&](uint8_t flags, const ConformingAnswer* other, bool taught) {
+        Rig rig;
+        CoreEngine& engine = rig.engine();
+        Bk::put_reading(engine, id, 0, 0, 0);
+        NodeRecord& n = Bk::node(engine, id);
+        n.discovery = DiscoveryState::Identifying;
+        ForgedAnswer answer;
+        if (other != nullptr) {
+            answer.set(other->opcode, id, other->payload.data(), other->payload.size());
+        } else {
+            answer.set_identify(id, 0x03, 100, 0xBBBB);
+        }
+        set_flags(answer, flags);
+        Bk::set_tx(engine, 4, omgp::ADDR_backplane_min, id, 0, 0);
+        Bk::complete_request(engine, answer.ev, 10);
+        CHECK(n.discovery ==
+              (taught ? DiscoveryState::ReadingDescriptor : DiscoveryState::Identifying));
+        CHECK(n.module_type == (taught ? 0x03u : 0u));
+        CHECK(n.desc_len == (taught ? 100u : 0u));
+        CHECK(n.desc_crc == (taught ? 0xBBBBu : 0u));
+        CHECK(n.attach_crc_known == taught);
+        CHECK((Bk::find(engine, 0x03, 100, 0xBBBB) != nullptr) == taught);
+        CHECK(Bk::desc_queue_size(engine) == (taught ? 1u : 0u));
+    };
+    for (const uint8_t flags : kRefusedFlags) {
+        INFO("flags " << static_cast<unsigned>(flags));
+        check(flags, nullptr, false);
+    }
+    for (const uint8_t flags : kOrdinaryFlags) {
+        INFO("CONTROL: flags " << static_cast<unsigned>(flags));
+        check(flags, nullptr, true);
+    }
+    for (const ConformingAnswer& c : conforming_answers()) {
+        INFO("CONTROL: " << c.what);
+        check(c.flags, &c, false);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a READ_DESC answer that is not a response, or "
+          "carries the error flag, adds no descriptor byte and is asked for again") {
+    // The disposition of an ERROR answer (trunk §8): the same offset is asked for again, and the
+    // node's one attempt of this superframe is spent. The §4 read budget is charged when a request
+    // is ISSUED, so the answer moves it in neither direction.
+    const uint8_t id = omgp::ADDR_module_min;
+    const Descriptor desc = make_descriptor(0x11, 0x22, 0x33, 0x09, 100);
+    REQUIRE(desc.bytes[8] != 0u); // or "no byte written" could not be told from "written"
+    auto check = [&](uint8_t flags, const ConformingAnswer* other, bool accepted) {
+        Rig rig;
+        CoreEngine& engine = rig.engine();
+        DescriptorCacheEntry& entry = start_read(engine, id, desc, 0x09);
+        entry.received = 8;
+        NodeRecord& n = Bk::node(engine, id);
+        n.desc_requests = 5;
+        Bk::superframe(engine) = 23;
+        ForgedAnswer answer;
+        if (other != nullptr) {
+            answer.set(other->opcode, id, other->payload.data(), other->payload.size());
+        } else {
+            answer.set_chunk(id, 8, desc.bytes.data() + 8, 16);
+        }
+        set_flags(answer, flags);
+        Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, id, 8, 0);
+        Bk::complete_request(engine, answer.ev, 10);
+        CHECK(entry.received == (accepted ? 24u : 8u));
+        CHECK(entry.blob[8] == (accepted ? desc.bytes[8] : 0u));
+        CHECK(n.desc_requests == 5u);
+        CHECK(n.discovery == DiscoveryState::ReadingDescriptor);
+        CHECK(n.desc_stalled_superframe == (accepted ? 0u : 23u));
+        uint8_t qid = 0;
+        uint16_t qoff = 0;
+        REQUIRE(next_queued(engine, qid, qoff));
+        CHECK(qid == id);
+        CHECK(qoff == (accepted ? 24u : 8u));
+        CHECK_FALSE(next_queued(engine, qid, qoff));
+    };
+    for (const uint8_t flags : kRefusedFlags) {
+        INFO("flags " << static_cast<unsigned>(flags));
+        check(flags, nullptr, false);
+    }
+    for (const uint8_t flags : kOrdinaryFlags) {
+        INFO("CONTROL: flags " << static_cast<unsigned>(flags));
+        check(flags, nullptr, true);
+    }
+    for (const ConformingAnswer& c : conforming_answers()) {
+        INFO("CONTROL: " << c.what);
+        check(c.flags, &c, false);
+    }
+}

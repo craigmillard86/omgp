@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 using omgp::core::CoreCallbacks;
@@ -88,13 +89,14 @@ struct CoreEngineTestSeam {
     // `msg` as its answer (or as a link failure when msg == nullptr) — the exact state
     // begin_request() leaves and the exact call link::Master's terminal event makes. Lets a case
     // count busy answers one by one instead of through the scheduler's cadence.
-    enum class Kind { StatusPoll, SlotMap, EventDrain };
+    enum class Kind { StatusPoll, SlotMap, EventDrain, SelectChannel };
     static void transact(CoreEngine& engine, Kind kind, uint8_t addr, uint8_t node, uint8_t opcode,
                          const uint8_t* req, uint8_t req_len, const uint8_t* msg, size_t msg_len,
                          uint64_t now_us) {
-        engine.tx_kind_ = kind == Kind::StatusPoll ? CoreEngine::TxKind::StatusPoll
-                          : kind == Kind::SlotMap  ? CoreEngine::TxKind::SlotMap
-                                                   : CoreEngine::TxKind::EventDrain;
+        engine.tx_kind_ = kind == Kind::StatusPoll      ? CoreEngine::TxKind::StatusPoll
+                          : kind == Kind::SlotMap       ? CoreEngine::TxKind::SlotMap
+                          : kind == Kind::SelectChannel ? CoreEngine::TxKind::SelectChannel
+                                                        : CoreEngine::TxKind::EventDrain;
         engine.tx_addr_ = addr;
         engine.tx_node_ = node;
         engine.tx_issued_us_ = now_us;
@@ -112,6 +114,31 @@ struct CoreEngineTestSeam {
             ev.response.len = static_cast<uint8_t>(msg_len);
         }
         engine.complete_request(ev, now_us);
+    }
+    // #1367: account_busy()'s VERDICT on one answer to a request `opcode` of `addr`'s own, read
+    // rather than inferred from the end state. An enumerator not named here is "another verdict",
+    // so a case can say which verdicts an answer must NOT get.
+    static const char* verdict(CoreEngine& engine, uint8_t addr, uint8_t opcode, const uint8_t* msg,
+                               size_t msg_len, uint64_t now_us) {
+        engine.tx_addr_ = addr;
+        engine.tx_node_ = addr;
+        engine.note_request_signature(opcode, nullptr, 0);
+        omgp::link::FrameFields f{};
+        f.src = addr;
+        f.dst = omgp::ADDR_host;
+        f.response = true;
+        f.payload = msg;
+        f.len = static_cast<uint8_t>(msg_len);
+        switch (engine.account_busy(f, now_us)) {
+        case CoreEngine::BusyVerdict::NotBusy:
+            return "NotBusy";
+        case CoreEngine::BusyVerdict::Undecodable:
+            return "Undecodable";
+        case CoreEngine::BusyVerdict::UndecodableRun:
+            return "UndecodableRun";
+        default:
+            return "another verdict";
+        }
     }
     static uint32_t superframe(CoreEngine& engine) {
         return engine.superframe_;
@@ -280,6 +307,15 @@ class GarblingWire final : public omgp::link::ByteWire {
     void garble(uint8_t addr) {
         addr_ = addr;
     }
+    // #1367: from here on `addr` answers ERR_BUSY to everything, except that every `every`-th
+    // answer is an ERROR whose flags say error but not response (protocol-l3 §3.1).
+    void busy_with_non_responses(uint8_t addr, uint32_t every) {
+        addr_ = addr;
+        every_ = every;
+    }
+    size_t non_responses() const {
+        return non_responses_;
+    }
     // Requests answered unreadably: to the trunk address itself, and to a module behind it.
     size_t own_garbled() const {
         return own_;
@@ -330,10 +366,18 @@ class GarblingWire final : public omgp::link::ByteWire {
         ++(h.node_id == addr_ ? own_ : bridged_);
         h.opcode = omgp::OP_ERROR;
         h.flags = static_cast<uint8_t>(omgp::FLAG_response | omgp::FLAG_error);
-        h.payload_len = 0;
+        h.payload_len = every_ == 0u ? 0u : 1u;
+        const bool non_response = every_ != 0u && ++answered_ % every_ == 0u;
+        if (non_response) {
+            ++non_responses_;
+            h.flags = omgp::FLAG_error;
+        }
         uint8_t msg[omgp::LIMIT_max_l3_message];
         size_t msg_len = 0;
         REQUIRE(omgp::l3::encode_header(h, msg, sizeof msg, msg_len) == omgp::l3::Status::Ok);
+        if (every_ != 0u) {
+            msg[msg_len++] = non_response ? omgp::ERR_INTERNAL : omgp::ERR_BUSY;
+        }
         omgp::link::FrameFields f{};
         f.dst = req.src;
         f.src = req.dst;
@@ -350,6 +394,8 @@ class GarblingWire final : public omgp::link::ByteWire {
     FakeClock& clock_;
     uint8_t addr_ = omgp::ADDR_host; // ADDR_host: nobody
     size_t own_ = 0, bridged_ = 0;
+    uint32_t every_ = 0, answered_ = 0; // #1367; every_ == 0: garble() is in force
+    size_t non_responses_ = 0;
     uint8_t buf_[omgp::link::kMaxWire] = {};
     size_t len_ = 0, pos_ = 0;
     uint64_t t0_ = 0;
@@ -1750,6 +1796,380 @@ TEST_CASE("#1240 (trunk §7, amended 2026-12-22): through the real scheduler and
         CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp2) == 0u);
         CHECK(rig.recorder().count(LifecycleKind::BusFault) == 0u);
     }
+}
+
+// =================================================================================================
+// A message that decodes but is not an ANSWER (#1367)
+//
+// protocol-l3 §3.1 "Response and error flags" (amended 2026-12-22, ruling item 11): "a message with
+// bit1 set and bit0 clear is not a response and is not read as an answer", and "a response that
+// carries the request's own opcode with bit1 set is malformed". Neither is a "valid response", on
+// which trunk §7 keys every recovery, so neither resets the busy budget nor scores the node.
+// Until #1367 any decodable message did both.
+//
+// Every shape below is paired with its CONTROL: the identical bytes with the flags a conforming
+// answer carries, which must keep the outcome they always had. Without it a case here would be
+// evidence about the frame's shape and not about its flags.
+// =================================================================================================
+
+namespace {
+constexpr uint8_t kRsp = omgp::FLAG_response;
+constexpr uint8_t kErr = omgp::FLAG_error;
+constexpr uint8_t kBoth = static_cast<uint8_t>(kRsp | kErr);
+
+// `m` with its L3 flags byte replaced. Written over the encoded bytes (protocol-l3 §3: opcode,
+// node_id, seq, flags, payload_len) because encode_header() refuses to emit a reserved bit.
+Msg with_flags(Msg m, uint8_t flags) {
+    m.bytes[3] = flags;
+    omgp::l3::Header h{};
+    omgp::l3::Bytes body{};
+    REQUIRE(omgp::l3::decode_message(m.bytes, m.len, h, body) == omgp::l3::Status::Ok);
+    REQUIRE(h.flags == flags); // the premise of every case below: it DECODES
+    return m;
+}
+
+struct NonAnswer {
+    const char* what;
+    Msg msg;     // not an answer
+    Msg control; // the same bytes, conforming flags
+};
+// To a GET_STATUS from `node`.
+std::vector<NonAnswer> non_answers(uint8_t node) {
+    const Msg error = internal_error_from(node);
+    const Msg status = status_from(node);
+    const Msg unknown = response(node, 0xFEu, nullptr, 0);
+    return {
+        {"an ERROR with bit1 only", with_flags(error, kErr), with_flags(error, kBoth)},
+        {"an ERROR with neither bit", with_flags(error, 0u), error},
+        {"an ERROR with every bit but bit0", with_flags(error, 0xFEu), with_flags(error, 0xFFu)},
+        {"a status block with bit1 only", with_flags(status, kErr), status},
+        {"a status block with neither bit", with_flags(status, 0u), status},
+        {"a status block with every bit but bit0", with_flags(status, 0xFEu),
+         with_flags(status, 0xFDu)},
+        {"an unknown opcode with bit1 only", with_flags(unknown, kErr), unknown},
+        {"MALFORMED: the request's own opcode with bit0 and bit1", with_flags(status, kBoth),
+         status},
+        {"MALFORMED: that with every reserved bit too", with_flags(status, 0xFFu),
+         with_flags(status, 0xFDu)},
+    };
+}
+
+bool same_busy_state(const omgp::core::BusyState& a, const omgp::core::BusyState& b) {
+    for (size_t i = 0; i < omgp::core::kBusyRequestSlots; ++i) {
+        const omgp::core::BusyRequestCount& x = a.requests[i];
+        const omgp::core::BusyRequestCount& y = b.requests[i];
+        if (x.used != y.used || x.opcode != y.opcode || x.payload_len != y.payload_len ||
+            x.payload_crc != y.payload_crc || x.count != y.count) {
+            return false;
+        }
+    }
+    return a.backoff == b.backoff && a.exhausted == b.exhausted && a.interval_us == b.interval_us &&
+           a.until_us == b.until_us && a.undecodable_run == b.undecodable_run;
+}
+} // namespace
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an answer resets no "
+          "busy count, ends no back-off, clears no exhaustion and reports no "
+          "NodeBusyBackoffCleared") {
+    for (const NonAnswer& n : non_answers(kBp)) {
+        CAPTURE(n.what);
+        for (const uint32_t busies : {kBudget - 1u, kBudget, kBudget + 2u}) {
+            CAPTURE(busies);
+            BusyRig b;
+            uint64_t t = b.t0;
+            for (uint32_t i = 0; i < busies; ++i) {
+                poll(b.rig, busy_from(kBp), t++);
+            }
+            const omgp::core::BusyState before = bp_busy(b.rig);
+            REQUIRE(before.backoff == (busies >= kBudget));
+            poll(b.rig, n.msg, t++);
+            CHECK(same_busy_state(bp_busy(b.rig), before));
+            CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 0u);
+
+            poll(b.rig, n.control, t++);
+            CHECK(same_busy_state(bp_busy(b.rig), omgp::core::BusyState{}));
+            CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) ==
+                  (busies >= kBudget ? 1u : 0u));
+        }
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): an ERR_BUSY without the response flag is not "
+          "a busy answer — it is not counted and does not lengthen the back-off") {
+    for (const uint8_t flags : {uint8_t{0u}, kErr, uint8_t{0xFEu}}) {
+        CAPTURE(static_cast<unsigned>(flags));
+        BusyRig b;
+        const Msg busy = busy_from(kBp);
+        uint64_t t = b.t0;
+        for (uint32_t i = 0; i + 1u < kBudget; ++i) {
+            poll(b.rig, busy, t++);
+        }
+        poll(b.rig, with_flags(busy, flags), t++);
+        CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+        CHECK_FALSE(bp_busy(b.rig).backoff);
+        // CONTROL: with both bits, the encoding tests/vectors/msg_error_resp_busy.json pins, it is
+        // the budget-th.
+        poll(b.rig, with_flags(busy, kBoth), t++);
+        CHECK(bp_busy(b.rig).backoff);
+        CHECK(bp_busy(b.rig).interval_us == kBaseUs);
+        poll(b.rig, with_flags(busy, flags), t++);
+        CHECK(bp_busy(b.rig).interval_us == kBaseUs);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): budget-1 busies and one ERROR without the "
+          "response flag, repeated, still reach SUSPECT at the third exhaustion and OFFLINE after "
+          "the dwell") {
+    BusyRig b;
+    const Msg busy = busy_from(kBp);
+    const Msg not_a_response = with_flags(internal_error_from(kBp), kErr);
+    uint64_t t = b.t0;
+    uint32_t busies = 0;
+    uint64_t suspect_at = 0;
+    while (suspect_at == 0u && busies < 10u * kBudget) {
+        for (uint32_t i = 0; i + 1u < kBudget && suspect_at == 0u; ++i) {
+            poll(b.rig, busy, t++);
+            ++busies;
+            if (bp_health(b.rig) == omgp::link::HealthState::SUSPECT) {
+                suspect_at = t - 1u;
+            }
+        }
+        if (suspect_at == 0u) {
+            poll(b.rig, not_a_response, t++);
+        }
+    }
+    REQUIRE(suspect_at != 0u);
+    CHECK(busies == omgp::TRUNK_suspect_after_failures * kBudget); // the THIRD exhaustion
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoff) == 1u);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 0u);
+    poll(b.rig, not_a_response, t++);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    Bk::health(b.rig.engine()).tick(suspect_at + kOfflineAfterUs - 1u);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    Bk::health(b.rig.engine()).tick(suspect_at + kOfflineAfterUs);
+    CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an answer is no valid "
+          "response — it recovers neither a SUSPECT nor an OFFLINE node and enrols nobody") {
+    const uint8_t stranger = static_cast<uint8_t>(kBp + 1u);
+    const std::vector<NonAnswer> from_bp = non_answers(kBp);
+    const std::vector<NonAnswer> from_stranger = non_answers(stranger);
+    for (size_t i = 0; i < from_bp.size(); ++i) {
+        const NonAnswer& n = from_bp[i];
+        CAPTURE(n.what);
+        for (const bool offline : {false, true}) {
+            CAPTURE(offline);
+            BusyRig b;
+            uint64_t t = b.t0;
+            for (uint32_t k = 0; k < kRun; ++k) {
+                poll_times_out(b.rig, t++);
+            }
+            if (offline) {
+                t += kOfflineAfterUs;
+                Bk::health(b.rig.engine()).tick(t);
+            }
+            const omgp::link::HealthState down = bp_health(b.rig);
+            REQUIRE(down == (offline ? omgp::link::HealthState::OFFLINE
+                                     : omgp::link::HealthState::SUSPECT));
+            poll(b.rig, n.msg, t++);
+            CHECK(bp_health(b.rig) == down);
+            poll(b.rig, n.control, t++);
+            CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+        }
+        BusyRig b;
+        auto ask_stranger = [&](const Msg& m, uint64_t at) {
+            Bk::transact(b.rig.engine(), Kind::StatusPoll, stranger, stranger, omgp::OP_GET_STATUS,
+                         nullptr, 0, m.bytes, m.len, at);
+        };
+        ask_stranger(from_stranger[i].msg, b.t0);
+        CHECK(Bk::health(b.rig.engine()).state(stranger) == omgp::link::HealthState::UNENROLLED);
+        ask_stranger(from_stranger[i].control, b.t0 + 1u);
+        CHECK(Bk::health(b.rig.engine()).state(stranger) == omgp::link::HealthState::ENROLLED);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an answer charges the "
+          "health tracker neither way — no failure of its own, and none it wipes") {
+    for (const NonAnswer& n : non_answers(kBp)) {
+        CAPTURE(n.what);
+        for (uint32_t held = 0; held < kRun; ++held) {
+            CAPTURE(held);
+            BusyRig b;
+            uint64_t t = b.t0;
+            for (uint32_t i = 0; i < held; ++i) {
+                poll_times_out(b.rig, t++);
+            }
+            for (uint32_t i = 0; i < kAnswersToSuspect; ++i) {
+                poll(b.rig, n.msg, t++);
+            }
+            CHECK(failures_held(b.rig, t) == held);
+        }
+        BusyRig b; // CONTROL: the conforming twin does wipe them
+        uint64_t t = b.t0;
+        poll_times_out(b.rig, t++);
+        poll(b.rig, n.control, t++);
+        CHECK(failures_held(b.rig, t) == 0u);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): one BRIDGED for a module credits the "
+          "backplane with nothing and leaves the module's own busy budget alone") {
+    const uint8_t none = 0;
+    const uint8_t module = omgp::ADDR_module_min; // checked against each rig below
+    // The request is a GET_EVENT, so that opcode is the malformed shape's.
+    omgp::l3::GetEventResp empty{};
+    empty.event_type = omgp::EVT_NONE;
+    uint8_t p[omgp::LIMIT_max_l3_payload];
+    size_t p_len = 0;
+    REQUIRE(omgp::l3::encode_get_event_resp(empty, p, sizeof p, p_len) == omgp::l3::Status::Ok);
+    const Msg event = response(module, omgp::OP_GET_EVENT, p, p_len);
+    const Msg error = internal_error_from(module);
+    const NonAnswer shapes[] = {
+        {"an ERROR with bit1 only", with_flags(error, kErr), error},
+        {"an event with neither bit", with_flags(event, 0u), event},
+        {"MALFORMED: an event with bit0 and bit1", with_flags(event, kBoth), event},
+    };
+    for (const NonAnswer& n : shapes) {
+        CAPTURE(n.what);
+        for (const bool conforming : {false, true}) { // `true` is the control
+            CAPTURE(conforming);
+            BusyRig b;
+            REQUIRE(b.module == module);
+            const Msg busy = busy_from(module);
+            uint64_t t = b.t0;
+            for (uint32_t i = 0; i < kBudget; ++i) {
+                Bk::transact(b.rig.engine(), Kind::EventDrain, kBp, module, omgp::OP_GET_EVENT,
+                             &none, 0, busy.bytes, busy.len, t++);
+            }
+            REQUIRE(Bk::node(b.rig.engine(), module).busy.backoff);
+            poll_times_out(b.rig, t++);
+            bridged(b.rig, module, conforming ? n.control : n.msg, t++);
+            CHECK(Bk::node(b.rig.engine(), module).busy.backoff == !conforming);
+            CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == (conforming ? 1u : 0u));
+            CHECK(failures_held(b.rig, t) == (conforming ? 0u : 1u));
+        }
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): its verdict is neither trunk §7's undecodable "
+          "one nor a valid answer's, and it neither advances nor restarts an undecodable run") {
+    for (const NonAnswer& n : non_answers(kBp)) {
+        CAPTURE(n.what);
+        BusyRig b;
+        uint64_t t = b.t0;
+        // Enough of them to have completed a run had they been counted in one.
+        for (uint32_t i = 0; i < kRun; ++i) {
+            const std::string v =
+                Bk::verdict(b.rig.engine(), kBp, omgp::OP_GET_STATUS, n.msg.bytes, n.msg.len, t++);
+            CHECK(v != "Undecodable");
+            CHECK(v != "UndecodableRun");
+            CHECK(v != "NotBusy");
+            CHECK(bp_busy(b.rig).undecodable_run == 0u);
+        }
+        // §7: "with no readable answer between them". This is no answer, so it does not end a run.
+        for (uint32_t i = 0; i + 1u < kRun; ++i) {
+            poll(b.rig, undecodable_from(kBp), t++);
+        }
+        poll(b.rig, n.msg, t++);
+        CHECK(bp_busy(b.rig).undecodable_run == kRun - 1u);
+        poll(b.rig, n.control, t++);
+        CHECK(bp_busy(b.rig).undecodable_run == 0u);
+        CHECK(std::string(Bk::verdict(b.rig.engine(), kBp, omgp::OP_GET_STATUS, n.control.bytes,
+                                      n.control.len, t++)) == "NotBusy");
+    }
+}
+
+TEST_CASE("#1367 CONTROL (trunk §7, #1240): an OP_ERROR with no body stays UNDECODABLE whatever "
+          "its flags say — the flag rule takes nothing out of that class") {
+    // Otherwise clearing one bit would take a node that answers nothing but unreadable frames back
+    // out of §7's bound.
+    for (const uint8_t flags : {uint8_t{0u}, kErr, kRsp, kBoth}) {
+        CAPTURE(static_cast<unsigned>(flags));
+        BusyRig b;
+        const Msg m = with_flags(undecodable_from(kBp), flags);
+        uint64_t t = b.t0;
+        for (uint32_t i = 0; i + 1u < kAnswersToSuspect; ++i) {
+            poll(b.rig, m, t++);
+        }
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+        poll(b.rig, m, t++);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+    }
+}
+
+TEST_CASE("#1367 CONTROL (protocol-l3 §3.1/§3): every CONFORMING answer still resets the budget, "
+          "ends the back-off and recovers a SUSPECT node, reserved flag bits or none") {
+    const Msg error = internal_error_from(kBp);
+    const Msg future = future_error_code_from(kBp);
+    const uint8_t long_detail[1u + omgp::LIMIT_error_detail_max + 1u] = {omgp::ERR_INTERNAL};
+    const Msg fat = response(kBp, omgp::OP_ERROR, long_detail, sizeof long_detail);
+    struct Row {
+        const char* what;
+        Kind kind;
+        uint8_t request;
+        Msg msg;
+    };
+    const Row rows[] = {
+        {"an empty acceptance payload with bit0", Kind::SelectChannel, omgp::OP_SELECT_CHANNEL,
+         response(kBp, omgp::OP_SELECT_CHANNEL, nullptr, 0)},
+        {"an ERROR with bit0 only", Kind::StatusPoll, omgp::OP_GET_STATUS, error},
+        {"an ERROR with bit0 and bit1", Kind::StatusPoll, omgp::OP_GET_STATUS,
+         with_flags(error, kBoth)},
+        {"an unknown opcode with bit0", Kind::StatusPoll, omgp::OP_GET_STATUS,
+         response(kBp, 0xFEu, nullptr, 0)},
+        {"an ERROR with an unallocated code", Kind::StatusPoll, omgp::OP_GET_STATUS,
+         with_flags(future, kBoth)},
+        {"an ERROR with an over-long detail", Kind::StatusPoll, omgp::OP_GET_STATUS,
+         with_flags(fat, kBoth)},
+        {"a status block with bit0 and every reserved bit", Kind::StatusPoll, omgp::OP_GET_STATUS,
+         with_flags(status_from(kBp), 0xFDu)},
+    };
+    for (const Row& r : rows) {
+        CAPTURE(r.what);
+        BusyRig b;
+        auto ask = [&](uint64_t at) {
+            Bk::transact(b.rig.engine(), r.kind, kBp, kBp, r.request, nullptr, 0, r.msg.bytes,
+                         r.msg.len, at);
+        };
+        uint64_t t = b.t0;
+        for (uint32_t i = 0; i < kBudget; ++i) {
+            poll(b.rig, busy_from(kBp), t++);
+        }
+        REQUIRE(bp_busy(b.rig).backoff);
+        ask(t++);
+        CHECK(same_busy_state(bp_busy(b.rig), omgp::core::BusyState{}));
+        CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 1u);
+        for (uint32_t i = 0; i < kRun; ++i) {
+            poll_times_out(b.rig, t++);
+        }
+        REQUIRE(bp_health(b.rig) == omgp::link::HealthState::SUSPECT);
+        ask(t++);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): through the real scheduler and link::Master, "
+          "a backplane slipping an ERROR without the response flag between its busies is backed "
+          "off once and stays backed off") {
+    Rig rig;
+    const uint8_t bp1 = omgp::ADDR_backplane_min;
+    const uint8_t bp2 = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    rig.bring_up(bp1);
+    rig.bring_up(bp2);
+    rig.engine().drain_callbacks(64);
+    rig.recorder().clear();
+
+    rig.wire().busy_with_non_responses(bp1, kBudget);
+    rig.run_superframes(400u);
+    rig.engine().drain_callbacks(64);
+
+    CHECK(rig.wire().non_responses() >= 2u); // the rig is what it claims
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeBusyBackoff, bp1) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeBusyBackoffCleared) == 0u);
+    CHECK(Bk::backplane(rig.engine(), bp1).busy.backoff);
+    CHECK(Bk::health(rig.engine()).state(bp2) == omgp::link::HealthState::ENROLLED);
+    CHECK(rig.recorder().count_for(LifecycleKind::NodeBusyBackoff, bp2) == 0u);
 }
 
 // =================================================================================================

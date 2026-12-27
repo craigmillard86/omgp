@@ -2766,3 +2766,135 @@ TEST_CASE("FR-026/#1347: the key's RESIDUE — a flooder its backplane reports o
     CHECK(d.ev.slot == 0u);
     CHECK_FALSE(Bk::node(b.engine(), id).event_faulted); // the relocated module, still unheld
 }
+
+// =================================================================================================
+// #1367: protocol-l3 §3.1's response/error-flag rules at the two handlers of the event path. "A
+// message with bit1 set and bit0 clear is not a response and is not read as an answer", and one
+// carrying the request's own opcode with bit1 set is malformed: its payload is not interpreted.
+// Each refused shape is the control's own bytes with only the flags byte changed.
+// =================================================================================================
+
+namespace {
+
+constexpr uint8_t kFlagsBoth = static_cast<uint8_t>(omgp::FLAG_response | omgp::FLAG_error);
+// The first three have bit0 clear; the last two are bit0 AND bit1 on the request's own opcode.
+constexpr uint8_t kRefusedFlags[] = {0x00u, omgp::FLAG_error, 0xFEu, kFlagsBoth, 0xFFu};
+// An ordinary answer, without and with the reserved bits a receiver ignores (protocol-l3 §3).
+constexpr uint8_t kOrdinaryFlags[] = {omgp::FLAG_response, 0xFDu};
+
+// The flags byte is the header's fourth (protocol-l3 §3). Written over the encoded message because
+// encode_header() refuses to emit a reserved bit.
+void set_flags(Msg& m, uint8_t flags) {
+    m.buf[3] = flags;
+    l3::Header h{};
+    l3::Bytes body{};
+    REQUIRE(l3::decode_message(m.ev.response.payload, m.ev.response.len, h, body) ==
+            l3::Status::Ok);
+    REQUIRE(h.flags == flags); // the premise: the message DECODES
+}
+
+// Every conforming answer that carries no payload these handlers read; `own` is the request's
+// opcode. Each keeps the outcome it had before #1367, which here is: nothing happens.
+struct ConformingAnswer {
+    const char* what;
+    uint8_t opcode;
+    uint8_t flags;
+    std::vector<uint8_t> payload;
+};
+std::vector<ConformingAnswer> conforming_answers(uint8_t own) {
+    uint8_t unallocated = 0;
+    for (unsigned c = 0xFFu; c > 0u && unallocated == 0u; --c) {
+        bool known = false;
+        for (const uint8_t k : omgp::ERROR_CODES) {
+            known = known || k == static_cast<uint8_t>(c);
+        }
+        unallocated = known ? uint8_t{0} : static_cast<uint8_t>(c);
+    }
+    REQUIRE(unallocated != 0u);
+    return {
+        {"an empty payload with bit0", own, omgp::FLAG_response, {}},
+        {"an ERROR with bit0 only", omgp::OP_ERROR, omgp::FLAG_response, {omgp::ERR_BUSY}},
+        {"an ERROR with bit0 and bit1", omgp::OP_ERROR, kFlagsBoth, {omgp::ERR_BUSY}},
+        {"an unknown opcode with bit0", 0xFEu, omgp::FLAG_response, {0x01u, 0x01u}},
+        {"an ERROR with an unallocated code", omgp::OP_ERROR, kFlagsBoth, {unallocated}},
+        {"an ERROR with an over-long detail", omgp::OP_ERROR, kFlagsBoth,
+         std::vector<uint8_t>(omgp::LIMIT_error_detail_max + 2u, omgp::ERR_INTERNAL)},
+    };
+}
+
+} // namespace
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a GET_STATUS answer that is not a response, "
+          "or carries the error flag, queues no event drain and moves no sweep cursor") {
+    auto check = [](Msg& m, uint8_t flags, bool counted) {
+        Bare b;
+        b.module(0x20, kBp);
+        set_flags(m, flags);
+        Bk::set_tx(b.engine(), kBp, kBp);
+        Bk::on_status(b.engine(), m.ev, 0);
+        CHECK(Bk::event_queued(b.engine()) == (counted ? 1u : 0u));
+        CHECK(Bk::node(b.engine(), 0x20).event_drain_pending == counted);
+        CHECK(Bk::backplane(b.engine(), kBp).event_sweep_next_id == (counted ? 0x21 : kMin));
+    };
+    Msg m;
+    status_msg(m, kBp, 3);
+    for (const uint8_t flags : kRefusedFlags) {
+        INFO("flags " << static_cast<unsigned>(flags));
+        check(m, flags, false);
+    }
+    for (const uint8_t flags : kOrdinaryFlags) {
+        INFO("CONTROL: flags " << static_cast<unsigned>(flags));
+        check(m, flags, true);
+    }
+    for (const ConformingAnswer& c : conforming_answers(omgp::OP_GET_STATUS)) {
+        INFO("CONTROL: " << c.what);
+        build_msg(m, c.opcode, kBp, c.payload.data(), c.payload.size());
+        check(m, c.flags, false);
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a GET_EVENT answer that is not a response, or "
+          "carries the error flag, delivers no event, re-queues nothing and leaves the flood run") {
+    // `run` is FR-026's count after the answer, from 7; `outcomes` how many events were delivered
+    // and how many drains re-queued.
+    auto check = [](Msg& m, uint8_t flags, unsigned run, size_t outcomes) {
+        Bare b;
+        b.module(0x20, kBp);
+        Bk::node(b.engine(), 0x20).event_more_run = 7;
+        set_flags(m, flags);
+        Bk::set_tx(b.engine(), kBp, 0x20);
+        Bk::on_event_drain(b.engine(), m.ev, 0);
+        CHECK(Bk::node(b.engine(), 0x20).event_more_run == run);
+        CHECK(Bk::event_queued(b.engine()) == outcomes);
+        CHECK(Bk::arena_next(b.engine()) == outcomes);
+        b.engine().drain_callbacks();
+        CHECK(b.recorder().deliveries.size() == outcomes);
+    };
+    // An event with a backlog behind it, which extends the run, and an EVT_NONE, which ends it.
+    Msg backlog;
+    event_msg(backlog, 0x20, 3, {0x41});
+    Msg empty;
+    l3::GetEventResp none{};
+    none.event_type = omgp::EVT_NONE;
+    uint8_t p[8];
+    size_t w = 0;
+    REQUIRE(l3::encode_get_event_resp(none, p, sizeof p, w) == l3::Status::Ok);
+    build_msg(empty, omgp::OP_GET_EVENT, 0x20, p, w);
+
+    for (const uint8_t flags : kRefusedFlags) {
+        INFO("flags " << static_cast<unsigned>(flags));
+        check(backlog, flags, 7u, 0u);
+        check(empty, flags, 7u, 0u);
+    }
+    for (const uint8_t flags : kOrdinaryFlags) {
+        INFO("CONTROL: flags " << static_cast<unsigned>(flags));
+        check(backlog, flags, 8u, 1u);
+        check(empty, flags, 0u, 0u);
+    }
+    for (const ConformingAnswer& c : conforming_answers(omgp::OP_GET_EVENT)) {
+        INFO("CONTROL: " << c.what);
+        Msg m;
+        build_msg(m, c.opcode, 0x20, c.payload.data(), c.payload.size());
+        check(m, c.flags, 7u, 0u);
+    }
+}
