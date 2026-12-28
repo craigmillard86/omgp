@@ -11163,8 +11163,11 @@ TIMING OUT ...` for the arms it lists; the details by `#1535: after a switch tha
 ...`, both in `tests/unit/test_core_events.cpp`. `tests/scenarios/f3-switch-timeouts-event.yaml` is lint-only
 until F4's runner exists.
 
-**Cost:** after a timeout, the next switch waits for one event transaction if one is waiting.
+**Cost:** after a timeout, the next switch waits for one event transaction if one is waiting. And a retry held
+behind a demoted module's switch can wait for one event more than #1431's bound, queued after its refusal,
+because that switch gives way to it. One and not one per module (by construction; `drain_channel_switches()`).
 **Not bounded, as before:** a demoted module's *event* waits for the others' events (FR-028).
 **Supersedes:** in the 2026-12-27 "#1431: the yield after a refused channel switch, as applied" entry, items 1 and
-3 of "What it does not bound", and the claim label that a settled or timed-out switch earns no yield.
+3 of "What it does not bound", the claim label that a settled or timed-out switch earns no yield, and "The
+bound on a retry's wait", which is now one event longer in the case under Cost.
 **Related:** #1431, #1352, #1112, FR-011, FR-020, FR-028.

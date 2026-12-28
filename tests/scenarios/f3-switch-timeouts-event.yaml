@@ -3,7 +3,8 @@
 #
 # NOT EVIDENCE YET, exactly as f3-settle-timeout says of itself: this file is checked for SHAPE only
 # until F4 delivers build/native/scenario_runner. The same outcome is pinned today by "#1535: modules
-# whose switches keep TIMING OUT ..." in tests/unit/test_core_events.cpp.
+# whose switches keep TIMING OUT ..." in tests/unit/test_core_events.cpp. (`reselect_on_timeout:`
+# names a runner capability F4 does not have yet; `settles:` is f3-settle-timeout's.)
 #
 # Verifies (once the runner exists): two modules accept every SELECT_CHANNEL and never settle it, and
 # the application asks again after each timeout. An event of a third module is still delivered.

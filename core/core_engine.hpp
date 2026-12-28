@@ -940,17 +940,21 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // this: its CHANNEL_SETTLED was read by an event drain. One that TIMED OUT may.
     //
     // THE BOUND ON A RETRY'S WAIT, from its acceptance and while its module is reachable: at most
-    // one demand item for each event queued at the refusal, one for each other module, and the
-    // turns of unreachable modules, at most one in 10 superframes (#1352). By construction. While
-    // it is queued, a demand phase is a turn, or sends another module's switch (once each), or
-    // sends the retry, or finds that the oldest reachable retry gives way and sends the event it
-    // gives way to. If this retry is held behind that older one, its own refusal came after the
-    // older one's, so the event was queued at both. The fallback pass (issue_demand()) is not
-    // reached. A phase that sends nothing for want of budget ends the superframe, and the next
-    // one's first item always fits. FR-028 changes the order of these and not their number. Checked
-    // by `#1431: the bound on every retry's wait ...` and, with turns, by `#1431/#1352: turns add
-    // at most themselves ...`, for what they list. A module released and enrolled again counts as
-    // another module, each time.
+    // one demand item for each event queued at the refusal, one for each other module, ONE event
+    // more (#1535, below), and the turns of unreachable modules, at most one in 10 superframes
+    // (#1352). By construction. While it is queued, a demand phase is a turn, or sends another
+    // module's switch (once each), or sends the retry, or finds that the oldest reachable switch
+    // gives way and sends the event it gives way to. If this retry is held behind an older RETRY,
+    // its own refusal came after the older one's, so the event was queued at both. If it is held
+    // behind an older switch that was not refused (a demoted module's), that one can give way to an
+    // event queued after this refusal. That happens once: the drain ends every module's #1535 wait
+    // at once, and a module that sends again after it stays behind this retry. Demonstrated by
+    // `#1535: a retry held behind a demoted module's switch ...`. The fallback pass
+    // (issue_demand()) is not reached. A phase that sends nothing for want of budget ends the
+    // superframe, and the next one's first item always fits. FR-028 changes the order of these and
+    // not their number. Checked by `#1431: the bound on every retry's wait ...` and, with turns, by
+    // `#1431/#1352: turns add at most themselves ...`, for what they list. A module released and
+    // enrolled again counts as another module, each time.
     //
     // WHILE THE RETRY'S OWN MODULE IS UNREACHABLE (#1352) that count stops: the retry is held,
     // holds nobody else back (oldest_queued_switch()), and goes out in a fallback or a turn. In

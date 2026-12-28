@@ -111,9 +111,9 @@ struct NodeRecord {
                                       // reset (FR-010).
     uint64_t switch_sent_before = 0;  // this module's last switch was sent after every switch with
                                       // a lower order was accepted (§6)
+                                      // (Amended 2026-12-27, #1431: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 5, and 2026-12-27 "Maintainer rulings on five design choices", item 4.)
     uint64_t switch_sent_in_turn = 0; // the engine's count of event drains when this module's last
                                       // switch was sent (§6; added 2026-12-28, #1535)
-                                      // (Amended 2026-12-27, #1431: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 5, and 2026-12-27 "Maintainer rulings on five design choices", item 4.)
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     uint8_t events_drained_this_window = 0;  // count within event_rate_window_start_us
     uint64_t event_rate_window_start_us = 0;
@@ -360,7 +360,8 @@ left cannot be issued (the node is faulted, backed off, has had its turn or is h
 precedes a queued retry. While the retry is queued, wherever FR-028 has put it in the ring, each other
 module sends at most one switch ahead of it, but for a turn. The retry therefore waits, while its module
 is reachable, for at most one demand item for each event queued at the refusal, one for each other
-module, and the turns of unreachable modules (at most one in 10 superframes, #1352); a module enrolled
+module, one more event when it is held behind a demoted module's own switch (#1535), and the turns of
+unreachable modules (at most one in 10 superframes, #1352); a module enrolled
 again counts as another one. A retry whose own module is unreachable is held like any other item of
 that module, and holds no other module's switch back. In a turn it gives way only to its own module's
 event. After a switch that settled or timed out the module's next one waits

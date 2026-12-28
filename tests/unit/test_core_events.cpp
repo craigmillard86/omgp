@@ -3736,6 +3736,20 @@ TEST_CASE("#1535: after a switch that ended with no event drained, the module's 
         ask();
         CHECK(sends_switch());
     }
+    SECTION(
+        "it gives way where it stands: another module's first switch behind it still goes out") {
+        REQUIRE(sends_switch());
+        time_out();
+        Bk::queue_drain(b.engine(), kEvent);
+        ask();
+        REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok); // not demoted here
+        CHECK_FALSE(sends_switch());
+        CHECK(Bk::node(b.engine(), kDemoted).switch_issued);
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+        CHECK_FALSE(sends_switch()); // now the event
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        CHECK(sends_switch());
+    }
     SECTION("no event waiting, or one that cannot be sent: it goes out at once") {
         REQUIRE(sends_switch());
         time_out();
@@ -3782,6 +3796,58 @@ TEST_CASE("#1535: after a switch that ended with no event drained, the module's 
         ask();
         CHECK(sends_switch());
     }
+}
+
+TEST_CASE(
+    "#1535: a retry held behind a demoted module's switch waits for one event queued after its "
+    "refusal, and for one only [events][us4]") {
+    // Review of PR #1570: what #1431's bound on a retry's wait did not count.
+    constexpr uint8_t kRefused = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kDemoted = 0x22;
+    Bare b;
+    for (uint8_t id = kRefused; id <= kDemoted; ++id) {
+        b.module(id, kBp);
+    }
+    uint32_t sf = 6;
+    Bk::set_floor_anchor(b.engine(), 0u, sf);
+    const auto phase = [&] {
+        REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        Bk::node(b.engine(), kEvent).event_drain_pending = false;
+        Bk::queue_drain(b.engine(), kEvent); // another event the moment the last one is out
+    };
+    omgp::core::NodeRecord& demoted = Bk::node(b.engine(), kDemoted);
+    omgp::core::NodeRecord& refused = Bk::node(b.engine(), kRefused);
+    // The demoted module's last switch timed out, and its next is queued.
+    REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
+    REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+    REQUIRE(demoted.switch_issued);
+    b.finish_transaction();
+    Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+    demoted.demoted = true;
+    demoted.switch_outstanding = false;
+    demoted.switch_issued = false;
+    REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
+    // Another module's goes past it once, is refused, and is asked for again.
+    REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+    REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+    REQUIRE(refused.switch_issued);
+    b.finish_transaction();
+    Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+    answer_busy(b, kRefused);
+    REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+    Bk::queue_drain(b.engine(), kEvent); // after the refusal
+
+    phase(); // the event
+    CHECK(Bk::switches_queued(b.engine()) == 2u);
+    phase();
+    CHECK(demoted.switch_issued);
+    CHECK(Bk::switches_queued(b.engine()) == 1u);
+    phase();
+    CHECK(refused.switch_issued);
+    CHECK(Bk::switches_queued(b.engine()) == 0u);
 }
 
 TEST_CASE("#1431: a yielding switch gives way only to an event that can be issued, and keeps its "
@@ -4087,11 +4153,11 @@ TEST_CASE("#1431: another module's switches, one after another, go past a waitin
         b.finish_transaction();
         Bk::set_floor_anchor(b.engine(), 0u, ++sf);
         REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
+        // As if an event had been drained since that switch, so that #1535 does not hold the next.
+        Bk::node(b.engine(), kAccepting).switch_sent_in_turn = 0u;
         run({kAccepting});
-        // No event has gone since that module's switch, so its next one gives way too (#1535).
-        // It has still gone past the retry no more than once.
-        CHECK(event_phase == 1u);
-        CHECK(retry_phase == 2u);
+        CHECK(event_phase == 2u);
+        CHECK(retry_phase == 3u);
     }
 }
 
