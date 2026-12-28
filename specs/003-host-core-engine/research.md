@@ -178,14 +178,17 @@ module — it is re-condemned and reported NodeOffline, not reported live once p
 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 2)*: a
 module-addressed answer that carries the request's own opcode is the module's own and is proof of
 life; one under any other opcode but `ERROR` answers some other request and is neutral *(Amended
-2026-12-28, #1396; `docs/OPEN-QUESTIONS.md` 2026-12-28, pending)*. Of the `ERROR` codes, **only**
+2026-12-28, #1396; `docs/OPEN-QUESTIONS.md` 2026-12-28, pending)*, and joins the run below of
+messages no answer can be read from *(Amended 2026-12-28, #1566, maintainer ruling)*. Of the `ERROR` codes, **only**
 `ERR_BAD_PAYLOAD`, `ERR_UNKNOWN_OPCODE` and `ERR_NOT_PERMITTED` are: each shows the module parsed
 the request. `ERR_INTERNAL` is neutral (no evidence either way), because
 trunk §8 lets a backplane answer "the applicable protocol error ... on the module's behalf" and an
 internal fault is one a bridge can report as readily as a module. A code the YAML does not allocate
 is neutral too (the codec refuses it, rule 7), and a code allocated later is neutral by default
 until a ruling lists it. `ERR_BUSY` stays neutral and `ERR_UNKNOWN_TARGET` keeps its per-opcode
-reading, both unchanged. A neutral answer neither advances nor clears the module's trunk §7 run.
+reading, both unchanged. A neutral `ERROR` neither advances nor clears the module's trunk §7 run
+of failures. A response under an opcode the host did not ask for clears nothing either, but a completed
+run of them (below) advances it (#1566).
 Pinned by `tests/unit/test_core_evidence.cpp` (its own binary; the file header says why).
 
 **A module's run of answers that no answer can be read from** *(Amended 2026-12-28, #1521:
@@ -196,7 +199,7 @@ undecodable answers, or messages protocol-l3 §3.1 does not allow to be read as 
 in any mix. A completed run is **one** failed transaction of the **module's** own, as an exhausted
 `ERR_BUSY` budget is, and is never charged to the backplane. So a module that sends nothing else is
 `NodeSuspect` on its 9th such message and `NodeOffline` `TRUNK_offline_after_suspect_ms` later. An
-unfinished run is no evidence. Any readable answer, a neutral one included, restarts **this** run; only
+unfinished run is no evidence. Any readable answer, a neutral `ERROR` included, restarts **this** run; only
 proof of life also clears the failures already counted. A timeout or a CRC failure does not restart it,
 and is attributed as before. Accepted cost: the host cannot tell a garbling module from a garbling connection, so a good
 module can be reported as failing. Pinned by the `#1521` cases in `tests/unit/test_core_evidence.cpp`.

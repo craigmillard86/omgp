@@ -11093,3 +11093,37 @@ entry; only the two protocol files had not said it.
 **Demonstrated by** the "MALFORMED: another opcode ..." rows of the `#1367` cases in
 `tests/unit/test_core_busy_budget.cpp`. **Amends:** item 11 of the 2026-12-22 "Maintainer rulings on the
 f3-core backlog" entry, by adding the third shape. **Supersedes:** none. **Related:** #1367, #1240, #999.
+
+---
+
+## 2026-12-28 — #1566: a response to a question the host did not ask is not an answer
+
+A node that answers `ERR_BUSY` to everything could send one well-formed response under another opcode per
+budget window. `account_busy()` read it as a valid answer and wiped the busy count, the back-off and the
+`exhausted` flag, so the node was never marked as failing. #1540 closed the same route for the error flag.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): do not count it as an answer,
+with this sentence for protocol-l3 §3.1: "A response whose opcode is neither `ERROR` nor the request's own
+is not read as an answer." It therefore counts in trunk §7's run with the other messages no answer may be
+read from (#1367): three in a row, in any mix, are one failed transaction. Not taken: ignoring it outright (a
+node sending nothing else would never be reported), and leaving it.
+
+**Costs, told to the maintainer:** a device that already sends stray responses would be reported as failing,
+and a faulty one can still clear its record with a properly formed answer.
+
+**Amends:** the 2026-12-21 reset rule (#1148): "any valid non-`ERR_BUSY` answer from the node, to any request"
+means the answer to whichever request the host made, not a response to one it did not make.
+**Does not rule on** the pending 2026-12-28 "#1396: an answer under another request's opcode ..." entry: whether
+one such answer proves the module alive is still open there, with option (a) in the code.
+**Supersedes**, because this change makes them false:
+- in that #1396 entry, the paragraph "What (a) leaves as it was". Such an answer now resets no `ERR_BUSY`
+  budget, advances the run of unreadable answers instead of restarting it, and does not credit the backplane.
+  A module that sends nothing else reaches SUSPECT. The `#157` case that pinned the old reading is the one
+  inverted here;
+- in the same entry's claim labels, "that it restarts the run of unreadable answers" and the row cited for it
+  in the `#1521 ...: a NEUTRAL readable answer ...` case, which is gone;
+- in the 2026-12-21 "#157, red team round 1 on PR #1228" entry, the control "an unknown opcode still decodes, so it *does* reset". Rule 7's
+  forward compatibility now means only that such a message is ignored as an answer and never fatal.
+
+**Demonstrated by** the two `#1566 (ruling 2026-12-28): ...` cases, in `tests/unit/test_core_busy_budget.cpp`
+and `tests/unit/test_core_evidence.cpp`. **Related:** #1540, #1396, #1367, #157, #1521.
