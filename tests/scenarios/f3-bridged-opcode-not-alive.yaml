@@ -1,0 +1,69 @@
+# Scenario: an answer under another request's opcode is not proof that the MODULE is alive (#1396;
+# protocol-l3 §3/§3.1, trunk §8). The opcode twin of f3-bridged-error-not-alive.yaml (#1350).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f3-bridged-error-not-alive.yaml
+# says of itself: tests/scenarios/ has no runner on main — pipeline.sh's stage_scenarios falls back
+# to tools/scenario_lint.py until F4 delivers build/native/scenario_runner — so this file is checked
+# for SHAPE only and asserts nothing about the host-core today. The same two outcomes are pinned now
+# by the "#1396" cases in tests/unit/test_core_evidence.cpp, red before the fix. The `override:` keys
+# name virtual-backplane behaviours F4 does not have yet.
+#
+# `source: bpN/slot0` names the answer bpN bridges back FOR that slot, and `event_pending: 1` is what
+# keeps the host sending GET_EVENT to the slot at all; f3-bridged-error-not-alive.yaml's header gives
+# the reasons for both. So GET_EVENT is the request every answer below is an answer to.
+#
+# Verifies (once the runner exists): both modules are first taken to a reported OFFLINE by
+# ERR_UNKNOWN_TARGET (trunk §8: no live module in the slot). Then the pair diverges on ONE byte, the
+# answer's opcode; its flags (response) and its body (an empty event queue) are the same. bp1/slot0
+# is answered under IDENTIFY, which nobody asked: no conforming answer to this request, so evidence
+# of nothing, and the module stays OFFLINE however long the rig runs. bp2/slot0 is answered under
+# GET_EVENT, the request's own opcode: proof of life, reported NODE_RECOVERED once. Before the fix
+# both recovered, so the bp1 half is the regression and the bp2 half is the control that keeps the
+# fix from being vacuous. This is conformance, not security: a backplane that forges the RIGHT opcode
+# is still believed (docs/THREAT-MODEL.md §4.1, an accepted risk).
+name: f3-bridged-opcode-not-alive
+requirement: "#1396 (protocol-l3 §3/§3.1; trunk §7/§8; research.md R-03; spec-003 FR-017/FR-022)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 2000                                  # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp2/slot0, state: READY}
+  # Both modules die: trunk §7's SUSPECT, then OFFLINE after TRUNK_offline_after_suspect_ms (1 s).
+  - override: {source: bp1/slot0, answer: error, error_code: 0x03, event_pending: 1} # UNKNOWN_TARGET
+  - override: {source: bp2/slot0, answer: error, error_code: 0x03, event_pending: 1}
+  - advance_ms: 200                                   # > 3 module-addressed transactions
+  - expect_event_count: {source: bp1/slot0, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp2/slot0, type: NODE_SUSPECT, count: 1}
+  - advance_ms: 1200                                  # past offline_after_suspect_ms
+  - expect_event_count: {source: bp1/slot0, type: NODE_OFFLINE, count: 1}
+  - expect_event_count: {source: bp2/slot0, type: NODE_OFFLINE, count: 1}
+  # THE DISCRIMINATING PAIR: the same flags and body, one opcode byte apart.
+  - override: {source: bp1/slot0, answer: response, answer_opcode: IDENTIFY, payload: [0x00, 0x00], event_pending: 1}
+  - override: {source: bp2/slot0, answer: response, answer_opcode: GET_EVENT, payload: [0x00, 0x00], event_pending: 1}
+  - advance_ms: 5000
+  # Evidence of nothing: no recovery, and no transition re-reported, however many arrive.
+  - expect_event_count: {source: bp1/slot0, type: NODE_RECOVERED, count: 0}
+  - expect: {node: bp1/slot0, state: OFFLINE}
+  - expect_event_count: {source: bp1/slot0, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_OFFLINE, count: 1}
+  # Proof of life: recovered, exactly once across every answer in those 5 s.
+  - expect_event_count: {source: bp2/slot0, type: NODE_RECOVERED, count: 1}
+  - expect: {node: bp2/slot0, state: READY}
+  - expect_event_count: {source: bp2/slot0, type: NODE_OFFLINE, count: 1}
