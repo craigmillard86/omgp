@@ -87,7 +87,10 @@ in `tools/mutate_report.py` (tested on synthetic Elements reports in
    `labelled (<category>): … — <justification>` line each, stale-label warnings.
 6. Exit 1 if any runner failed, if no report was produced, if the scope is non-empty but
    zero mutants were generated, if any label is malformed, or — with `--diff` only — if
-   `unlabelled > max_unlabelled_survivors`.
+   `unlabelled > max_unlabelled_survivors` or a changed source file (not a header) had no
+   changed-line mutant executed in any report, unless its own instrumented object shows that
+   Mull planted mutants in that file but none on a changed line, the diff only deletes lines
+   from it, its changed lines are all comments, or it carries `mutation-exempt(no-body)`. The run stops early only once all of that holds *(#1536)*.
 
 ## `tools/l3_helper` (built by CMake and by the bootstrap g++ path)
 

@@ -505,7 +505,7 @@ gate_satisfied() {
   [ -z "${OMGP_MUTATE_FULL_ORACLE:-}" ] || return 1
   python3 tools/mutate_report.py --reports "$REPORTS" --root "$ROOT" --scope-dirs "$SCOPE_DIRS" \
     --ranges "$BUILD/scope_ranges.json" --removed "$BUILD/scope_removed.json" \
-    --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --no-mutant-dirs "$NO_MUTANT_DIRS" \
+    --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --no-mutant-dirs "$NO_MUTANT_DIRS" --objects "$BUILD" \
     --out "$BUILD/probe.json" \
     --max-unlabelled "$MAX_UNLABELLED" --categories "$CATEGORIES" > "$BUILD/probe.log" 2>&1
 }
@@ -668,7 +668,7 @@ if [ "$ATTEST" -eq 1 ]; then
 fi
 python3 tools/mutate_report.py --reports "$REPORTS" --root "$ROOT" --scope-dirs "$SCOPE_DIRS" \
   --ranges "$BUILD/scope_ranges.json" --removed "$BUILD/scope_removed.json" \
-  --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --no-mutant-dirs "$NO_MUTANT_DIRS" \
+  --source-ext "$SOURCE_EXT" --ref "$REPORT_REF" --no-mutant-dirs "$NO_MUTANT_DIRS" --objects "$BUILD" \
   --out "$BUILD/report.json" \
   --max-unlabelled "$MAX_UNLABELLED" --categories "$CATEGORIES" \
   "${ATTEST_ARGS[@]}" "${TREND[@]}" || rc=1

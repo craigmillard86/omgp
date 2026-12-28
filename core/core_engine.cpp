@@ -2169,7 +2169,7 @@ void CoreEngine::note_request_signature(uint8_t opcode, const uint8_t* payload, 
     tx_payload_crc_ = len == 0u ? 0u : l3::descriptor_crc(payload, len);
 }
 
-bool CoreEngine::reads_as_answer(const l3::Header& hdr) {
+bool CoreEngine::reads_as_answer(const l3::Header& hdr, uint8_t request_opcode) {
     // protocol-l3 §3.1 (amended 2026-12-22, ruling item 11), the rules param_answer_payload()
     // applies to a parameter answer, for every other site that reads one. Judged here and not in
     // l3/, whose codecs are direction-agnostic. Total for any bytes by construction: it reads only
@@ -2177,9 +2177,11 @@ bool CoreEngine::reads_as_answer(const l3::Header& hdr) {
     if ((hdr.flags & FLAG_response) == 0u) {
         return false;
     }
-    // bit1 belongs to ERROR alone. It makes a response under any other opcode malformed: the
-    // request's own (ruling item 11) or not (#1540, ruling 2026-12-28).
-    return hdr.opcode == OP_ERROR || (hdr.flags & FLAG_error) == 0u;
+    // An answer is an ERROR, or a response under the request's own opcode without bit1. Under the
+    // request's own opcode bit1 makes it malformed (ruling item 11). Under any other it answers a
+    // question the host did not ask, with bit1 (#1540) or without (#1566, ruling 2026-12-28).
+    return hdr.opcode == OP_ERROR ||
+           (hdr.opcode == request_opcode && (hdr.flags & FLAG_error) == 0u);
 }
 
 BusyState* CoreEngine::busy_state(uint8_t node_id) {
@@ -2294,7 +2296,7 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         s->undecodable_run = 0;
         return BusyVerdict::UndecodableRun;
     }
-    if (!reads_as_answer(hdr)) {
+    if (!reads_as_answer(hdr, tx_opcode_)) {
         // protocol-l3 §3.1 (ruling item 11, #1367): not an answer, so not the "valid response"
         // trunk §7 keys every recovery on. No count, interval, back-off or `exhausted` flag is
         // touched: one such message per budget window would otherwise reset them and make §7's
@@ -2339,8 +2341,9 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         return is_busy ? BusyVerdict::Untracked : BusyVerdict::NotBusy;
     }
     if (!is_busy) {
-        // Ruling 2026-12-21 (#157, #1148): any valid non-ERR_BUSY answer from the node, to any
-        // request, resets every count and the interval and ends the back-off, reported once.
+        // Ruling 2026-12-21 (#157, #1148): any valid non-ERR_BUSY answer from the node, to
+        // whichever request asked for it (#1566), resets every count and the interval and ends the
+        // back-off, reported once.
         const bool was_backed_off = s->backoff;
         *s = BusyState{};
         if (was_backed_off) {
@@ -2764,7 +2767,7 @@ void CoreEngine::on_status_block(const link::MasterEvent& ev, uint64_t now_us) {
     // the same address re-reads the same LEVEL (FR-015 is "the most recent poll's count"), so
     // nothing is lost by declining to interpret this one. Nor is a message that is no response, or
     // a GET_STATUS marked as an error (§3.1, ruling item 11, #1367).
-    if (hdr.opcode != OP_GET_STATUS || !reads_as_answer(hdr)) {
+    if (hdr.opcode != OP_GET_STATUS || !reads_as_answer(hdr, OP_GET_STATUS)) {
         return;
     }
     l3::StatusBlock blk{};
@@ -2898,7 +2901,7 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
         return; // CLAUDE.md rule 7: an answer this host cannot read is ignored, never fatal
     }
-    if (!reads_as_answer(hdr)) {
+    if (!reads_as_answer(hdr, OP_GET_EVENT)) {
         // protocol-l3 §3.1 (ruling item 11, #1367): no response, or malformed. No event is read
         // from it and FR-026's run is neither extended nor ended; the next poll asks again.
         return;
@@ -3099,7 +3102,7 @@ void CoreEngine::on_slot_map(const link::MasterEvent& ev, uint64_t now_us) {
     // superframe; its occupancy is absolute state and re-converges on the next one. The same goes
     // for a message that is no response, or a BP_SLOT_MAP marked as an error (§3.1, ruling item 11,
     // #1367): no slot is assigned or released on it.
-    if (hdr.opcode != OP_BP_SLOT_MAP || !reads_as_answer(hdr)) {
+    if (hdr.opcode != OP_BP_SLOT_MAP || !reads_as_answer(hdr, OP_BP_SLOT_MAP)) {
         return;
     }
     l3::BpSlotMapResp resp{};
@@ -3121,7 +3124,7 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
         return;
     }
-    if (hdr.opcode != OP_IDENTIFY || !reads_as_answer(hdr)) {
+    if (hdr.opcode != OP_IDENTIFY || !reads_as_answer(hdr, OP_IDENTIFY)) {
         // trunk §8: a backplane answers on a slot's behalf — ERR_UNKNOWN_TARGET for a slot with
         // no live module, ERR_BUSY while the module bus is still working — rather than holding
         // the trunk response open. Either is a valid L2 answer and not an identity: the node
@@ -3229,7 +3232,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     l3::Header hdr{};
     l3::Bytes payload{};
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok ||
-        hdr.opcode != OP_READ_DESC || !reads_as_answer(hdr)) {
+        hdr.opcode != OP_READ_DESC || !reads_as_answer(hdr, OP_READ_DESC)) {
         // An ERROR answer (trunk §8), an undecodable one, or a chunk in a message that is no
         // response or is marked as an error (protocol-l3 §3.1, ruling item 11, #1367): re-ask for
         // the SAME offset. The request is idempotent (CLAUDE.md rule 2) and the entry keeps what it
@@ -4378,7 +4381,7 @@ void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
         return; // unreadable: evidence of nothing (CLAUDE.md rule 7); the deadline still stands
     }
-    if (!reads_as_answer(hdr)) {
+    if (!reads_as_answer(hdr, OP_SELECT_CHANNEL)) {
         // protocol-l3 §3.1 (ruling item 11, #1367): no response, or malformed. It neither refuses
         // the switch nor accepts it, so the deadline still stands here too.
         return;
@@ -5022,10 +5025,11 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, uint8
         // the verdict on ONE: complete_request() scores the one that completes a run (#1521).
         return ModuleEvidence::Inconclusive;
     }
-    if (!reads_as_answer(hdr)) {
-        // protocol-l3 §3.1 (ruling item 11, #1367): not a response, or a malformed one, so evidence
-        // of nothing either. It must not clear a failure run or revive a delivered NodeOffline. A
-        // completed run of them is scored by complete_request(), as above (#1521).
+    if (!reads_as_answer(hdr, request_opcode)) {
+        // protocol-l3 §3.1 (ruling item 11, #1367): not a response, a malformed one, or one to some
+        // other request (#1396, #1566), so evidence of nothing either. It must not clear a failure
+        // run or revive a delivered NodeOffline. A completed run of them is scored by
+        // complete_request(), as above (#1521).
         return ModuleEvidence::Inconclusive;
     }
     if (hdr.opcode == request_opcode) {
@@ -5034,12 +5038,7 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, uint8
         // one that forges the right opcode is believed (docs/THREAT-MODEL.md §4.1, accepted).
         return ModuleEvidence::Alive;
     }
-    if (hdr.opcode != OP_ERROR) {
-        // #1396: §3.1 defines each response for its own opcode, so this answers some other request,
-        // or none this build knows (rule 7). It says nothing about the module: neither alive nor
-        // absent. Demonstrated by the `#1396 ...` cases in tests/unit/test_core_evidence.cpp.
-        return ModuleEvidence::Inconclusive;
-    }
+    // What is left is an ERROR: reads_as_answer() let nothing else through.
     l3::ErrorResp err{};
     if (l3::decode_error_resp(payload.data, payload.len, err) != l3::Status::Ok) {
         return ModuleEvidence::Inconclusive; // an unreadable detail, as above

@@ -976,7 +976,8 @@ TEST_CASE("#1396 (protocol-l3 §3.1, trunk §7/§8): an answer under another req
 
         std::vector<uint8_t> msg = {opcode, node,           0x00u, omgp::FLAG_response,
                                     0x02u,  omgp::EVT_NONE, 0x00u};
-        for (unsigned i = 0; i < 2u * omgp::TRUNK_suspect_after_failures; ++i) {
+        // One short of trunk §7's run, which such answers join since #1566.
+        for (unsigned i = 0; i + 1u < omgp::TRUNK_suspect_after_failures; ++i) {
             Bk::answer_get_event(rig.engine(), bp, node, msg.data(), msg.size());
         }
         rig.engine().drain_callbacks();
@@ -1244,8 +1245,6 @@ TEST_CASE("#1521 (trunk §7; ruling 2026-12-22, item 2): a NEUTRAL readable answ
         {"an unallocated code", drain, get_event,
          error_from(node, lowest_unallocated_error_code())},
         {"an over-long detail", drain, get_event, long_detail},
-        {"an answer under another request's opcode (#1396)", drain, get_event,
-         message(omgp::OP_IDENTIFY, node, kRsp, Message())},
         {"ERR_UNKNOWN_TARGET to an opcode naming a channel", Bk::TxKind::SelectChannel,
          omgp::OP_SELECT_CHANNEL, error_from(node, omgp::ERR_UNKNOWN_TARGET)},
     };
@@ -1487,6 +1486,23 @@ TEST_CASE("#1521 (R-03): behind a SUSPECT backplane a module's runs report nothi
         CHECK(m.reports(LifecycleKind::NodeRecovered) == (runs < kRun ? 1u : 0u));
         CHECK(m.failures() == runs);
     }
+}
+
+TEST_CASE("#1566 (ruling 2026-12-28): a module that only answers requests nobody made is SUSPECT "
+          "after whole runs of it, as one sending nothing readable is, and its backplane is not") {
+    ModuleRig m;
+    const Message foreign = message(omgp::OP_IDENTIFY, omgp::ADDR_module_min, kRsp, Message());
+    REQUIRE(m.module == omgp::ADDR_module_min);
+    m.answers(foreign, kRun - 1u);
+    CHECK(m.run() == kRun - 1u);
+    CHECK(m.failures() == 0u);
+    m.answers(undecodable_from(m.module)); // one run for every class nothing can be read from
+    CHECK(m.run() == 0u);
+    CHECK(m.failures() == 1u);
+    m.answers(foreign, (omgp::TRUNK_suspect_after_failures - 1u) * kRun);
+    CHECK(m.failures() == omgp::TRUNK_suspect_after_failures);
+    CHECK(m.reports(LifecycleKind::NodeSuspect) == 1u);
+    CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
 }
 
 TEST_CASE("#1521 CONTROL: the same ERROR in the same position with a body and the response flag "
