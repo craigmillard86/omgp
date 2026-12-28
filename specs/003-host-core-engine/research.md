@@ -178,7 +178,8 @@ module — it is re-condemned and reported NodeOffline, not reported live once p
 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 2)*: a
 module-addressed answer that carries the request's own opcode is the module's own and is proof of
 life; one under any other opcode but `ERROR` answers some other request and is neutral *(Amended
-2026-12-28, #1396; `docs/OPEN-QUESTIONS.md` 2026-12-28, pending)*. Of the `ERROR` codes, **only**
+2026-12-28, #1396)*, and joins the run below of answers nothing can be read from *(Amended 2026-12-28,
+#1566, maintainer ruling)*. Of the `ERROR` codes, **only**
 `ERR_BAD_PAYLOAD`, `ERR_UNKNOWN_OPCODE` and `ERR_NOT_PERMITTED` are: each shows the module parsed
 the request. `ERR_INTERNAL` is neutral (no evidence either way), because
 trunk §8 lets a backplane answer "the applicable protocol error ... on the module's behalf" and an
