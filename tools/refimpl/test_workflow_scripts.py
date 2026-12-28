@@ -395,6 +395,9 @@ def test_agent_approval_wiring():
     assert "synchronize" in rt_on["pull_request"]["types"]
     rt_prompt = next(s for s in redteam["jobs"]["attack-pr"]["steps"] if "claude-code-action" in s.get("uses", ""))["with"]["prompt"]
     assert "VERDICT(red-team):" in rt_prompt
+    # Shown in backticks, the form was copied with them, and the job could not read a clean verdict
+    # (PRs #1562 and #1563, 2026-12-28).
+    assert "`VERDICT(red-team)" not in rt_prompt and "no backticks" in rt_prompt
     cfg = (ROOT / ".github" / "agent-config.yml").read_text()
     assert "auto_approve_max_tier: 2" in cfg
 
