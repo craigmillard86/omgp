@@ -1912,6 +1912,63 @@ def test_report_changed_source_that_can_carry_no_mutant_is_let_through(tmp_path,
     assert rc == 0, out
 
 
+def _object(tmp_path, root, rel, *mutants):
+    """A stand-in for the instrumented object of `rel`: Mull keeps each planted mutant there as
+    `mutator:absolute path:line:column:end line:end column` (read off a real 0.34.0 build)."""
+    d, _, rest = rel.partition("/")
+    obj = tmp_path / "build" / d / "CMakeFiles" / f"omgp_{d}.dir" / f"{rest}.o"
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    obj.write_bytes(b"\x7fELF\0" + b"\0".join(
+        f"cxx_ge_to_gt:{root / src}:{line}:14:{line}:15".encode() for src, line in mutants) + b"\0")
+    return ["--ref", "origin/main", "--objects", str(tmp_path / "build")]
+
+
+INCLUDE = ["#include <cstring>"] + CPP
+
+
+def test_report_changed_line_with_no_planted_mutant_is_let_through_and_named(tmp_path):
+    """An added #include beside mutable code elsewhere (red team on PR #1563): the object shows
+    Mull planted mutants in the file and none on a changed line, so there was nothing to run."""
+    root, reports = _two_changed_files(tmp_path, INCLUDE, [])
+    (tmp_path / "ranges.json").write_text(json.dumps({"l3/x.hpp": [[1, 1]], "l3/x.cpp": [[1, 1]]}))
+    rc, out, _ = _report(tmp_path, root, reports,
+                         *_object(tmp_path, root, "l3/x.cpp", ("l3/x.cpp", 3), ("l3/x.hpp", 1)))
+    assert rc == 0 and "l3/x.cpp: Mull planted no mutant on a changed line" in out, out
+
+
+@pytest.mark.parametrize("pass_objects", [True, False])
+def test_report_deletion_only_source_beside_a_mutated_one_is_let_through(tmp_path, pass_objects):
+    """Red team on PR #1563: no changed line is left in the file, so no survivor can sit on one."""
+    root, reports = _two_changed_files(tmp_path, CPP, [])
+    (tmp_path / "ranges.json").write_text(json.dumps({"l3/x.hpp": [[1, 1]], "l3/x.cpp": []}))
+    (tmp_path / "removed.json").write_text(json.dumps(
+        {"l3/x.cpp": [{"text": "    int dead = 1;", "after": 1}]}))
+    args = _object(tmp_path, root, "l3/x.cpp", ("l3/x.cpp", 2)) if pass_objects else ["--ref", "origin/main"]
+    rc, out, _ = _report(tmp_path, root, reports, *args)
+    assert rc == 0, out
+
+
+def test_report_planted_mutant_on_a_changed_line_that_never_ran_fails_by_name(tmp_path):
+    """The case #1536 is about, with the evidence from the object: planted, and in no report. One
+    executed on another line of the file does not stand in for it."""
+    root, reports = _two_changed_files(tmp_path, CPP + CPP, [_mutant(5, 14, "cxx_ge_to_gt", "Killed")])
+    (tmp_path / "ranges.json").write_text(json.dumps({"l3/x.hpp": [[1, 1]], "l3/x.cpp": [[2, 2]]}))
+    rc, out, _ = _report(tmp_path, root, reports,
+                         *_object(tmp_path, root, "l3/x.cpp", ("l3/x.cpp", 2), ("l3/x.cpp", 5)))
+    assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
+
+
+def test_report_changed_source_that_was_not_compiled_fails_closed(tmp_path):
+    root, reports = _two_changed_files(tmp_path, CPP, [])
+    rc, out, _ = _report(tmp_path, root, reports, *_object(tmp_path, root, "l3/other.cpp"))
+    assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
+
+
+def test_mutate_hands_the_instrumented_objects_to_the_reporter():
+    """Both calls: the early-stop probe and the verdict."""
+    assert MUTATE.read_text().count('--objects "$BUILD"') == 2
+
+
 def test_report_changed_header_with_no_mutant_is_not_a_blind_spot(tmp_path):
     """The rule is for sources only: a header that gains a declaration has nothing to mutate."""
     root, reports = _setup(tmp_path, CPP, [_mutant(2, 14, "cxx_ge_to_gt", "Killed")],
