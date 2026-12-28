@@ -875,6 +875,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     void discard_descriptor(DescriptorCacheEntry& entry);
     // Discards the entry `node_id` is filling, if it is filling one.
     void abandon_fill(uint8_t node_id);
+    // True when `entry`'s filler may be sent nothing however long a waiter waits, so that
+    // protocol-l3 §4's budget does not bound the wait: its backplane is SUSPECT or OFFLINE (#1352
+    // holds its demand). Also true of an entry with no filler, which this engine does not leave
+    // behind (every path that ends a fill completes the entry or discards it; a control on the
+    // current contents of core/, not a guarantee), so that no waiter would wait on one for ever.
+    bool filler_unreachable(const DescriptorCacheEntry& entry) const;
     // Attaches `entry` to every node still waiting on it, each reaching Discovered and
     // enqueueing its own NodeDiscovered / NodeRediscovered (spec FR-017, data-model.md §7).
     void attach_descriptor(DescriptorCacheEntry& entry);

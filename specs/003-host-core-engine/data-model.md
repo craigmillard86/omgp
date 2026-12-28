@@ -286,15 +286,12 @@ these ways:
 | abandoned: a wrong offset, an empty or over-long chunk, a content-CRC mismatch, a full chunk ring | back to `Identifying` | the same |
 | read budget spent (§2) | `DescriptorUnreadable`, reported once | the same |
 | its slot is vacated (FR-010) | its record is reset | the same |
+| its backplane is SUSPECT or OFFLINE, and the waiter's is not | waits, or back to `Identifying` | the same |
 
 In every row but the first the entry is freed. Of several waiters the first to identify again fills
 the next read and the others wait on it. The wait is bounded by the filler's read budget, which is
-per attach and is not reset by going back through `IDENTIFY`. A backplane that goes SUSPECT or
-OFFLINE is not a row of this table: the ruling ends a wait on a read that is rejected or abandoned,
-and an outage is neither, so the waiter waits on. That bound may then not move, because a module
-behind a down backplane may be sent nothing (R-07's #1352 amendment). Whether an unreachable filler
-should end a wait instead is open — `docs/OPEN-QUESTIONS.md` (2026-12-28, #1362), recommending that
-it should — and is not decided here.
+per attach and is not reset by going back through `IDENTIFY`. The last row is there because a module
+behind a down backplane may be sent nothing (R-07's #1352 amendment), so its budget may not move.
 
 ## 6. Demand items (R-07)
 

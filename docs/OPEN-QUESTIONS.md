@@ -10820,3 +10820,25 @@ demonstrates nothing yet.
 on the review follow-ups" entry left on the 2026-12-22 "#1343 CONFIRMED" entry, which the 2026-12-26
 ruling answered. **Related:** #1362, #1361, #1171, #1343, #1352, #160, #161, #110 F3,
 `docs/protocol-l3.md` §4, `docs/THREAT-MODEL.md` §3 and §5, `docs/trunk-link-layer.md` §7 and §8.
+
+## 2026-12-28 — #1362: a waiter reads for itself when its filler's backplane is down, RATIFIED
+
+**Context:** the 2026-12-28 entry "#1362: one filler per descriptor cache entry, as built, and a filler
+that may be sent nothing" asked whether a waiter also waits while the backplane of the module it waits
+on is SUSPECT or OFFLINE, and took (b), keep waiting, as its default.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): **option (a)**, as that
+entry recommends. The read counts as abandoned: the entry is freed and the waiter starts again from
+`IDENTIFY`. This holds only while the waiter's own backplane is up. If both are down it waits on and
+the bytes read so far are kept. **Accepted cost:** a read that a short outage would only have paused is
+made again.
+
+**What was built:** `filler_unreachable()` and its use in `resume_desc_read()`, as at the first head of
+#1550 (`f1cd386`). An incomplete entry that names no filler ends the wait too; no path in `core/`
+leaves one (a control on its current contents, not a guarantee). **Demonstrated by** the cases `#1362: a
+waiter does not wait out the outage of its filler's backplane` and `#1362: a waiter abandons the read
+of a filler whose backplane is down, unless its own is down too`. The accepted wait behind a filler
+that answers `ERR_BUSY` for ever is unchanged: its backplane is up.
+
+**Amends:** `data-model.md` section 5, in this entry's PR. **Supersedes:** the "Default taken" and the
+PENDING status of the entry named above. **Related:** #1362, #1352, `docs/protocol-l3.md` section 4.

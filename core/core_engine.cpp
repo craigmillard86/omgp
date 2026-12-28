@@ -1063,15 +1063,14 @@ CoreEngine::Resume CoreEngine::resume_desc_read(uint8_t node_id, NodeRecord& nod
         // WHAT BOUNDS THE WAIT is the filler's own budget: LIMIT_desc_read_attempt_budget requests
         // per attach, not reset by going back through IDENTIFY, after which it is
         // DescriptorUnreadable and its entry is free. Demonstrated by `#1362/#1171: while the
-        // filler is refused ERR_BUSY for ever ...`.
-        //
-        // That bound may not move while the filler may be sent nothing at all: since #1352 demand
-        // for a module behind a SUSPECT or OFFLINE backplane is held while anything reachable has
-        // work. The ruling ends a wait on a read that is REJECTED OR ABANDONED, and an outage is
-        // neither, so the wait continues here. Whether an unreachable filler should end it instead
-        // is recorded PENDING in docs/OPEN-QUESTIONS.md (2026-12-28, #1362) and is NOT answered in
-        // core/. Pinned by `#1362: a waiter goes on waiting while its filler's backplane is down,
-        // whatever its own backplane is`.
+        // filler is refused ERR_BUSY for ever ...`. That bounds nothing while the filler may be
+        // sent nothing at all, so its read then counts as abandoned (ruling 2026-12-28) — unless
+        // this node's backplane is down too, when freeing the entry would only throw away the bytes
+        // read so far.
+        if (filler_unreachable(*entry) && !bridge_unreachable(node)) {
+            discard_descriptor(*entry);
+            node.discovery = DiscoveryState::Identifying;
+        }
         return Resume::Nothing;
     }
     if (desc_budget_spent(node_id, node)) {
@@ -3693,6 +3692,11 @@ void CoreEngine::abandon_fill(uint8_t node_id) {
             discard_descriptor(entry);
         }
     }
+}
+
+bool CoreEngine::filler_unreachable(const DescriptorCacheEntry& entry) const {
+    const size_t idx = node_index(entry.filler_node);
+    return idx == kNoNodeIndex || bridge_unreachable(nodes_[idx]);
 }
 
 void CoreEngine::attach_descriptor(DescriptorCacheEntry& entry) {
