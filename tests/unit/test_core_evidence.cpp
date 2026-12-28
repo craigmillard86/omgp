@@ -21,11 +21,11 @@
 //     change to WHICH codes the allowlist holds, or to whether it consults the request kind at
 //     all, fails a row. That makes this the binary the gate should reach first and cheapest for
 //     those lines (proved by construction over the table's inputs; it is NOT a claim about the
-//     function's other arms — the decode-failure and non-ERROR-opcode paths, which #1350 did not
-//     change, have no row here). The per-kind half of the table was added at review-fix(3): the
-//     first version drove every code through TxKind::EventDrain alone, and the red-team pass at
-//     fcf73d8 showed a one-line narrowing of the allowlist to event drains (its mutant M5)
-//     surviving all four core binaries.
+//     function's other arms: the decode-failure path has no row here, and the non-ERROR-opcode
+//     path is the #1396 sweep's, further down). The per-kind half of the table was added at
+//     review-fix(3): the first version drove every code through TxKind::EventDrain alone, and
+//     the red-team pass at fcf73d8 showed a one-line narrowing of the allowlist to event drains
+//     (its mutant M5) surviving all four core binaries.
 //   * MEASURED, and the direct reason this file exists: test_core_lifecycle is the most expensive
 //     oracle binary in the suite (1.006 s of this host's `ctest`, against test_core_events' 0.900 s
 //     and a 5.08 s total over core/'s twelve), and under Mull's instrumented -O0 build it does not
@@ -133,9 +133,11 @@ struct CoreEngineTestSeam {
     // #1350: classify_module_answer() by name, so a case can pin the classifier's verdict on a
     // frame the mock cannot script (an ERROR code this build does not allocate:
     // l3::encode_error_resp() refuses to emit one, by design) and for a request kind the mock
-    // cannot aim at an already-OFFLINE module.
-    static const char* classify(const CoreEngine& engine, TxKind kind, const uint8_t* resp,
-                                size_t len) {
+    // cannot aim at an already-OFFLINE module. `request_opcode` is the opcode of the request the
+    // answer is judged against (#1367, #1396).
+    static const char* classify(CoreEngine& engine, TxKind kind, uint8_t request_opcode,
+                                const uint8_t* resp, size_t len) {
+        engine.note_request_signature(request_opcode, nullptr, 0);
         switch (engine.classify_module_answer(kind, resp, len)) {
         case CoreEngine::ModuleEvidence::Alive:
             return "Alive";
@@ -146,20 +148,12 @@ struct CoreEngineTestSeam {
         }
         return "?";
     }
-    // #1367: the opcode of the request the classifier judges an answer against, as
-    // begin_request() records it.
-    static void set_request_opcode(CoreEngine& engine, uint8_t opcode) {
-        engine.note_request_signature(opcode, nullptr, 0);
-    }
     // #1367: one GET_EVENT to (addr, node) concluded with `msg` as its answer: the state
     // begin_request() leaves and the call link::Master's terminal event makes. For the answers the
     // mock cannot build, whose flags always conform.
     static void answer_get_event(CoreEngine& engine, uint8_t addr, uint8_t node, const uint8_t* msg,
                                  size_t len) {
-        engine.tx_kind_ = CoreEngine::TxKind::EventDrain;
-        engine.tx_addr_ = addr;
-        engine.tx_node_ = node;
-        engine.note_request_signature(OP_GET_EVENT, nullptr, 0);
+        open_get_event(engine, addr, node);
         omgp::link::MasterEvent ev{};
         ev.kind = omgp::link::MasterEvent::Answered;
         ev.response.src = addr;
@@ -168,6 +162,22 @@ struct CoreEngineTestSeam {
         ev.response.payload = msg;
         ev.response.len = static_cast<uint8_t>(len);
         engine.complete_request(ev, engine.tx_issued_us_);
+    }
+    // #1396: one GET_EVENT to (addr, node) that nothing answered, after link::Master's retries.
+    static void silent_get_event(CoreEngine& engine, uint8_t addr, uint8_t node) {
+        open_get_event(engine, addr, node);
+        omgp::link::MasterEvent ev{};
+        ev.kind = omgp::link::MasterEvent::Failed;
+        ev.reason = omgp::link::MasterEvent::Timeout;
+        engine.complete_request(ev, engine.tx_issued_us_);
+    }
+
+  private:
+    static void open_get_event(CoreEngine& engine, uint8_t addr, uint8_t node) {
+        engine.tx_kind_ = CoreEngine::TxKind::EventDrain;
+        engine.tx_addr_ = addr;
+        engine.tx_node_ = node;
+        engine.note_request_signature(OP_GET_EVENT, nullptr, 0);
     }
 };
 } // namespace omgp::core
@@ -556,8 +566,8 @@ TEST_CASE("#1350 (CLAUDE.md rule 7): the classifier's verdict per bridged ERROR 
         const std::vector<uint8_t> msg = {omgp::OP_ERROR, node, 0x00u, 0x03u, 0x01u, r.code};
         std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
         std::memcpy(exact.get(), msg.data(), msg.size());
-        CHECK(std::string(Bk::classify(rig.engine(), Bk::TxKind::EventDrain, exact.get(),
-                                       msg.size())) == r.expect);
+        CHECK(std::string(Bk::classify(rig.engine(), Bk::TxKind::EventDrain, omgp::OP_GET_EVENT,
+                                       exact.get(), msg.size())) == r.expect);
     }
 }
 
@@ -580,6 +590,7 @@ TEST_CASE("#1350: the allowlist does not consult the request kind — one verdic
     struct KindRow {
         Bk::TxKind kind;
         const char* name;
+        uint8_t request_opcode; // what begin_request() sends for this kind (None sends nothing)
         // ERR_UNKNOWN_TARGET is the ONE code whose verdict depends on the request (trunk §8 vs
         // protocol-l3 §3.1's "unknown param/channel"); every other column is the same for every
         // kind, which is the property this case pins.
@@ -594,16 +605,16 @@ TEST_CASE("#1350: the allowlist does not consult the request kind — one verdic
     // kind added to the enum has to be added here by hand — the same reason the classifier's own
     // switch lists all ten instead of defaulting.
     const KindRow kinds[] = {
-        {Bk::TxKind::None, "None", "Inconclusive", false},
-        {Bk::TxKind::StatusPoll, "StatusPoll", "Inconclusive", false},
-        {Bk::TxKind::SlotMap, "SlotMap", "Inconclusive", false},
-        {Bk::TxKind::Probe, "Probe", "Inconclusive", false},
-        {Bk::TxKind::Identify, "Identify", "Unreachable", true},
-        {Bk::TxKind::ReadDesc, "ReadDesc", "Unreachable", true},
-        {Bk::TxKind::EventDrain, "EventDrain", "Unreachable", true},
-        {Bk::TxKind::ParamSet, "ParamSet", "Inconclusive", true},
-        {Bk::TxKind::ParamGet, "ParamGet", "Inconclusive", true},
-        {Bk::TxKind::SelectChannel, "SelectChannel", "Inconclusive", true},
+        {Bk::TxKind::None, "None", 0x00u, "Inconclusive", false},
+        {Bk::TxKind::StatusPoll, "StatusPoll", omgp::OP_GET_STATUS, "Inconclusive", false},
+        {Bk::TxKind::SlotMap, "SlotMap", omgp::OP_BP_SLOT_MAP, "Inconclusive", false},
+        {Bk::TxKind::Probe, "Probe", omgp::OP_PING, "Inconclusive", false},
+        {Bk::TxKind::Identify, "Identify", omgp::OP_IDENTIFY, "Unreachable", true},
+        {Bk::TxKind::ReadDesc, "ReadDesc", omgp::OP_READ_DESC, "Unreachable", true},
+        {Bk::TxKind::EventDrain, "EventDrain", omgp::OP_GET_EVENT, "Unreachable", true},
+        {Bk::TxKind::ParamSet, "ParamSet", omgp::OP_SET_PARAM, "Inconclusive", true},
+        {Bk::TxKind::ParamGet, "ParamGet", omgp::OP_GET_PARAM, "Inconclusive", true},
+        {Bk::TxKind::SelectChannel, "SelectChannel", omgp::OP_SELECT_CHANNEL, "Inconclusive", true},
     };
     struct CodeRow {
         uint8_t code;
@@ -628,8 +639,8 @@ TEST_CASE("#1350: the allowlist does not consult the request kind — one verdic
             const std::vector<uint8_t> msg = {omgp::OP_ERROR, node, 0x00u, 0x03u, 0x01u, c.code};
             std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
             std::memcpy(exact.get(), msg.data(), msg.size());
-            CHECK(std::string(Bk::classify(rig.engine(), k.kind, exact.get(), msg.size())) ==
-                  expect);
+            CHECK(std::string(Bk::classify(rig.engine(), k.kind, k.request_opcode, exact.get(),
+                                           msg.size())) == expect);
             if (k.module_addressed && std::string(expect) == "Alive") {
                 ++module_addressed_alive;
             }
@@ -670,7 +681,6 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): the classifier's verdict p
     Rig rig;
     const uint8_t node = omgp::ADDR_module_min;
     for (const Request& r : requests) {
-        Bk::set_request_opcode(rig.engine(), r.opcode);
         auto verdict = [&](uint8_t opcode, uint8_t flags, const std::vector<uint8_t>& payload) {
             std::vector<uint8_t> msg = {opcode, node, 0x00u, flags,
                                         static_cast<uint8_t>(payload.size())};
@@ -678,7 +688,8 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): the classifier's verdict p
             // Sized EXACTLY, so an over-read is an ASan finding rather than a silent pass.
             std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
             std::memcpy(exact.get(), msg.data(), msg.size());
-            return std::string(Bk::classify(rig.engine(), r.kind, exact.get(), msg.size()));
+            return std::string(
+                Bk::classify(rig.engine(), r.kind, r.opcode, exact.get(), msg.size()));
         };
         const std::vector<uint8_t> alive_code = {omgp::ERR_BAD_PAYLOAD};
         const std::vector<uint8_t> absent_code = {omgp::ERR_UNKNOWN_TARGET};
@@ -698,7 +709,8 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): the classifier's verdict p
         for (const uint8_t flags : {rsp, uint8_t{0xFDu}}) {
             INFO("CONTROL: request " << r.name << ", flags " << static_cast<unsigned>(flags));
             CHECK(verdict(r.opcode, flags, {}) == "Alive");
-            CHECK(verdict(0xFEu, flags, {}) == "Alive");
+            // "Alive" until #1396: an answer to some other request proves nothing about this one.
+            CHECK(verdict(0xFEu, flags, {}) == "Inconclusive");
         }
         for (const uint8_t flags : {rsp, both, uint8_t{0xFDu}, uint8_t{0xFFu}}) {
             INFO("CONTROL: request " << r.name << ", ERROR flags " << static_cast<unsigned>(flags));
@@ -751,5 +763,105 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an a
         CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 1u);
         CHECK_FALSE(Bk::node(rig.engine(), node).offline);
         CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+    }
+}
+
+// =================================================================================================
+// #1396: an answer proves the module alive only under the opcode of the request it answers.
+// protocol-l3 §3.1 defines each response format for its own opcode, so any other opcode but ERROR
+// is no conforming answer to this request: evidence of nothing (CLAUDE.md rule 7), not of absence.
+// =================================================================================================
+
+TEST_CASE("#1396 (protocol-l3 §3/§3.1): of the 256 opcodes an answer can carry, only the request's "
+          "own and ERROR are evidence, for every module-addressed request") {
+    struct Request {
+        Bk::TxKind kind;
+        const char* name;
+        uint8_t opcode;
+        const char* unknown_target; // ERR_UNKNOWN_TARGET's per-request reading (#1350), unchanged
+    };
+    const Request requests[] = {
+        {Bk::TxKind::Identify, "Identify", omgp::OP_IDENTIFY, "Unreachable"},
+        {Bk::TxKind::ReadDesc, "ReadDesc", omgp::OP_READ_DESC, "Unreachable"},
+        {Bk::TxKind::EventDrain, "EventDrain", omgp::OP_GET_EVENT, "Unreachable"},
+        {Bk::TxKind::ParamSet, "ParamSet", omgp::OP_SET_PARAM, "Inconclusive"},
+        {Bk::TxKind::ParamGet, "ParamGet", omgp::OP_GET_PARAM, "Inconclusive"},
+        {Bk::TxKind::SelectChannel, "SelectChannel", omgp::OP_SELECT_CHANNEL, "Inconclusive"},
+    };
+    // An empty body, and one byte an ERROR reads as its code. The bytes are the same for all 256
+    // opcodes, so the opcode alone decides.
+    const std::vector<uint8_t> payloads[] = {
+        {}, {omgp::ERR_BAD_PAYLOAD}, {omgp::ERR_UNKNOWN_TARGET}};
+    // 0xFD: every reserved flag bit set as well. They are ignored (protocol-l3 §3, rule 7).
+    const uint8_t flag_bytes[] = {omgp::FLAG_response, 0xFDu};
+    const uint8_t node = omgp::ADDR_module_min;
+    Rig rig;
+    for (const Request& r : requests) {
+        for (const uint8_t flags : flag_bytes) {
+            for (const std::vector<uint8_t>& payload : payloads) {
+                for (unsigned op = 0; op <= 0xFFu; ++op) {
+                    std::string expect = "Inconclusive";
+                    if (op == r.opcode) {
+                        expect = "Alive";
+                    } else if (op == omgp::OP_ERROR && !payload.empty()) {
+                        expect = payload[0] == omgp::ERR_BAD_PAYLOAD ? "Alive" : r.unknown_target;
+                    }
+                    std::vector<uint8_t> msg = {static_cast<uint8_t>(op), node, 0x00u, flags,
+                                                static_cast<uint8_t>(payload.size())};
+                    msg.insert(msg.end(), payload.begin(), payload.end());
+                    // Sized EXACTLY, so an over-read is an ASan finding, not a silent pass.
+                    std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
+                    std::memcpy(exact.get(), msg.data(), msg.size());
+                    INFO("request " << r.name << ", answer opcode " << op << ", flags "
+                                    << static_cast<unsigned>(flags) << ", payload bytes "
+                                    << payload.size());
+                    CHECK(std::string(Bk::classify(rig.engine(), r.kind, r.opcode, exact.get(),
+                                                   msg.size())) == expect);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("#1396 (protocol-l3 §3.1, trunk §7/§8): an answer under another request's opcode revives "
+          "no delivered NodeOffline, moves no failure run and drops no held silence; the same "
+          "bytes under GET_EVENT do") {
+    // Opcodes of other requests, and one this build does not allocate. The body is a valid
+    // empty-queue GET_EVENT answer throughout, so only the opcode byte differs.
+    const uint8_t foreign[] = {omgp::OP_IDENTIFY, omgp::OP_GET_STATUS, omgp::OP_SET_PARAM,
+                               omgp::OP_PING, 0xFEu};
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    for (const uint8_t opcode : foreign) {
+        INFO("answer opcode " << static_cast<unsigned>(opcode));
+        Rig rig;
+        const uint8_t node = offline_then_answered_with(rig, omgp::ERR_INTERNAL); // neutral
+        const unsigned failures = Bk::node(rig.engine(), node).consecutive_failures;
+        REQUIRE(failures >= omgp::TRUNK_suspect_after_failures);
+        // A silence held for its bracket: the backplane's own next outcome is to decide it.
+        Bk::silent_get_event(rig.engine(), bp, node);
+        REQUIRE(Bk::node(rig.engine(), node).silence_unattributed);
+
+        std::vector<uint8_t> msg = {opcode, node,           0x00u, omgp::FLAG_response,
+                                    0x02u,  omgp::EVT_NONE, 0x00u};
+        for (unsigned i = 0; i < 2u * omgp::TRUNK_suspect_after_failures; ++i) {
+            Bk::answer_get_event(rig.engine(), bp, node, msg.data(), msg.size());
+        }
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
+        CHECK(Bk::node(rig.engine(), node).offline);
+        CHECK(Bk::node(rig.engine(), node).suspect_or_worse);
+        CHECK(Bk::node(rig.engine(), node).consecutive_failures == failures);
+        CHECK(Bk::node(rig.engine(), node).silence_unattributed);
+        CHECK(rig.recorder().count(LifecycleKind::NodeSuspect) == 1u);
+        CHECK(rig.recorder().count(LifecycleKind::NodeOffline) == 1u);
+
+        // CONTROL: one byte apart, the module's own answer to this very request.
+        msg[0] = omgp::OP_GET_EVENT;
+        Bk::answer_get_event(rig.engine(), bp, node, msg.data(), msg.size());
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 1u);
+        CHECK_FALSE(Bk::node(rig.engine(), node).offline);
+        CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+        CHECK_FALSE(Bk::node(rig.engine(), node).silence_unattributed);
     }
 }
