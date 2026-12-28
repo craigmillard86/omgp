@@ -168,9 +168,11 @@ module — it is re-condemned and reported NodeOffline, not reported live once p
 
 **Which bridged `ERROR` codes are proof of life** *(Amended 2026-12-22, #1350: maintainer ruling
 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 2)*: a
-module-addressed answer that is not an `ERROR` is the module's own and is proof of life. Of the
-`ERROR` codes, **only** `ERR_BAD_PAYLOAD`, `ERR_UNKNOWN_OPCODE` and `ERR_NOT_PERMITTED` are: each
-shows the module parsed the request. `ERR_INTERNAL` is neutral (no evidence either way), because
+module-addressed answer that carries the request's own opcode is the module's own and is proof of
+life; one under any other opcode but `ERROR` answers some other request and is neutral *(Amended
+2026-12-28, #1396; `docs/OPEN-QUESTIONS.md` 2026-12-28, pending)*. Of the `ERROR` codes, **only**
+`ERR_BAD_PAYLOAD`, `ERR_UNKNOWN_OPCODE` and `ERR_NOT_PERMITTED` are: each shows the module parsed
+the request. `ERR_INTERNAL` is neutral (no evidence either way), because
 trunk §8 lets a backplane answer "the applicable protocol error ... on the module's behalf" and an
 internal fault is one a bridge can report as readily as a module. A code the YAML does not allocate
 is neutral too (the codec refuses it, rule 7), and a code allocated later is neutral by default
