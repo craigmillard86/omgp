@@ -290,11 +290,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     uint32_t discarded_responses(uint8_t src) const;
     uint32_t discarded_responses_unattributed() const;
 
-    // protocol-l3 §3 addressee rule (#1356): how many answers to a GET_PARAM, SET_PARAM, IDENTIFY
-    // or BP_SLOT_MAP this engine REFUSED because their node_id (the response's source) was not the
-    // node the request was addressed to, keyed by the answering `src`. Counts only answers the
-    // receiver rule above let through, so no answer is in both counters. Total for any uint8_t in
-    // the same way, with the same bus-level counter for a `src` that has no entry.
+    // protocol-l3 §3 addressee rule (#1356): how many answers to a GET_PARAM, SET_PARAM, IDENTIFY,
+    // BP_SLOT_MAP or GET_EVENT (#1530) this engine REFUSED because their node_id (the response's
+    // source) was not the node the request was addressed to, keyed by the answering `src`. Counts
+    // only answers the receiver rule above let through, so no answer is in both counters. Total for
+    // any uint8_t in the same way, with the same bus-level counter for a `src` that has no entry.
     uint32_t misaddressed_answers(uint8_t src) const;
     uint32_t misaddressed_answers_unattributed() const;
 
