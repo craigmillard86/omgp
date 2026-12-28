@@ -2131,6 +2131,17 @@ void CoreEngine::note_request_signature(uint8_t opcode, const uint8_t* payload, 
     tx_payload_crc_ = len == 0u ? 0u : l3::descriptor_crc(payload, len);
 }
 
+bool CoreEngine::reads_as_answer(const l3::Header& hdr, uint8_t request_opcode) {
+    // protocol-l3 §3.1 (amended 2026-12-22, ruling item 11), the two rules param_answer_payload()
+    // applies to a parameter answer, for every other site that reads one. Judged here and not in
+    // l3/, whose codecs are direction-agnostic. Total for any bytes by construction: it reads only
+    // a header l3::decode_message() produced (CLAUDE.md rule 7).
+    if ((hdr.flags & FLAG_response) == 0u) {
+        return false;
+    }
+    return hdr.opcode != request_opcode || (hdr.flags & FLAG_error) == 0u;
+}
+
 BusyState* CoreEngine::busy_state(uint8_t node_id) {
     const size_t bp = backplane_index(node_id);
     if (bp != kNoNodeIndex) {
@@ -2241,6 +2252,47 @@ CoreEngine::BusyVerdict CoreEngine::account_busy(const link::FrameFields& respon
         }
         s->undecodable_run = 0;
         return BusyVerdict::UndecodableRun;
+    }
+    if (!reads_as_answer(hdr, tx_opcode_)) {
+        // protocol-l3 §3.1 (ruling item 11, #1367): not an answer, so not the "valid response"
+        // trunk §7 keys every recovery on. No count, interval, back-off or `exhausted` flag is
+        // touched: one such message per budget window would otherwise reset them and make §7's
+        // persistent-busy bound unreachable — the evasion closed above for unreadable frames, one
+        // flag bit lower. Demonstrated by `#1367 ...: budget-1 busies and one ERROR without the
+        // response flag, repeated, still reach SUSPECT ...`.
+        //
+        // It IS counted in §7's run, with the undecodable class (red team BLOCKING-01/02 on PR
+        // #1538). §3.1 forbids reading this message as an answer, so the host learns from it
+        // exactly what it learns from bytes no message can be read from — and §7 "Undecodable
+        // answers" (amended 2026-12-22, #1240) already rules what that is worth:
+        // TRUNK_suspect_after_failures in a row are ONE failed transaction, any valid answer
+        // restarts the run. Without this nothing bounded a node that sends nothing else, and an
+        // ERR_BUSY with bit0 clear — counted against the budget before #1367 — would have lost the
+        // bound it had. §3.1's malformed rule ("the host treats it as a failed request") is
+        // honoured here in the only currency these eight sites have; the parameter path keeps its
+        // own, application-visible one (param_failure(kParamFailureNoErrorCode)).
+        //
+        // §7 names this class since the ruling of 2026-12-27 (docs/OPEN-QUESTIONS.md, #1367). It
+        // can only ever charge a node that broke §3.1: every conforming answer carries bit0.
+        //
+        // ONE run for both classes, deliberately: two counters would let a node alternate the two
+        // shapes and complete neither. Demonstrated by `#1367 ...: alternating an undecodable
+        // answer with one that is not an answer is bounded ...`.
+        //
+        // Tested AFTER the undecodable arm, so an OP_ERROR with no body stays in that class
+        // whatever its flags say.
+        if (s == nullptr) {
+            // No record to count a run in. Still charged neither way — NOT the undecodable arm's
+            // Untracked, which complete_request() credits as an answer: a message that is not a
+            // response must not ENROL an address. Demonstrated by `#1367 ...: it recovers neither
+            // a SUSPECT nor an OFFLINE node and enrols nobody`.
+            return BusyVerdict::NotAnAnswer;
+        }
+        if (++s->undecodable_run < TRUNK_suspect_after_failures) {
+            return BusyVerdict::NotAnAnswer;
+        }
+        s->undecodable_run = 0;
+        return BusyVerdict::NotAnAnswerRun;
     }
     if (s == nullptr) {
         return is_busy ? BusyVerdict::Untracked : BusyVerdict::NotBusy;
@@ -2403,12 +2455,24 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // "identifying" half of `#1240 ...: through the real scheduler and link::Master ...`, which
     // fails if `undecodable` below is conditioned on own_behalf. A healthy bridge in front of a
     // garbling module loses nothing: its own polls are readable and score it.
+    //
+    // A message protocol-l3 §3.1 does not let the host read as an answer (#1367) is reported the
+    // same way, bridged or not, and counts in the same run: the host read no answer out of it, so
+    // it is no more evidence than bytes it could not read at all. A trunk node whose OWN answers
+    // are nothing else therefore reaches SUSPECT and OFFLINE like a garbling or a silent one (trunk
+    // §7, ruling 2026-12-27, #1367). A MODULE that sends nothing else does not yet: its completed
+    // run is charged to nobody here, and #1521 is to charge it to the module.
     const bool own_behalf = tx_node_ == tx_addr_;
-    const bool undecodable =
-        busy == BusyVerdict::Undecodable || busy == BusyVerdict::UndecodableRun;
-    if (own_behalf && (busy == BusyVerdict::Exhausted || busy == BusyVerdict::UndecodableRun)) {
+    // Neither a valid response nor, by itself, a failed transaction (§7).
+    const bool no_answer_read =
+        busy == BusyVerdict::Undecodable || busy == BusyVerdict::UndecodableRun ||
+        busy == BusyVerdict::NotAnAnswer || busy == BusyVerdict::NotAnAnswerRun;
+    // The answer that completed a run of them: ONE failed transaction (§7).
+    const bool completed_run =
+        busy == BusyVerdict::UndecodableRun || busy == BusyVerdict::NotAnAnswerRun;
+    if (own_behalf && (busy == BusyVerdict::Exhausted || completed_run)) {
         health_.on_result(tx_addr_, false, now_us);
-    } else if (!undecodable && !(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
+    } else if (!no_answer_read && !(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
         health_.on_result(tx_addr_, answered, now_us);
     }
 
@@ -2622,8 +2686,9 @@ void CoreEngine::on_status_block(const link::MasterEvent& ev, uint64_t now_us) {
     // protocol-l3 §3.1: an ERROR answer is opcode OP_ERROR with flags.error set, not a status
     // block. A target that refuses the poll reports no events this superframe; the next poll of
     // the same address re-reads the same LEVEL (FR-015 is "the most recent poll's count"), so
-    // nothing is lost by declining to interpret this one.
-    if (hdr.opcode != OP_GET_STATUS) {
+    // nothing is lost by declining to interpret this one. Nor is a message that is no response, or
+    // a GET_STATUS marked as an error (§3.1, ruling item 11, #1367).
+    if (hdr.opcode != OP_GET_STATUS || !reads_as_answer(hdr, OP_GET_STATUS)) {
         return;
     }
     l3::StatusBlock blk{};
@@ -2756,6 +2821,11 @@ void CoreEngine::on_event_drain(const link::MasterEvent& ev, uint64_t now_us) {
     l3::Bytes payload{};
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
         return; // CLAUDE.md rule 7: an answer this host cannot read is ignored, never fatal
+    }
+    if (!reads_as_answer(hdr, OP_GET_EVENT)) {
+        // protocol-l3 §3.1 (ruling item 11, #1367): no response, or malformed. No event is read
+        // from it and FR-026's run is neither extended nor ended; the next poll asks again.
+        return;
     }
     if (hdr.opcode != OP_GET_EVENT) {
         // An ERROR answer — trunk §8 MANDATES ERR_BUSY from a bridge whose module bus is not
@@ -2950,8 +3020,10 @@ void CoreEngine::on_slot_map(const link::MasterEvent& ev, uint64_t now_us) {
     }
     // protocol-l3 §3.1: an ERROR answer is opcode OP_ERROR with flags.error set, not a
     // BP_SLOT_MAP payload. A backplane that refuses the poll is simply not reconciled this
-    // superframe; its occupancy is absolute state and re-converges on the next one.
-    if (hdr.opcode != OP_BP_SLOT_MAP) {
+    // superframe; its occupancy is absolute state and re-converges on the next one. The same goes
+    // for a message that is no response, or a BP_SLOT_MAP marked as an error (§3.1, ruling item 11,
+    // #1367): no slot is assigned or released on it.
+    if (hdr.opcode != OP_BP_SLOT_MAP || !reads_as_answer(hdr, OP_BP_SLOT_MAP)) {
         return;
     }
     l3::BpSlotMapResp resp{};
@@ -2973,11 +3045,13 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
         return;
     }
-    if (hdr.opcode != OP_IDENTIFY) {
+    if (hdr.opcode != OP_IDENTIFY || !reads_as_answer(hdr, OP_IDENTIFY)) {
         // trunk §8: a backplane answers on a slot's behalf — ERR_UNKNOWN_TARGET for a slot with
         // no live module, ERR_BUSY while the module bus is still working — rather than holding
         // the trunk response open. Either is a valid L2 answer and not an identity: the node
-        // stays Identifying and the next superframe's scan tries again (User Story 1 AS3).
+        // stays Identifying and the next superframe's scan tries again (User Story 1 AS3). So does
+        // one whose "identity" came in a message that is no response, or marked as an error
+        // (protocol-l3 §3.1, ruling item 11, #1367).
         return;
     }
     l3::IdentifyResp resp{};
@@ -3068,9 +3142,11 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     l3::Header hdr{};
     l3::Bytes payload{};
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok ||
-        hdr.opcode != OP_READ_DESC) {
-        // An ERROR answer (trunk §8) or an undecodable one: re-ask for the SAME offset. The
-        // request is idempotent (CLAUDE.md rule 2) and the entry keeps what it already holds.
+        hdr.opcode != OP_READ_DESC || !reads_as_answer(hdr, OP_READ_DESC)) {
+        // An ERROR answer (trunk §8), an undecodable one, or a chunk in a message that is no
+        // response or is marked as an error (protocol-l3 §3.1, ruling item 11, #1367): re-ask for
+        // the SAME offset. The request is idempotent (CLAUDE.md rule 2) and the entry keeps what it
+        // already holds.
         // No byte was added, so this node has spent its one chunk attempt for this superframe —
         // trunk §8 MANDATES ERR_BUSY for a bridge whose module bus is not ready (CLAUDE.md rule
         // 6) and trunk §10.5 leaves a persistent busy unbounded at L2, so an endlessly refused
@@ -4177,6 +4253,11 @@ void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
     if (l3::decode_message(ev.response.payload, ev.response.len, hdr, payload) != l3::Status::Ok) {
         return; // unreadable: evidence of nothing (CLAUDE.md rule 7); the deadline still stands
     }
+    if (!reads_as_answer(hdr, OP_SELECT_CHANNEL)) {
+        // protocol-l3 §3.1 (ruling item 11, #1367): no response, or malformed. It neither refuses
+        // the switch nor accepts it, so the deadline still stands here too.
+        return;
+    }
     if (hdr.opcode != OP_ERROR) {
         return; // protocol-l3 §3.2's acceptance: completion is the drained CHANNEL_SETTLED
     }
@@ -4805,6 +4886,11 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const
         // An answer this host cannot read is evidence of NOTHING (CLAUDE.md rule 7). The frame was
         // still answered at L2, so trunk §7's own view of the backplane is unaffected; about the
         // module behind it this host learns neither that it answered nor that it did not.
+        return ModuleEvidence::Inconclusive;
+    }
+    if (!reads_as_answer(hdr, tx_opcode_)) {
+        // protocol-l3 §3.1 (ruling item 11, #1367): not a response, or a malformed one, so evidence
+        // of nothing either. It must not clear a failure run or revive a delivered NodeOffline.
         return ModuleEvidence::Inconclusive;
     }
     if (hdr.opcode != OP_ERROR) {

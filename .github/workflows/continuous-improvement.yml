@@ -66,6 +66,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # Stage 7 reads the history of the governance files themselves
+          # The agent can read any file, and the checkout would store the job's credential in one (#1541).
+          persist-credentials: false
       # THE AGENT HOLDS NO WRITE CAPABILITY OF ANY KIND.
       #
       # NO `Bash(gh issue create*)`, removed after the second review round on #125: its

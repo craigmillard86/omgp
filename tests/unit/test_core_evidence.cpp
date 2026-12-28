@@ -146,6 +146,29 @@ struct CoreEngineTestSeam {
         }
         return "?";
     }
+    // #1367: the opcode of the request the classifier judges an answer against, as
+    // begin_request() records it.
+    static void set_request_opcode(CoreEngine& engine, uint8_t opcode) {
+        engine.note_request_signature(opcode, nullptr, 0);
+    }
+    // #1367: one GET_EVENT to (addr, node) concluded with `msg` as its answer: the state
+    // begin_request() leaves and the call link::Master's terminal event makes. For the answers the
+    // mock cannot build, whose flags always conform.
+    static void answer_get_event(CoreEngine& engine, uint8_t addr, uint8_t node, const uint8_t* msg,
+                                 size_t len) {
+        engine.tx_kind_ = CoreEngine::TxKind::EventDrain;
+        engine.tx_addr_ = addr;
+        engine.tx_node_ = node;
+        engine.note_request_signature(OP_GET_EVENT, nullptr, 0);
+        omgp::link::MasterEvent ev{};
+        ev.kind = omgp::link::MasterEvent::Answered;
+        ev.response.src = addr;
+        ev.response.dst = omgp::ADDR_host;
+        ev.response.response = true;
+        ev.response.payload = msg;
+        ev.response.len = static_cast<uint8_t>(len);
+        engine.complete_request(ev, engine.tx_issued_us_);
+    }
 };
 } // namespace omgp::core
 
@@ -616,4 +639,117 @@ TEST_CASE("#1350: the allowlist does not consult the request kind — one verdic
     // module-addressed kinds. A narrowing that leaves fewer of them Alive fails above; this
     // counts that the table still ASKS for all eighteen.
     CHECK(module_addressed_alive == 18u);
+}
+
+// =================================================================================================
+// #1367: protocol-l3 §3.1's response/error-flag rules at the classifier. A message with bit0 clear
+// "is not a response and is not read as an answer", and one carrying the request's own opcode with
+// bit1 set is malformed. Neither proves the module alive, nor absent.
+// =================================================================================================
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): the classifier's verdict per flags byte — a "
+          "message that is not an answer is Inconclusive for every module-addressed request") {
+    const uint8_t rsp = omgp::FLAG_response;
+    const uint8_t err = omgp::FLAG_error;
+    const uint8_t both = static_cast<uint8_t>(rsp | err);
+    struct Request {
+        Bk::TxKind kind;
+        const char* name;
+        uint8_t opcode;
+        const char* unknown_target; // the per-request reading of ERR_UNKNOWN_TARGET, unchanged
+    };
+    const Request requests[] = {
+        {Bk::TxKind::Identify, "Identify", omgp::OP_IDENTIFY, "Unreachable"},
+        {Bk::TxKind::ReadDesc, "ReadDesc", omgp::OP_READ_DESC, "Unreachable"},
+        {Bk::TxKind::EventDrain, "EventDrain", omgp::OP_GET_EVENT, "Unreachable"},
+        {Bk::TxKind::ParamSet, "ParamSet", omgp::OP_SET_PARAM, "Inconclusive"},
+        {Bk::TxKind::ParamGet, "ParamGet", omgp::OP_GET_PARAM, "Inconclusive"},
+        {Bk::TxKind::SelectChannel, "SelectChannel", omgp::OP_SELECT_CHANNEL, "Inconclusive"},
+    };
+    const uint8_t not_a_response[] = {0x00u, err, 0xFEu};
+    Rig rig;
+    const uint8_t node = omgp::ADDR_module_min;
+    for (const Request& r : requests) {
+        Bk::set_request_opcode(rig.engine(), r.opcode);
+        auto verdict = [&](uint8_t opcode, uint8_t flags, const std::vector<uint8_t>& payload) {
+            std::vector<uint8_t> msg = {opcode, node, 0x00u, flags,
+                                        static_cast<uint8_t>(payload.size())};
+            msg.insert(msg.end(), payload.begin(), payload.end());
+            // Sized EXACTLY, so an over-read is an ASan finding rather than a silent pass.
+            std::unique_ptr<uint8_t[]> exact(new uint8_t[msg.size()]);
+            std::memcpy(exact.get(), msg.data(), msg.size());
+            return std::string(Bk::classify(rig.engine(), r.kind, exact.get(), msg.size()));
+        };
+        const std::vector<uint8_t> alive_code = {omgp::ERR_BAD_PAYLOAD};
+        const std::vector<uint8_t> absent_code = {omgp::ERR_UNKNOWN_TARGET};
+        for (const uint8_t flags : not_a_response) {
+            INFO("request " << r.name << ", flags " << static_cast<unsigned>(flags));
+            CHECK(verdict(r.opcode, flags, {}) == "Inconclusive");
+            CHECK(verdict(0xFEu, flags, {}) == "Inconclusive");
+            CHECK(verdict(omgp::OP_ERROR, flags, alive_code) == "Inconclusive");
+            CHECK(verdict(omgp::OP_ERROR, flags, absent_code) == "Inconclusive");
+        }
+        for (const uint8_t flags : {both, uint8_t{0xFFu}}) {
+            INFO("request " << r.name << ", MALFORMED flags " << static_cast<unsigned>(flags));
+            CHECK(verdict(r.opcode, flags, {}) == "Inconclusive");
+        }
+        // CONTROLS: the same bytes as conforming answers. The classifier reads the opcode, not the
+        // payload, so an empty one stands for every success payload.
+        for (const uint8_t flags : {rsp, uint8_t{0xFDu}}) {
+            INFO("CONTROL: request " << r.name << ", flags " << static_cast<unsigned>(flags));
+            CHECK(verdict(r.opcode, flags, {}) == "Alive");
+            CHECK(verdict(0xFEu, flags, {}) == "Alive");
+        }
+        for (const uint8_t flags : {rsp, both, uint8_t{0xFDu}, uint8_t{0xFFu}}) {
+            INFO("CONTROL: request " << r.name << ", ERROR flags " << static_cast<unsigned>(flags));
+            CHECK(verdict(omgp::OP_ERROR, flags, alive_code) == "Alive");
+            CHECK(verdict(omgp::OP_ERROR, flags, absent_code) == r.unknown_target);
+            CHECK(verdict(omgp::OP_ERROR, flags, {lowest_unallocated_error_code()}) ==
+                  "Inconclusive");
+            CHECK(verdict(omgp::OP_ERROR, flags,
+                          std::vector<uint8_t>(omgp::LIMIT_error_detail_max + 2u,
+                                               omgp::ERR_BAD_PAYLOAD)) == "Inconclusive");
+        }
+    }
+}
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a message that is not an answer revives no "
+          "delivered NodeOffline and clears no failure run; the conforming twin does") {
+    const uint8_t rsp = omgp::FLAG_response;
+    const uint8_t err = omgp::FLAG_error;
+    const uint8_t both = static_cast<uint8_t>(rsp | err);
+    struct Shape {
+        const char* what;
+        uint8_t opcode;
+        uint8_t flags;
+        uint8_t control_flags;
+        std::vector<uint8_t> payload;
+    };
+    const std::vector<uint8_t> empty_queue = {omgp::EVT_NONE, 0x00u};
+    const Shape shapes[] = {
+        {"an ERROR with bit1 only", omgp::OP_ERROR, err, both, {omgp::ERR_BAD_PAYLOAD}},
+        {"an event with neither bit", omgp::OP_GET_EVENT, 0x00u, rsp, empty_queue},
+        {"MALFORMED: an event with both bits", omgp::OP_GET_EVENT, both, rsp, empty_queue},
+    };
+    for (const Shape& s : shapes) {
+        CAPTURE(s.what);
+        Rig rig;
+        const uint8_t node = offline_then_answered_with(rig, omgp::ERR_INTERNAL); // neutral
+        const unsigned failures = Bk::node(rig.engine(), node).consecutive_failures;
+        std::vector<uint8_t> msg = {s.opcode, node, 0x00u, s.flags,
+                                    static_cast<uint8_t>(s.payload.size())};
+        msg.insert(msg.end(), s.payload.begin(), s.payload.end());
+        Bk::answer_get_event(rig.engine(), omgp::ADDR_backplane_min, node, msg.data(), msg.size());
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 0u);
+        CHECK(Bk::node(rig.engine(), node).offline);
+        CHECK(Bk::node(rig.engine(), node).consecutive_failures == failures);
+
+        msg[3] = s.control_flags;
+        Bk::answer_get_event(rig.engine(), omgp::ADDR_backplane_min, node, msg.data(), msg.size());
+        rig.engine().drain_callbacks();
+        CHECK(rig.recorder().count(LifecycleKind::NodeRecovered) == 1u);
+        CHECK_FALSE(Bk::node(rig.engine(), node).offline);
+        CHECK(Bk::node(rig.engine(), node).consecutive_failures == 0u);
+    }
 }

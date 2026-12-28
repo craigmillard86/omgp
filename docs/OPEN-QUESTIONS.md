@@ -10499,6 +10499,86 @@ amendments ride with this entry's PR. **Supersedes:** none. **Related:** #1461, 
 
 ---
 
+## 2026-12-27 — #1367: what bounds a node that sends only messages that are not answers
+
+**Context.** `docs/protocol-l3.md` §3.1 (amended 2026-12-22, ruling item 11) says that a message with
+flags bit0 clear "is not a response and is not read as an answer", and that a response carrying the
+request's own opcode with bit1 set is malformed — "the host treats it as a failed request with no
+error code and does not interpret its payload". #1367 applies both rules wherever host-core reads an
+answer: such a message resets no `ERR_BUSY` budget, is no valid response, and its payload is not
+read. That closes the evasion the issue is about — one such message per budget window no longer hides
+a node that is otherwise always busy.
+
+**The question.** Trunk §7 does not name this class. Its "Undecodable answers" bullet covers an
+answer "from which no L3 message can be read", and one *can* be read from these. So what, if
+anything, bounds a backplane that is ENROLLED and from then on sends **nothing but** such messages?
+
+**Options:** (a) leave it unbounded. (b) Count these messages in §7's undecodable run, so that
+`link_trunk.suspect_after_failures` of them in a row are one failed transaction. (c) Make each one a
+failed transaction in its own right.
+
+**Default taken: (b)**, as the safe default (CLAUDE.md "proceed only if a safe default exists"), with
+the extension of §7's class put for ruling here. (a) was taken in the first cut of PR #1538 and
+withdrawn after the red-team round on it: under (a) nothing at all bounded the class, no report
+reached L4 (spec FR-022), and one shape **lost a bound it had before #1367** — an `ERR_BUSY` with
+bit0 clear used to count against the busy budget, so a node sending only those was backed off and
+went OFFLINE. Losing a bound is not a cost this PR may accept on a human's behalf. (c) is the reading
+closest to §3.1's own word "failed", but it would be stricter on a node that did send something than
+§7 is on pure garbage, and §7's *rate* for an answer the host can make nothing of was ruled only days
+earlier (#1240): `suspect_after_failures` in a row are one failed transaction. (b) adopts that rate.
+
+**What (b) costs, stated plainly, because the human is being asked to ratify it:** §7's run now
+counts two classes, not one, so `BusyState::undecodable_run` covers both. A ruling for (a) or (c)
+would change `account_busy()`'s non-answer arm and the cases named below; a ruling for (b) should add
+the class to §7's bullet. Either way the bound exists meanwhile rather than being absent meanwhile.
+The two classes keep separate *verdicts* (`NotAnAnswer`/`NotAnAnswerRun` vs
+`Undecodable`/`UndecodableRun`) so the distinction survives the ruling; only §7's counter is shared,
+and it is shared because two counters can be alternated for ever (an undecodable answer, then a
+non-answer, then an undecodable answer …) and neither run would ever complete.
+
+**Readings made where the text is silent**, each open to correction in review:
+
+1. §3.1's "the host treats it as a failed request" is honoured, at the eight sites that have no
+   application-visible outcome, as §7's failure accounting at #1240's rate — not as one failed
+   transaction per message. The parameter path keeps the application-visible form the sentence's
+   "with no error code" names (`param_failure(kParamFailureNoErrorCode)`), unchanged by #1367. This
+   is the (b)-vs-(c) question above and the one most in need of a ruling.
+2. Such a message is no "readable answer" that ends a run of undecodable ones: §3.1 takes it out of
+   the class "answer" altogether, so §7's "with no readable answer between them" is not satisfied by
+   one. Under (b) it does not merely fail to end the run — it advances it.
+3. An `OP_ERROR` with no body stays in the undecodable class whatever its flags say. Judging the
+   flags first would have let a node leave §7's bound by clearing one bit.
+4. Bit1 on an opcode that is neither the request's own nor `ERROR` is still an answer. §3.1 does not
+   speak of it.
+5. The transaction still *happened* at L2. Its duration is still measured and charged to the budget
+   (spec FR-027), and a backplane's own such message still closes the bracket round a module's
+   silence, exactly as an undecodable one does. `settle_bridged_silence()` is unchanged.
+6. An id with no `BusyState` record has no run to count, and such a message is charged neither way
+   for it — in particular it must not ENROL an address. This differs from the undecodable arm's
+   `Untracked`, whose credit is the inherited weakness #1521 records.
+
+**Claim labels (CLAUDE.md rule 11).** That such a message resets no busy count, ends no back-off,
+clears no exhaustion, recovers nobody and is not the undecodable verdict is **demonstrated by** the
+`#1367` cases in `tests/unit/test_core_busy_budget.cpp`; so are readings 2, 3 and 6. That a node
+sending nothing but these reaches SUSPECT on its 9th and OFFLINE after the dwell — the `ERR_BUSY`
+with bit0 clear included — is **demonstrated by** `#1367 ...: a node answering nothing but messages
+that are not answers reaches SUSPECT on its 9th and OFFLINE after the dwell ...`, and that
+alternating the two classes is bounded by `#1367 ...: alternating an undecodable answer with one that
+is not an answer is bounded ...`. That only a node breaking §3.1 can be charged is **by construction**
+of `reads_as_answer()`, which is false only for a message lacking bit0 or carrying the request's own
+opcode with bit1 — neither of which a conforming answer is. Readings 4 and 5 are **by construction**
+of the diff and have no case of their own.
+
+**Ruling:** human, 2026-12-27: (b). Three such messages in a row are one failed transaction, in the same
+run as undecodable answers. This holds for a trunk node's own answers. A module's completed run, of
+either class, is #1521's. Reading 4 is not ratified: a follow-up issue takes it up.
+**Amends:** `docs/trunk-link-layer.md` §7 "Undecodable answers", in the same PR. **Supersedes:** none.
+**Related:** #1367, #1240, #1521, #1534, #999, #992, PR #1365, PR #1538,
+`docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1,
+`specs/003-host-core-engine/data-model.md` §3.
+
+---
+
 ## 2026-12-27 — #1511: the turns between discovery and the parameter ring as built, what each side waits, and three things left to a human
 
 **Context:** item 8 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry gives
