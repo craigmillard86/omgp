@@ -10576,3 +10576,17 @@ either class, is #1521's. Reading 4 is not ratified: a follow-up issue takes it 
 **Related:** #1367, #1240, #1521, #1534, #999, #992, PR #1365, PR #1538,
 `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1,
 `specs/003-host-core-engine/data-model.md` §3.
+
+## 2026-12-28 — the code review's timeout is raised to 45 minutes
+
+**Context:** the 2026-09-14 gate-budgets ruling (#153 items 1-2) set `review_timeout_minutes: 30`. On
+2026-12-27 that limit cut 3 of 29 full code reviews, and 2 more finished after 27 and 29 minutes
+(**measured**: the durations of the `review` jobs in the last 40 runs of `claude-review`, leaving out
+the runs that a new push cancelled earlier). A review that is cut gives no verdict and has to be run
+again whole.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent):
+`review_timeout_minutes: 45`. The other four budgets stay as ruled on 2026-09-14, and so does the value
+an unreadable config falls back to, 30. **Accepted cost:** a stuck review can run 15 minutes longer.
+**Amends:** the 2026-09-14 ruling, for this one key. **Supersedes:** none. **Related:** #153,
+`docs/GOVERNANCE.md` section 4 "Gate budgets", whose text describes the fallback and stays correct.
