@@ -69,7 +69,7 @@ Integrity is an L2 concern (CRC-16 on trunk frames, SMBus PEC on the module bus)
 
 Error codes (initial): `0x01` unknown opcode, `0x02` bad payload, `0x03` unknown param/channel, `0x04` busy/settling, `0x05` not permitted (e.g. rail not enabled), `0x06` internal fault.
 
-**Response and error flags** *(Amended 2026-12-22, maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 11; #999, #992)*: an ERROR is a node-to-host response and carries flags bit0 (response) **and** bit1 (error); a message with bit1 set and bit0 clear is not a response and is not read as an answer. A response that carries the *request's own* opcode with bit1 set is **malformed**: the host treats it as a failed request with no error code and does not interpret its payload.
+**Response and error flags** *(Amended 2026-12-22, maintainer ruling 2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 11; #999, #992)*: an ERROR is a node-to-host response and carries flags bit0 (response) **and** bit1 (error); a message with bit1 set and bit0 clear is not a response and is not read as an answer. A response that carries the *request's own* opcode with bit1 set is **malformed**: the host treats it as a failed request with no error code and does not interpret its payload. A response with bit1 set whose opcode is neither `ERROR` nor the request's own is malformed in the same way *(Amended 2026-12-28, maintainer ruling, #1540)*.
 
 Responses to SELECT_CHANNEL, SET_BYPASS and SET_PARAM carry an empty payload (acceptance); failures arrive as ERROR. The response layouts above were ruled 2026-08-28 (`docs/OPEN-QUESTIONS.md`) and remain provisional until exercised in the simulator; `protocol/omgp-protocol.yaml` `l3_payloads` is the machine-readable form.
 
@@ -89,7 +89,9 @@ callers must treat it as such rather than as a guaranteed diff. `slot_count` is 
 `limits.bp_slot_map_max_slots` (232 — the largest count whose two bitmaps still fit
 `limits.max_l3_payload`; distinct from `limits.max_slots_per_backplane`, §5's reference-design
 capacity, which this wire cap deliberately exceeds); a backplane advertising more is a protocol
-violation, refused `OutOfRange` rather than truncated. Bits at index `>= slot_count` within the
+violation, refused `OutOfRange` rather than truncated. The host gives node IDs to at most
+`limits.max_slots_per_backplane` (16) slots of one backplane; it reports the others and leaves them
+unused *(Amended 2026-12-28, maintainer ruling, #1558)*. Bits at index `>= slot_count` within the
 last byte of either bitmap (up to 7 per bitmap) are reserved: a backplane SHOULD leave them
 clear, and a host MUST ignore their value on receive rather than reject it — matching golden
 rule 7's forward-compatibility stance, not asserted as a shape violation (red team, PR #773

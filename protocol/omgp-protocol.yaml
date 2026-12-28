@@ -35,6 +35,9 @@ limits:
                                # (the larger of the two reference backplane types — preamp is
                                # capped at 4). Design guidance, not BP_SLOT_MAP's own wire cap —
                                # see bp_slot_map_max_slots below, deliberately larger.
+                               # The host gives node IDs to at most limits.max_slots_per_backplane
+                               # (16) slots of one backplane; it reports the others and leaves them
+                               # unused (ruling 2026-12-28, #1558).
   # R-01 (specs/003-host-core-engine, #676/T005), reconciled with F10's max_l3_payload split
   # (docs/OPEN-QUESTIONS.md 2026-09-21 "BP_SLOT_MAP wire format (R-01)"): the largest
   # slot_count whose two ceil(slot_count/8)-byte bitmaps (occupied, changed) still fit
