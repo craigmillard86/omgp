@@ -1849,6 +1849,7 @@ std::vector<NonAnswer> non_answers(uint8_t node) {
     const Msg error = internal_error_from(node);
     const Msg status = status_from(node);
     const Msg unknown = response(node, 0xFEu, nullptr, 0);
+    const Msg identify = response(node, omgp::OP_IDENTIFY, nullptr, 0);
     return {
         {"an ERROR with bit1 only", with_flags(error, kErr), with_flags(error, kBoth)},
         {"an ERROR with neither bit", with_flags(error, 0u), error},
@@ -1862,6 +1863,12 @@ std::vector<NonAnswer> non_answers(uint8_t node) {
          status},
         {"MALFORMED: that with every reserved bit too", with_flags(status, 0xFFu),
          with_flags(status, 0xFDu)},
+        // #1540: neither ERROR nor the request's own opcode, malformed in the same way.
+        {"MALFORMED: another opcode with bit0 and bit1", with_flags(unknown, kBoth), unknown},
+        {"MALFORMED: that with every reserved bit too", with_flags(unknown, 0xFFu),
+         with_flags(unknown, 0xFDu)},
+        {"MALFORMED: an allocated opcode the host did not ask", with_flags(identify, kBoth),
+         identify},
     };
 }
 
