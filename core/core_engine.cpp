@@ -2481,8 +2481,9 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // #1351 (maintainer ruling 2026-12-22, item 3): ONE failure, one party. A Discovered module's
     // silence that began after its backplane answered for itself is not charged here. It is held
     // until the backplane's next own outcome says whose it was — settle_bridged_silence(), and the
-    // long note below. Charged here as well, three such silences in one superframe (trunk §6:
-    // polls, then demand) declared SUSPECT a backplane that had answered every poll of its own. An
+    // long note below. Charged here as well, three of them between two of its
+    // polls (trunk §6 polls a backplane every few superframes when many are enrolled) declared
+    // SUSPECT a backplane that had answered every poll of its own. An
     // answer the addressee rule refused (#1356) is no silence and is charged here, at once.
     const bool held_silence = !answered && !misaddressed && !own_behalf && bp_idx != kNoNodeIndex &&
                               backplanes_[bp_idx].own_transaction_answered &&
