@@ -10700,20 +10700,81 @@ FR-020. **Supersedes:** the PENDING status of questions 1 to 3 in the 2026-12-27
 
 ---
 
+## 2026-12-28 — #1521: a module's run of answers that no answer can be read from, as built
+
+**Context.** The 2026-12-26 "#1240: a node that answers nothing but undecodable frames is bounded ..."
+entry says under "Not covered" that a *module* which sends nothing else behind a healthy bridge is
+still unbounded. This entry records how that was closed. It makes no ruling.
+
+**The rulings applied.** Item 1 of the 2026-12-27 "Maintainer rulings on five design choices" entry:
+
+> a module's completed run of undecodable answers is one failed transaction of that module's own. It
+> is scored as an exhausted `ERR_BUSY` budget is (`ModuleEvidence::Unreachable`) [...] It is never
+> charged to the backplane. Accepted cost: a noisy connection could get a good module reported as
+> failing.
+
+And the 2026-12-27 "#1367: what bounds a node that sends only messages that are not answers" entry,
+whose ruling says: "A module's completed run, of either class, is #1521's." The maintainer repeated on
+#1521 that the rule should cover both verdicts.
+
+**What was built.** One condition in `CoreEngine::complete_request()`: for a discovered module, the
+answer that completes a run (`UndecodableRun` or `NotAnAnswerRun`) is `ModuleEvidence::Unreachable`.
+Everything else was there already: the count (#1240, #1367), the thresholds and the dwell (R-03). No
+field, constant or event was added.
+
+**What restarts the run**, since the rulings leave it to trunk §7 and to item 2 of the 2026-12-22
+"Maintainer rulings on the f3-core backlog" entry:
+
+- Proof of life (that item's allowlist, or any answer that is not an `ERROR`) restarts the run and
+  clears the module's failures.
+- A neutral readable answer restarts the run and leaves the failures and SUSPECT as they were.
+- A timeout or a CRC failure does neither. It is attributed by the bridged-silence rule (item 3 of the
+  same 2026-12-22 entry), so the two charges are for different transactions.
+
+**One of #1521's criteria is not met as written.** It says that a neutral readable answer leaves the
+busy count, the interval and the exhausted flag unchanged, and names `ERR_INTERNAL`. Under the
+2026-12-21 ruling on #157 any valid answer other than `ERR_BUSY` resets all of them, and an `ERR_BUSY`
+adds to the count. That ruling is older, is out of #1521's scope, and was left alone. What holds, and
+is tested, is that the *unreadable* answers leave all of them unchanged.
+
+**Not covered.** An unreadable bridged answer for an id with no record of its own is still credited to
+the backplane as an answer (`BusyVerdict::Untracked`; reading 6 of the #1367 entry calls it the
+weakness "#1521 records"). #1521's text does not cover it: with no record there is no module to charge.
+No current call site can produce it, which is a control on the contents of `core/` and not a guarantee.
+
+**Claim labels (CLAUDE.md rule 11).** Healthy after the 8th and SUSPECT on the 9th, one failure per
+completed run, OFFLINE at the dwell and not one microsecond earlier, both classes and their
+alternation, what restarts the run, the backplane neither charged nor credited, and the unchanged
+cascade are each **demonstrated by** a `#1521` case in `tests/unit/test_core_evidence.cpp`; one drives
+the real scheduler and `link::Master`. That one unreadable answer is counted for one party only is **by
+construction**: `account_busy()` advances the run of the id the request named and no other. That no
+file under `link/` changed is **by construction** of the diff. The rig-level outcome in
+`tests/scenarios/f01h-module-undecodable-forever.yaml` is **not demonstrated**: that file is lint-only
+until F4's runner exists.
+
+**Ruling:** human, 2026-12-27, in the two entries named above. **Amends:** none by itself; the
+`research.md` R-03 and `data-model.md` §3 amendments ride with this entry's PR. **Supersedes:** the
+"Not covered" paragraph of the #1240 entry as far as it says such a module is still unbounded, and
+"Not built yet" in item 1 of the "five design choices" entry. **Related:** #1521, #1240, #1367, #1074,
+#1350, #157, #1534, `docs/trunk-link-layer.md` §5, §7 and §8, `docs/protocol-l3.md` §3.1, spec FR-022.
+
+---
+
 ## 2026-12-28 — #1396: an answer under another request's opcode is not proof that a module is alive
 
 **Context.** The 2026-12-19 entry "T043 (#714), review round 1: `ERR_UNKNOWN_TARGET` is 'unknown
 param/channel' ..." lists as `Alive` "any non-`ERROR` answer (only the module can produce an
-`IdentifyResp`, a descriptor chunk or a parameter value)", and `research.md` R-03 repeated it. The
-reason given holds only for the answer the request asked for. Nothing compared the two opcodes, so an
-`IDENTIFY` answer to a `GET_EVENT` revived a delivered `NodeOffline`. The 2026-12-22 ruling (item 2,
-#1350) is about `ERROR` codes and does not speak of this case; item 1, which the 2026-12-19 entry's
-ruling line points to, speaks of the `Discovered` gate.
+`IdentifyResp`, a descriptor chunk or a parameter value)". `research.md` R-03 and the #1521 entry above
+("or any answer that is not an `ERROR`") repeat it. The reason given holds only for the answer the
+request asked for. Nothing compared the two opcodes, so an `IDENTIFY` answer to a `GET_EVENT` revived a
+delivered `NodeOffline`. The 2026-12-22 ruling (item 2, #1350) is about `ERROR` codes and does not
+speak of this case; item 1, which the 2026-12-19 entry's ruling line points to, speaks of the
+`Discovered` gate.
 
 **Question.** What does a module-addressed answer prove when its opcode is neither the request's own
 nor `ERROR`?
 
-**Options:** (a) nothing: it advances no failure run and clears none. (b) The module is alive, as
+**Options:** (a) nothing: it advances no failure count and clears none. (b) The module is alive, as
 before. (c) It counts as a failed transaction of the module's.
 
 **Recommendation and default taken: (a)**, which is what #1396's acceptance criteria state.
@@ -10722,20 +10783,22 @@ request, and CLAUDE.md rule 7 ignores what is not understood. (c) would charge a
 that names neither party.
 
 **What (a) leaves as it was.** `account_busy()` still takes such an answer as trunk §7's valid
-response: it resets the node's `ERR_BUSY` budget and credits the backplane. Existing `#157` cases pin
-that, and #1540 holds the neighbouring question for the error-flagged shape. A module that sends
-nothing but such answers is therefore bounded by nothing: it is never reported SUSPECT. Before this
-change it was reported live, so no bound is lost. This is conformance and no control on a hostile
-backplane, which can forge the right opcode (`docs/THREAT-MODEL.md` §4.1).
+response: it resets the node's `ERR_BUSY` budget, restarts its run of unreadable answers and credits
+the backplane. Existing `#157` cases pin that, and #1540 holds the neighbouring question for the
+error-flagged shape. A module that sends nothing but such answers is therefore bounded by nothing: it
+is never reported SUSPECT. Before this change it was reported live, so no bound is lost. This is
+conformance and no control on a hostile backplane, which can forge the right opcode
+(`docs/THREAT-MODEL.md` §4.1).
 
 **Claim labels (CLAUDE.md rule 11).** That only the request's own opcode and `ERROR` are evidence,
 over all 256 opcode values and all six module-addressed requests, and that a foreign opcode leaves a
-delivered `NodeOffline`, the failure run and a held silence as they were, is **demonstrated by** the
-two `#1396` cases in `tests/unit/test_core_evidence.cpp`.
+delivered `NodeOffline`, the failure count and a held silence as they were, is **demonstrated by** the
+two `#1396` cases in `tests/unit/test_core_evidence.cpp`; that it restarts the run of unreadable
+answers, by its row in the `#1521 ...: a NEUTRAL readable answer ...` case there.
 `tests/scenarios/f3-bridged-opcode-not-alive.yaml` is lint-only until F4's runner exists and
 demonstrates nothing yet.
 
 **Ruling:** PENDING — human, on (a). **Amends:** `specs/003-host-core-engine/research.md` R-03, in the
-same PR. **Supersedes:** the quoted `Alive` clause of the 2026-12-19 entry named above, and nothing
-else in it. **Related:** #1396, #1350, #1367, #1403, #1452, #1521, #1540, PR #1377,
-`docs/protocol-l3.md` §3/§3.1, `docs/trunk-link-layer.md` §7/§8.
+same PR. **Supersedes:** the quoted `Alive` clauses of the 2026-12-19 entry and of the #1521 entry
+above, and nothing else in either. **Related:** #1396, #1350, #1367, #1403, #1452, #1521, #1540,
+PR #1377, `docs/protocol-l3.md` §3/§3.1, `docs/trunk-link-layer.md` §7/§8.
