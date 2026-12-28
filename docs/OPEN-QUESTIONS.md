@@ -11070,3 +11070,26 @@ module (protocol-l3 §3.1).
 GET/SET, `IDENTIFY` and `BP_SLOT_MAP`. `GET_STATUS`, `READ_DESC` and `SELECT_CHANNEL` stay unchecked.
 **Demonstrated by** `#1530: a GET_EVENT answer under another id than the module asked is refused ...`.
 **Supersedes:** none. **Related:** #1356, #1534, #158.
+
+---
+
+## 2026-12-28 — #1540: the error flag under an opcode nobody asked about is malformed too
+
+protocol-l3 §3.1 ruled on the error flag for `ERROR` and for the request's own opcode, and was silent on
+any other opcode. The host read such a response as a valid answer, so one per budget window cleared an
+always-busy node's `ERR_BUSY` back-off and its `exhausted` flag, and the node was never marked as failing.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent), with this sentence for §3.1:
+"A response with bit1 set whose opcode is neither `ERROR` nor the request's own is malformed in the same
+way." It therefore counts in trunk §7's run with the other messages no answer may be read from (#1367).
+
+**Cost, told to the maintainer:** a device that already sends such replies would be reported as failing.
+
+**Also ruled in the same answer (#1558):** §3.1 and `protocol/omgp-protocol.yaml` now say "The host gives
+node IDs to at most `limits.max_slots_per_backplane` (16) slots of one backplane; it reports the others
+and leaves them unused." The behaviour is that of the "#1558: one backplane is given at most 16 node ids"
+entry; only the two protocol files had not said it.
+
+**Demonstrated by** the "MALFORMED: another opcode ..." rows of the `#1367` cases in
+`tests/unit/test_core_busy_budget.cpp`. **Amends:** item 11 of the 2026-12-22 "Maintainer rulings on the
+f3-core backlog" entry, by adding the third shape. **Supersedes:** none. **Related:** #1367, #1240, #999.

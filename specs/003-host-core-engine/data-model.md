@@ -186,7 +186,8 @@ module that answers nothing else is SUSPECT on its 9th answer and OFFLINE
 
 A message that decodes but **is not an answer** (amended 2026-12-27, #1367; protocol-l3 §3.1
 "Response and error flags", ruling 2026-12-22 item 11) is a third class: one with flags bit0 clear,
-or one carrying the request's own opcode with bit1 set. It is not a valid answer, so it resets no
+or one carrying bit1 under any opcode but `ERROR` (the request's own, or another: amended 2026-12-28,
+#1540). It is not a valid answer, so it resets no
 busy count, ends no back-off and clears no exhaustion, and by itself it is scored as neither a valid
 response nor a failed transaction, bridged or not. `account_busy()` gives it its own verdict
 (`NotAnAnswer`), since an L3 message can be read from it — but it advances §7's
