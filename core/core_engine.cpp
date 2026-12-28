@@ -2177,9 +2177,8 @@ bool CoreEngine::reads_as_answer(const l3::Header& hdr) {
     if ((hdr.flags & FLAG_response) == 0u) {
         return false;
     }
-    // bit1 belongs to ERROR alone. Under any other opcode, the request's own (ruling item 11) or
-    // not
-    // (#1540, ruling 2026-12-28), it makes the response malformed.
+    // bit1 belongs to ERROR alone. It makes a response under any other opcode malformed: the
+    // request's own (ruling item 11) or not (#1540, ruling 2026-12-28).
     return hdr.opcode == OP_ERROR || (hdr.flags & FLAG_error) == 0u;
 }
 

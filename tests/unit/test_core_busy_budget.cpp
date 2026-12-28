@@ -1865,10 +1865,10 @@ std::vector<NonAnswer> non_answers(uint8_t node) {
          with_flags(status, 0xFDu)},
         // #1540: neither ERROR nor the request's own opcode, malformed in the same way.
         {"MALFORMED: another opcode with bit0 and bit1", with_flags(unknown, kBoth), unknown},
-        {"MALFORMED: that with every reserved bit too", with_flags(unknown, 0xFFu),
-         with_flags(unknown, 0xFDu)},
-        {"MALFORMED: an allocated opcode the host did not ask", with_flags(identify, kBoth),
-         identify},
+        {"MALFORMED: another opcode with bit0, bit1 and every reserved bit",
+         with_flags(unknown, 0xFFu), with_flags(unknown, 0xFDu)},
+        {"MALFORMED: another opcode, an allocated one, with bit0 and bit1",
+         with_flags(identify, kBoth), identify},
     };
 }
 
@@ -2062,10 +2062,13 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): one BRIDGED for a module c
     REQUIRE(omgp::l3::encode_get_event_resp(empty, p, sizeof p, p_len) == omgp::l3::Status::Ok);
     const Msg event = response(module, omgp::OP_GET_EVENT, p, p_len);
     const Msg error = internal_error_from(module);
+    const Msg identify = response(module, omgp::OP_IDENTIFY, nullptr, 0);
     const NonAnswer shapes[] = {
         {"an ERROR with bit1 only", with_flags(error, kErr), error},
         {"an event with neither bit", with_flags(event, 0u), event},
         {"MALFORMED: an event with bit0 and bit1", with_flags(event, kBoth), event},
+        {"MALFORMED: another opcode with bit0 and bit1 (#1540)", with_flags(identify, kBoth),
+         event},
     };
     for (const NonAnswer& n : shapes) {
         CAPTURE(n.what);
@@ -2095,12 +2098,10 @@ TEST_CASE(
     const uint8_t module = omgp::ADDR_module_min; // checked against each rig below
     std::vector<Msg> shapes;
     for (const NonAnswer& n : non_answers(module)) {
-        if ((n.msg.bytes[3] & omgp::FLAG_response) == 0u) { // the others are malformed GET_STATUSes
-            shapes.push_back(n.msg);
-        }
+        shapes.push_back(n.msg); // a malformed GET_STATUS is another opcode's here (#1540)
     }
-    REQUIRE(shapes.size() == 7u);
-    // bridged() asks GET_EVENT, so the malformed shape carries that opcode.
+    REQUIRE(shapes.size() == 12u);
+    // bridged() asks GET_EVENT: the malformed shape under the request's own opcode.
     shapes.push_back(with_flags(response(module, omgp::OP_GET_EVENT, nullptr, 0), kBoth));
     for (size_t shape = 0; shape < shapes.size(); ++shape) {
         CAPTURE(shape);
