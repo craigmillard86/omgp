@@ -10577,6 +10577,127 @@ either class, is #1521's. Reading 4 is not ratified: a follow-up issue takes it 
 `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1,
 `specs/003-host-core-engine/data-model.md` §3.
 
+## 2026-12-28 — the code review's timeout is raised to 45 minutes
+
+**Context:** the 2026-09-14 gate-budgets ruling (#153 items 1-2) set `review_timeout_minutes: 30`. On
+2026-12-27 that limit cut 3 of 29 full code reviews, and 2 more finished after 27 and 29 minutes
+(**measured**: the durations of the `review` jobs in the last 40 runs of `claude-review`, leaving out
+the runs that a new push cancelled earlier). A review that is cut gives no verdict and has to be run
+again whole.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent):
+`review_timeout_minutes: 45`. The other four budgets stay as ruled on 2026-09-14, and so does the value
+an unreadable config falls back to, 30. **Accepted cost:** a stuck review can run 15 minutes longer.
+**Amends:** the 2026-09-14 ruling, for this one key. **Supersedes:** none. **Related:** #153,
+`docs/GOVERNANCE.md` section 4 "Gate budgets", whose text describes the fallback and stays correct.
+
+---
+
+## 2026-12-27 — #1511: the turns between discovery and the parameter ring as built, what each side waits, and three things left to a human
+
+**Context:** item 8 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry gives
+discovery a floor against parameter traffic, option (a) of the three on #1511: (a) turns at the first
+demand slot, in the shape of the FR-020 floor; (b) the IDENTIFY scan always ahead of the parameter
+ring; (c) a cap of one operation per superframe. The maintainer's comment on the issue adds that "a
+discovery pass" means the descriptor recovery sweep, the stalled-read retry and the IDENTIFY scan. The
+item rules no figure and asks for the delay on both sides. The 2026-11-24 floor entry had rejected a
+floor for discovery alone because a parameter burst is finite. That is true, and the figures below are
+what finite meant.
+
+**What was there.** `issue_non_event_demand()` called `drain_params()` before all three passes, and an
+operation that was issued, or refused by the budget, ended the call. So no IDENTIFY went out while an
+operation was queued, **by construction**.
+
+**What was built.** The three passes and the parameter ring take turns at the first slot the
+descriptor chunks leave, one superframe each. The side that leads stays first for that superframe.
+Only an issued item counts as a turn, so a refused one is still owed, and a side with nothing to send
+gives its turn away. The last turn is remembered as such and not as a superframe number: with events
+pending, the FR-020 floor leaves the pair every second superframe, and a rule of the floor's own form
+("the superframe after yours") would then never apply.
+
+**What each side waits.** Superframes from the one the slot became occupied in, a backlog of
+SET_PARAM for eight other modules, `T_poll` = 2000 us each. **Measured** by `US1 AS3/FR-004/FR-020:
+how long a newly occupied slot waits ...` in `tests/unit/test_core_scheduler.cpp`, before at the
+commit that added it:
+
+| Descriptor | Backlog | Module `Discovered`: before | now | Last operation sent: before | now | Longest gap between operations: before | now |
+|---|---|---|---|---|---|---|---|
+| smallest, 2 chunks | 0 | 1 | 1 | - | - | - | - |
+| | 1 | 2 | 1 | 0 | 2 | 0 | 2 |
+| | 8 | 5 | 1 | 3 | 5 | 1 | 2 |
+| | 40 | 21 | 1 | 19 | 21 | 1 | 2 |
+| | 128 | 65 | 1 | 63 | 65 | 1 | 2 |
+| largest, 2048 bytes, 37 chunks | 0 | 36 | 36 | - | - | - | - |
+| | 1 | 37 | 36 | 0 | 37 | 0 | 37 |
+| | 8 | 40 | 36 | 3 | 40 | 1 | 37 |
+| | 40 | 56 | 36 | 19 | 56 | 1 | 37 |
+| | 128 | 100 | 36 | 63 | 100 | 1 | 37 |
+
+The "now" figures are for a turn that falls to discovery at once. If discovery had the last one, the
+module waits one superframe more; the same case asserts that bound at every depth. The figures first
+filed on #1511 (195, 3197, 4000) are 10 us steps of another harness and not superframes.
+
+**Question 1 — may a descriptor read in progress keep holding the backlog?** Item 8 says that neither
+side waits for the other to finish, and also that R-07's ring order is otherwise unchanged. In that
+order a chunk goes ahead of the parameter ring, so once a module has answered IDENTIFY its whole
+descriptor goes first: 37 superframes (74 ms) above. Two modules that arrive together hold the backlog
+twice, with one superframe of operations between their reads (**demonstrated by** `#1511/R-07: ...`).
+A module that answers in `module_bus_chunk` pieces needs 74 reads, and `desc_read_attempt_budget` lets
+one read take 128; neither delay is measured. Before #1511 the backlog did not meet this, because the
+IDENTIFY that starts the read came after it. **Built:** the ring order, as the ruling's list of three
+passes reads. **Recommendation:** keep it. Counting a chunk as discovery's turn should bring the gap
+down to about 2 superframes and about double the time to discover a module during a burst (an estimate,
+not run), and it changes R-07's ring order, which item 8 says it does not.
+
+**Question 2 — the stalled-read retry and the IDENTIFY scan no longer alternate by superframe parity.**
+Option (c) of the 2026-09-28 entry "T022 (#693): deprioritising a stalled `READ_DESC` behind the
+IDENTIFY scan means never, because that scan never empties" is still pending. It rests on both parities reaching those passes. Turns in every second
+superframe have one parity, so one pass got all of them: a module nobody could read got no retry at
+all beside one that never answered IDENTIFY (**demonstrated**: `#1511/US1 AS3: with one demand item to
+a superframe ...` fails with the parity rule put back). **Built:** the one that did not issue last goes
+first, and parity decides only before either has issued. The FR-020 floor could already leave those
+passes one parity without any parameter traffic; that follows **by construction** and was not run.
+**Recommendation:** ratify, with option (c) read this way.
+
+**Question 3 — `spec.md` FR-020 owes a sentence.** Agents do not edit it. **Recommended wording,**
+after the floor's text: "Within the non-event work, while discovery work (an IDENTIFY, or a
+descriptor-chunk read that is not already queued) and parameter operations are both pending, they MUST
+take turns at the first demand slot that queued descriptor chunks leave, so that neither leads two
+such superframes running (#1511)." User Story 1 AS3 could also name a parameter backlog beside a slot
+that does not answer.
+
+**Not covered.** A demotion (FR-028) of the new module or of the backlog's targets was not part of the
+measurement. The order in the fallback pass and in a turn for an unreachable module (#1352) is the same
+between the two, **by construction** of the shared function, and no case runs it with both pending.
+`tests/scenarios/f3-param-backlog-discovery.yaml` is lint-only until F4's runner exists.
+
+**Ruling:** human, 2026-12-26 (item 8 of the entry named above) for the turns; PENDING — human, for
+questions 1 to 3. **Amends:** none by itself; the `research.md` R-07 and `data-model.md` §6 amendments
+ride with this entry's PR. **Supersedes:** none. **Related:** #1511, #1455, #1352, #1322, the two
+2026-11-24 FR-020 floor entries, the 2026-09-28 T022 entries, spec US1 AS3, FR-004, FR-020, R-07.
+
+---
+
+## 2026-12-28 — #1511: the turns between discovery and the parameter ring, RATIFIED
+
+**Context:** the 2026-12-27 entry "#1511: the turns between discovery and the parameter ring as built,
+what each side waits, and three things left to a human" left three questions pending. The maintainer
+answered them in session on 2026-12-28, each as recommended.
+
+1. **A descriptor read in progress keeps holding the parameter backlog.** R-07's ring order stands. The
+   wait measured there is accepted: 37 superframes (74 ms) for the largest descriptor at R-09's chunk
+   size. The two waits that entry lists as not measured are still not measured.
+2. **The stalled-read retry and the IDENTIFY scan alternate by which issued last.** Superframe parity
+   decides only before either has issued. Option (c) of the 2026-09-28 entry "T022 (#693):
+   deprioritising a stalled `READ_DESC` behind the IDENTIFY scan means never, because that scan never
+   empties" is read this way.
+3. **`spec.md` FR-020 gains the recommended sentence,** word for word, in this entry's PR. User Story 1
+   AS3 is not changed.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent). **Amends:** `spec.md`
+FR-020. **Supersedes:** the PENDING status of questions 1 to 3 in the 2026-12-27 entry named above.
+**Related:** #1511, #693, FR-020, R-07.
+
 ---
 
 ## 2026-12-28 — #1521: a module's run of answers that no answer can be read from, as built

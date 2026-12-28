@@ -26,7 +26,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with: {fetch-depth: 0}
+        with:
+          fetch-depth: 0
+          # The agent may run any git command, and `git config` prints a stored credential (#1541).
+          # Unstored, git uses the Claude App token that the action below sets up.
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with: {python-version: '3.12'}
       - name: Toolchain

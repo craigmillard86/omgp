@@ -102,6 +102,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
           fetch-depth: 0                # trusted base branch, pinned (never the PR merge ref)
+          # The agent can read any file, and the checkout would store the job's credential in one (#1541).
+          persist-credentials: false
 
       # Resolve the head sha (used by the prompt) and refuse a fork on the workflow_dispatch
       # arm, which the job-level `if` does not cover. Fails closed: an unresolvable PR reviews

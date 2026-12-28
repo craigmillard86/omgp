@@ -451,6 +451,11 @@ confirm the application is told it has become unreachable and later told when it
   demand slot whatever the event ring holds; events keep this priority in the superframes
   between. An event item the floor passes over MUST keep its place (it is not dropped or
   reordered), and when no non-event work can be issued the slot goes to the event ring.
+  **Turns (amended 2026-12-28, ratified by the maintainer; `docs/OPEN-QUESTIONS.md` "#1511:
+  the turns between discovery and the parameter ring, RATIFIED"):** Within the non-event work,
+  while discovery work (an IDENTIFY, or a descriptor-chunk read that is not already queued) and
+  parameter operations are both pending, they MUST take turns at the first demand slot that
+  queued descriptor chunks leave, so that neither leads two such superframes running (#1511).
   (Strict priority let a steady source of events — an endless honest backlog from two
   modules, or unjustified attribution probes from several backplanes — take every demand
   slot for ever and stop all discovery.) The latency bound above therefore holds for a

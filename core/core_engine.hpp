@@ -452,9 +452,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Refused is kept apart from Nothing for exactly that decision: a pass the BUDGET stopped has
     // not shown that nothing reachable wanted the superframe.
     Resume issue_demand_pass(uint64_t now_us);
-    // The part of that pass behind the event ring: descriptor chunks, parameter operations, the
-    // recovery sweep and the two discovery passes. Apart so that a turn can offer it on its own.
+    // The part of that pass behind the event ring: descriptor chunks, then parameter operations and
+    // issue_discovery(), which take turns at going first (#1511). Apart so that a turn can offer it
+    // on its own.
     Resume issue_non_event_demand(uint64_t now_us);
+    // The discovery work that has no ring: the recovery sweep, then the two discovery passes.
+    Resume issue_discovery(uint64_t now_us);
     // Maintainer ruling 2026-12-27 (#1352): "Let one held-back request through every 10 rounds."
     // Once kUnreachableTurnSuperframes have passed since the last such turn, one held item of one
     // module unreachable on its OWN account takes the superframe's first demand slot though
@@ -481,10 +484,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // two resumption passes — the recovery sweep and the stalled-node retry — so that a node
     // resumed by either is resumed identically; the passes differ only in WHICH nodes they offer.
     Resume resume_desc_read(uint8_t node_id, NodeRecord& node, uint64_t now_us);
-    // issue_demand()'s two discovery passes, which ALTERNATE by superframe parity because each
-    // can have work for ever and so would starve the other if either were permanently first (see
-    // issue_demand()). Same tri-state as resume_desc_read(): nothing to do, a request issued, or
-    // the budget / link::Master refusing — which ends the demand phase for this superframe.
+    // issue_discovery()'s two discovery passes, which ALTERNATE because each can have work for ever
+    // and so would starve the other if either were permanently first (see issue_discovery()). Same
+    // tri-state as resume_desc_read(): nothing to do, a request issued, or the budget /
+    // link::Master refusing — which ends the demand phase for this superframe.
     Resume scan_identify(uint64_t now_us);      // spec FR-006: nodes not yet identified
     Resume retry_stalled_desc(uint64_t now_us); // nodes whose last chunk made no progress
     // One READ_DESC for `node_id` at `offset`, at the R-09 chunk size (protocol-l3 §3.1).
@@ -1152,6 +1155,16 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // after a quiet spell is never delayed — every backplane's GET_STATUS falls on one parity
     // (issue_next()), so parity alone would have cost every first drain a superframe or none.
     uint32_t event_issued_superframe_ = 0;
+    // Whose turn it is at the first slot the descriptor chunks leave, discovery's or the parameter
+    // ring's (#1511, maintainer ruling 2026-12-26, item 8; issue_non_event_demand()). A record of
+    // who had the last turn and not a superframe number like the one above: with events pending the
+    // floor leaves this pair every SECOND superframe, where "the one after yours" never comes.
+    bool discovery_leads_ = false;      // in this superframe; fixed when it opens
+    bool discovery_leads_next_ = false; // in the next one
+    bool lead_taken_ = false;           // whether either has issued in this superframe yet
+    // The discovery pass that issued last, for the alternation in issue_discovery().
+    enum class DiscoveryPass : uint8_t { None, Retry, Identify };
+    DiscoveryPass last_discovery_pass_ = DiscoveryPass::None;
     bool probe_issued_ = false;  // this superframe's one enrolment probe (FR-003)
     bool demand_issued_ = false; // whether the first-item exception has been spent
     // True only while issue_demand()'s SECOND pass runs — the one that releases the hold on
