@@ -165,20 +165,17 @@ def in_scope(rel: str, line, scope_dirs: list[str], ranges: dict) -> bool:
 PLANTED = re.compile(rb"[a-z_]+:([^\0:]+):(\d+):\d+:\d+:\d+\0")
 
 
-def planted_mutants(build: str, scope_dirs: list[str], rel) -> tuple[dict[str, set[int]], set[str]]:
-    """(lines carrying a planted mutant per file, sources compiled), read from the instrumented
-    objects of the scope-dir libraries. Mull keeps each mutant's identifier in the object as text,
-    `mutator:absolute path:line:column:end line:end column` (observed on 0.34.0). Not one found in
-    any object means the format changed, not that nothing was planted: no source then counts as
-    compiled, so the caller fails closed."""
+def planted_mutants(build: str, scope_dirs: list[str], rel) -> dict[str, set[int]]:
+    """The lines carrying a planted mutant, per file, read from the instrumented objects of the
+    scope-dir libraries. Mull keeps each mutant's identifier in the object as text,
+    `mutator:absolute path:line:column:end line:end column` (observed on 0.34.0). A file that
+    is not a key was not seen, which is no evidence that it has nothing to mutate."""
     lines: dict[str, set[int]] = {}
-    compiled: set[str] = set()
     for d in scope_dirs:
         for obj in pathlib.Path(build, d, "CMakeFiles").glob("*.dir/**/*.o"):
-            compiled.add(f"{d}/{obj.as_posix().split('.dir/', 1)[1][:-2]}")
             for path, line in PLANTED.findall(obj.read_bytes()):
                 lines.setdefault(rel(path.decode(errors="replace")), set()).add(int(line))
-    return lines, compiled if lines else set()
+    return lines
 
 
 def main(argv=None) -> int:
@@ -607,27 +604,28 @@ def main(argv=None) -> int:
         # binary executes a changed-line mutant of each changed source.
         # Only where there was one to execute: phase 1 instruments every line of every TU, so the
         # objects say which changed lines carry a planted mutant. An added #include or a deletion
-        # leaves none (red team on PR #1563). Without --objects nobody looked, and a changed source
-        # that was never compiled has no object: both fail closed.
+        # leaves none (red team on PR #1563). Believed only of a file the objects do name on some
+        # OTHER line: that shows it was instrumented and is recorded under this path. A file they
+        # say nothing about (not compiled, not instrumented, another prefix, no --objects) fails
+        # closed, and one that truly holds no mutable code has `mutation-exempt(no-body)`.
         # Not for headers: the issue is a skipped source, and a header's code runs in many TUs.
         # NOT established: that every changed LINE was reached. One executed mutant satisfies this;
         # those of a function that binary does not call are not in its report.
         ran = {key[0] for key, (rank, _) in best.items() if rank >= EXECUTED}
-        planted, compiled = planted_mutants(args.objects, scope_dirs, _rel) if args.objects else ({}, None)
+        planted = planted_mutants(args.objects, scope_dirs, _rel) if args.objects else {}
         unrun = []
         for rel in sorted(ranges):
             if (pathlib.PurePosixPath(rel).suffix.lower().startswith(".h") or rel in ran
                     or not ranges[rel] or no_mutant_reason(rel) is not None):
                 continue
-            if compiled is not None and rel in compiled and not any(
-                    _in_scope(rel, line) for line in planted.get(rel, ())):
+            if rel in planted and not any(_in_scope(rel, line) for line in planted[rel]):
                 print(f"mutation: {rel}: Mull planted no mutant on a changed line — nothing there to run")
                 continue
             unrun.append(rel)
         if unrun:
             print("mutation: the runner executed no mutant in " + ", ".join(unrun)
                   + " although the diff changes code there — failing (blind spot: no oracle binary "
-                  "run so far reaches the changed lines, or the file was not compiled)")
+                  "run so far reaches the changed lines, or the instrumented objects do not name the file)")
             return 1
     if attest:
         # The same rule, per ATTESTED dir, and the one place it is reachable on this path: an

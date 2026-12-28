@@ -88,9 +88,9 @@ in `tools/mutate_report.py` (tested on synthetic Elements reports in
 6. Exit 1 if any runner failed, if no report was produced, if the scope is non-empty but
    zero mutants were generated, if any label is malformed, or — with `--diff` only — if
    `unlabelled > max_unlabelled_survivors` or a changed source file (not a header) had no
-   changed-line mutant executed in any report although Mull planted one there (read from the
-   instrumented objects), or was not compiled, unless its changed lines are all comments or it
-   carries `mutation-exempt(no-body)`. The run stops early only once all of that holds *(#1536)*.
+   changed-line mutant executed in any report, unless the instrumented objects show that Mull
+   planted mutants in that file but none on a changed line, its changed lines are all comments,
+   or it carries `mutation-exempt(no-body)`. The run stops early only once all of that holds *(#1536)*.
 
 ## `tools/l3_helper` (built by CMake and by the bootstrap g++ path)
 
