@@ -10802,3 +10802,24 @@ demonstrates nothing yet.
 same PR. **Supersedes:** the quoted `Alive` clauses of the 2026-12-19 entry and of the #1521 entry
 above, and nothing else in either. **Related:** #1396, #1350, #1367, #1403, #1452, #1521, #1540,
 PR #1377, `docs/protocol-l3.md` §3/§3.1, `docs/trunk-link-layer.md` §7/§8.
+
+---
+
+## 2026-12-28 — the "not yet implemented" notes of trunk §6 and THREAT-MODEL §6 are brought up to date
+
+**Context:** the 2026-12-23 entry "#1127: the round-robin regime has landed, so two implementation-status
+notes now read backwards" proposed both edits. Since then #157, #158, #160 and #161 have turned out to be
+in the same position: the threat model listed them as document text, and `core/` implements them. The
+2026-12-28 converge audit (#1551, finding A) found this.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): correct the notes. Only the
+statements of what is built change, and no rule, bound or accepted risk. The trunk §6 sentence is a
+shortened form of the one proposed on 2026-12-23. **Still open:** the wording of the staleness bound
+itself (the 2026-12-23 and 2026-12-26 entries on #1127), which the new sentence points to.
+
+**Added to the threat model's list:** two host-side controls it cites and `core/` does not have, found by the
+reviews of this change: the 16-slot cap with its per-backplane node-ID quota (§4.2), and the retired
+event-rate budget (§4.5; #1551, finding B). They are disclosed there, not decided.
+
+**Amends:** `docs/trunk-link-layer.md` §6 (last sentence), `docs/THREAT-MODEL.md` §6. **Supersedes:** the
+pending status of the entry named above. **Related:** #1551, #1127, #157, #158, #160, #161.

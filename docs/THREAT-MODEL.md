@@ -103,13 +103,13 @@ Spec §21's start-up sequence verifies heater current and B+ current, and Spec �
 
 ## 6. Controls cited here that are not yet implemented
 
-A control this document cites is a statement in an authoritative document. Whether code enforces it is a separate fact, and at the time of writing several are document text only (a fact about the repository's current contents, not a property):
+A control this document cites is a statement in an authoritative document. Whether code enforces it is a separate fact, and at the time of writing several are not enforced as cited. These are the known ones, as of 2026-12-28 (a fact about the repository's current contents, not a property, and not a claim that the list is complete):
 
-- the F5 receiver rule (§4.1) — host story #158;
-- the round-robin status-poll regime of trunk §6 (§4.4) — #1127;
-- the `ERR_BUSY` budget of trunk §7 — host story #157;
-- the descriptor referential-integrity pass and read budget of Protocol Draft §4 — host stories #160 and #161;
-- every backplane-side rule (slot recovery, per-slot IRQ#, babble containment, the eFuse): no backplane firmware or hardware exists yet.
+- every backplane-side rule (slot recovery, per-slot IRQ#, babble containment, the eFuse): no backplane firmware or hardware exists yet;
+- the cap of `limits.max_slots_per_backplane` (16) slots and the per-backplane node-ID quota (§4.2): host-core clamps a claimed slot count to the `BP_SLOT_MAP` wire cap (232) only, and allocates node IDs from one pool that all backplanes share;
+- the per-node event-rate budget (§4.5): retired by the 2026-11-24 ruling in `docs/OPEN-QUESTIONS.md`. What host-core has instead is a fault after a run of 256 answers that each report more events (`kEventRunFaultThreshold`). §4.5 and Protocol Draft §3.4 still name the budget.
+
+Four host-side controls that this section used to list are now code in host-core (as of 2026-12-28): the F5 receiver rule (§4.1, #158: `response_node_id_acceptable()`), the round-robin status-poll regime of trunk §6 (§4.4, #1127: `status_poll_capacity()`), the `ERR_BUSY` budget of trunk §7 (#157: `TRUNK_busy_budget`), and the descriptor referential-integrity pass and read budget of Protocol Draft §4 (#160, #161: `descriptor_admission.cpp`, `desc_budget_spent()`).
 
 ## 7. What this document is not
 
