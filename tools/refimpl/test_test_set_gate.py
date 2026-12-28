@@ -109,6 +109,7 @@ def make_tree(
     args=None,            # {target: "argument"} — add_test registers the command WITH that argument
     scripts=None,         # {target: bash body} — what the fake binary runs instead of the EXECUTED echo
     props=None,           # {target: "PROP value"} — an extra set_tests_properties line
+    real_slack=False,     # True: keep pipeline.sh's own UNIT_TEST_FLOOR_SLACK_MAX
 ) -> Path:
     """A minimal tree in which `bash pipeline.sh unit` runs for real."""
     compiled = dict.fromkeys(sources, None) if compiled is None else compiled
@@ -122,6 +123,11 @@ def make_tree(
     build = root / "build" / "native"
     build.mkdir(parents=True)
     shutil.copy(ROOT / "pipeline.sh", root / "pipeline.sh")
+    if not real_slack:   # two fake binaries count to twice the floor, which is far over the real slack
+        script = (root / "pipeline.sh").read_text()
+        script, n = re.subn(r"^UNIT_TEST_FLOOR_SLACK_MAX=\d+", f"UNIT_TEST_FLOOR_SLACK_MAX={10 * FLOOR}", script, flags=re.M)
+        assert n == 1, "pipeline.sh sets no UNIT_TEST_FLOOR_SLACK_MAX"
+        (root / "pipeline.sh").write_text(script)
     shutil.copy(ROOT / "CMakePresets.json", root / "CMakePresets.json")
     (root / "tools").mkdir()
     if TOOL.exists():
@@ -179,7 +185,7 @@ def extra_entry(root: Path, src_name: str, target: str, *, first=False) -> None:
     cc.write_text(json.dumps([entry] + entries if first else entries + [entry], indent=2))
 
 
-def run_unit(root: Path, *, floor_may_fire=False, ci=False):
+def run_unit(root: Path, *, floor_may_fire=False, ci=None):
     """`bash pipeline.sh unit` in the fake tree — and, unless the scenario is ABOUT the floor,
     a refusal to let the COUNT gate fire. stage_unit runs the two gates independently and
     `rc=1` from either ends the stage, so a scenario whose fake counts fall below
@@ -190,11 +196,13 @@ def run_unit(root: Path, *, floor_may_fire=False, ci=False):
     control that says so for every scenario in the file at once, not just the ones that
     happen to assert on stderr.
 
-    `ci` is what the stage sees, not where the test runs: two fake binaries count to twice the
-    floor, which the slack check fails on CI and only reports elsewhere."""
-    env = {k: v for k, v in os.environ.items() if k not in ("CI", "GITHUB_ACTIONS")}
-    if ci:
-        env["GITHUB_ACTIONS"] = "true"
+    `ci`: None leaves the stage the environment this test has; True or False sets what it sees."""
+    env = dict(os.environ)
+    if ci is not None:
+        env.pop("GITHUB_ACTIONS", None)
+        env["CI"] = "true" if ci else "false"
+        if ci:
+            env["GITHUB_ACTIONS"] = "true"
     r = subprocess.run(["bash", "pipeline.sh", "unit"], cwd=root, env=env,
                        capture_output=True, text=True, timeout=300)
     if not floor_may_fire:
@@ -254,13 +262,13 @@ def test_a_floor_left_far_below_the_count_fails_on_ci(tmp_path, ctest):
     m = re.search(r"^UNIT_TEST_FLOOR_SLACK_MAX=(\d+)", (ROOT / "pipeline.sh").read_text(), re.M)
     assert m, "pipeline.sh sets no UNIT_TEST_FLOOR_SLACK_MAX"
     edge = FLOOR + int(m.group(1))
-    at = make_tree(tmp_path / "at", sources=("test_a",), executed=edge, ctest=ctest)
+    at = make_tree(tmp_path / "at", sources=("test_a",), executed=edge, ctest=ctest, real_slack=True)
     r = run_unit(at, ci=True)
     assert r.returncode == 0 and "above floor" not in r.stderr, r.stdout + r.stderr
-    over = make_tree(tmp_path / "over", sources=("test_a",), executed=edge + 1, ctest=ctest)
+    over = make_tree(tmp_path / "over", sources=("test_a",), executed=edge + 1, ctest=ctest, real_slack=True)
     r = run_unit(over, ci=True)
     assert r.returncode != 0 and f"({edge + 1})" in r.stderr and "above floor" in r.stderr, r.stdout + r.stderr
-    r = run_unit(over)
+    r = run_unit(over, ci=False)
     assert r.returncode == 0 and "above floor" in r.stderr, r.stdout + r.stderr
 
 

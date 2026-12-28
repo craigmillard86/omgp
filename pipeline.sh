@@ -509,7 +509,7 @@ unit_floor_check() {
   fi
   if [ $(($1 - UNIT_TEST_FLOOR)) -gt "$UNIT_TEST_FLOOR_SLACK_MAX" ]; then
     echo "unit: executed check count ($1) is more than $UNIT_TEST_FLOOR_SLACK_MAX above floor ($UNIT_TEST_FLOOR) - raise UNIT_TEST_FLOOR in pipeline.sh to $(($1 - 5)) (CI fails on this)" >&2
-    [ -z "${GITHUB_ACTIONS:-}${CI:-}" ] || return 1
+    [ -z "${GITHUB_ACTIONS:-}" ] || return 1   # not $CI: a local CI=false must not count as CI
   fi
 }
 
