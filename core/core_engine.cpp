@@ -619,11 +619,12 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // own FR-012 window is already running. The exception is #1431's (ruling 2026-12-26, item 5):
     // the next switch of a module whose last one was REFUSED is passed over while an event
     // queued before that refusal can be issued, because the application's retries could otherwise
-    // refill this ring without end. Still called before the floor below is consulted, deliberately:
-    // the floor arbitrates between the event ring and the non-event work it can starve, and a
-    // switch is neither. The yield itself does read the floor (drain_channel_switches()), so a
-    // switch gives way only to an event that is going out in THIS phase and never to the non-event
-    // work behind it.
+    // refill this ring without end. #1535's is the other: after a switch that was not refused, the
+    // next gives way to one event if none has been drained since. Still called before the floor
+    // below is consulted, deliberately: the floor arbitrates between the event ring and the
+    // non-event work it can starve, and a switch is neither. The yield itself does read the floor
+    // (drain_channel_switches()), so a switch gives way only to an event that is going out in THIS
+    // phase and never to the non-event work behind it.
     const Resume switch_outcome = drain_channel_switches(now_us);
     if (switch_outcome != Resume::Nothing) {
         return switch_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
@@ -1313,6 +1314,7 @@ CoreEngine::Resume CoreEngine::drain_events(uint64_t now_us) {
             // non-event work first. Set for every event drain, a continuation of a known backlog
             // included, because the backlog is exactly what the floor exists to bound.
             event_issued_superframe_ = superframe_;
+            ++event_turn_; // #1535: every module's next switch has let an event go
             // event_drain_pending stays TRUE across the transaction: the node has no item in the
             // ring any more but a GET_EVENT of its own outstanding, and a status poll landing in
             // between must not queue a second one. complete_request() clears it when the
@@ -1572,7 +1574,7 @@ uint64_t CoreEngine::next_event_order(uint64_t now_us) const {
     return demoted;
 }
 
-uint64_t CoreEngine::oldest_queued_retry() const {
+uint64_t CoreEngine::oldest_queued_switch() const {
     uint64_t oldest = UINT64_MAX;
     // The one caller has tested the ring for empty, and at() answers an index past the end with
     // the head, so a pass too many looks at the head twice.
@@ -1580,13 +1582,14 @@ uint64_t CoreEngine::oldest_queued_retry() const {
     for (size_t i = 0; i < channel_queue_.size(); ++i) {
         const ChannelSwitchItem& item = channel_queue_.at(i);
         // A queued item's id is always in the module window: select_channel() is the ring's only
-        // writer. A released node's record has no mark (FR-010), so its item is not counted. Nor is
-        // a retry held back with its unreachable module (#1352): it goes out neither now nor after
-        // whatever waited for it, so it must hold nobody else back.
-        const bool retry = nodes_[node_index(item.node_id)].switch_yields_to_before != 0u &&
-                           !held_as_unreachable(item.node_id);
+        // writer. Not counted, because it must hold nobody else back: one the drain below will
+        // drop, and one held back with its unreachable module (#1352), which goes out neither now
+        // nor after whatever waited for it.
+        const NodeRecord& node = nodes_[node_index(item.node_id)];
+        const bool waiting = node.in_use && node.discovery == DiscoveryState::Discovered &&
+                             node.switch_outstanding && !held_as_unreachable(item.node_id);
         // mutant-ok(equivalent, cxx_lt_to_le): no two items have the same order.
-        if (retry && item.order < oldest) {
+        if (waiting && item.order < oldest) {
             oldest = item.order;
         }
     }
@@ -1626,9 +1629,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.
     size_t yielded = 0;
-    // The oldest retry in the WHOLE ring, wherever FR-028's rotation above has put it, and whether
-    // or not it has an event to wait for: a demoted retry is behind the others either way.
-    const uint64_t oldest_retry = oldest_queued_retry();
+    // The oldest switch in the WHOLE ring, wherever FR-028's rotation has put it, and whether or
+    // not it has an event to wait for: a demoted module's is behind the others either way.
+    const uint64_t oldest_switch = oldest_queued_switch();
     // mutant-ok(equivalent, cxx_lt_to_le): one extra pass repeats a spent one; see above.
     for (size_t i = 0; i < passes; ++i) {
         // A SECOND bound, against the count above being wrong rather than against anything this
@@ -1689,12 +1692,21 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             ++yielded; // #1431: keeps its place; that event was queued before the refusal
             continue;
         }
-        if (node.switch_sent_before > oldest_retry) {
-            // #1431: this module has sent a switch since that retry was accepted. Another would
-            // bring neither the retry nor its event any nearer, so a module whose switches keep
-            // settling could hold both back for ever. It waits until that retry has gone. The
-            // oldest retry's own module is never held here: it has sent nothing since. So in a turn
-            // (#1352), where no other module's retry is counted, this holds nothing.
+        if (turn_node_ == kBusNodeId && next_event != UINT64_MAX &&
+            node.switch_yields_to_before == 0u && node.switch_sent_in_turn == event_turn_) {
+            // #1535 (ruling 2026-12-28): no event has been drained since this module's last switch
+            // went out, and one can be now. It goes first. After a refusal the rule above is the
+            // whole of it (ruling 2026-12-27: no later event holds a retry). Not in a turn (#1352):
+            // turns are capped and offer the module's own event next.
+            ++yielded;
+            continue;
+        }
+        if (node.switch_sent_before > oldest_switch) {
+            // #1431, and #1535 for a switch that is no retry: this module has sent one since that
+            // switch was accepted. Another would bring neither it nor its event any nearer, so
+            // modules that keep switching could hold both back for ever. It waits until that one
+            // has gone. The oldest switch's own module is never held here: it has sent nothing
+            // since. So in a turn (#1352), where no other module's is counted, this holds nothing.
             ++yielded;
             continue;
         }
@@ -1746,7 +1758,8 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             forget_queued_switch(item.node_id); // removed only once it is actually on the wire
             node.switch_sent_before = next_switch_order_;
-            node.switch_yields_to_before = 0; // #1431: the yield was this switch's alone
+            node.switch_sent_in_turn = event_turn_; // #1535
+            node.switch_yields_to_before = 0;       // #1431: the yield was this switch's alone
             // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
             // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
             // request has reached the wire at all — settle_matches() refuses a settle for a switch
@@ -4420,7 +4433,7 @@ void CoreEngine::on_select_channel_answer(const link::MasterEvent& ev) {
     node.switch_outstanding = false;
     // #1431 (rulings 2026-12-26, item 5, and 2026-12-27, item 4): this module's NEXT switch lets
     // the events queued by now go first, and no later one. With none queued it owes no wait. Here
-    // and nowhere else: a settled or a timed-out switch is outside the ruling.
+    // and nowhere else: a settled or a timed-out switch has #1535's rule instead.
     node.switch_yields_to_before = next_event_order_;
     // switch_deadline_us is left as it is, as the settle path leaves it: nothing reads it while
     // the switch is not outstanding, and select_channel() re-writes it to the unarmed sentinel.

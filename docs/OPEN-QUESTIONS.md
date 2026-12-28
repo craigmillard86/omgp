@@ -11127,3 +11127,47 @@ one such answer proves the module alive is still open there, with option (a) in 
 
 **Demonstrated by** the two `#1566 (ruling 2026-12-28): ...` cases, in `tests/unit/test_core_busy_budget.cpp`
 and `tests/unit/test_core_evidence.cpp`. **Related:** #1540, #1396, #1367, #157, #1521.
+
+---
+
+## 2026-12-28 — #1535: a module's next switch gives way to one event and to a waiting demoted switch
+
+Channel switches go ahead of events in the demand order, and a demoted module's switch goes behind the
+others' (FR-028). #1431 bounded the case where a switch is **refused**. This is the rest: modules whose
+switches end some other way, with an application that asks again at once.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): after each finished switch, one
+waiting event and one waiting switch of a demoted module go before that module's next. Not taken: events only
+(the demoted module could still wait for ever), and leaving it.
+
+**What the evidence turned out to be.** The issue names switches that keep *settling*. Its run cleared the
+switch through the test seam. On the full rig (2026-12-28, 200 superframes, one event and one demoted
+module's switch waiting) settling switches starved neither: a `CHANNEL_SETTLED` is read by an event drain, so
+the event ring moves with each. Switches that **time out** starved both, for all 200, with 2 modules at a
+declared window of 0 or 1 ms, and with 8 at 5 ms; at 20 and 100 ms, with up to 13 modules, neither was starved.
+
+**What was built.**
+- A module's next switch is passed over while an event would go out in this demand phase and none has been
+  drained since that module's last switch was sent. A drain while the switch was outstanding counts, so a
+  switch that settled costs its successor nothing here. After a refusal the 2026-12-27 rule applies instead,
+  because it says that no later event holds a retry.
+- #1431's once-only rule now protects every queued switch and not only a retry: no module sends a second
+  switch ahead of one that was queued when it sent its first. A demoted module's switch can therefore still be
+  passed **once** by each other module, which is a little less than the ruling's words and keeps FR-028.
+- Neither applies across an unreachable module's turn (#1352), and a FR-020 floor superframe still sends the
+  switch, as for a retry.
+
+**Claim labels (CLAUDE.md rule 11).** That both waits end is **by construction** from the two rules (argued at
+`drain_channel_switches()` in `core/core_engine.hpp`) and **demonstrated by** `#1535: modules whose switches keep
+TIMING OUT ...` for the arms it lists; the details by `#1535: after a switch that ended with no event drained
+...`, both in `tests/unit/test_core_events.cpp`. `tests/scenarios/f3-switch-timeouts-event.yaml` is lint-only
+until F4's runner exists.
+
+**Cost:** after a timeout, the next switch waits for one event transaction if one is waiting. And a retry held
+behind a demoted module's switch can wait for one event more than #1431's bound, queued after its refusal,
+because that switch gives way to it. One and not one per module (by construction; `drain_channel_switches()`).
+**Not bounded, as before:** a demoted module's *event* waits for the others' events (FR-028).
+**Supersedes:** in the 2026-12-27 "#1431: the yield after a refused channel switch, as applied" entry, items 1 and
+3 of "What it does not bound", the claim label that a settled or timed-out switch earns no yield, and "The
+bound on a retry's wait", which is now one event longer in the case under Cost.
+**Related:** #1431, #1352, #1112, FR-011, FR-020, FR-028.
