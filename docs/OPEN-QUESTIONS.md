@@ -10577,6 +10577,20 @@ either class, is #1521's. Reading 4 is not ratified: a follow-up issue takes it 
 `docs/trunk-link-layer.md` §7, `docs/protocol-l3.md` §3.1,
 `specs/003-host-core-engine/data-model.md` §3.
 
+## 2026-12-28 — the code review's timeout is raised to 45 minutes
+
+**Context:** the 2026-09-14 gate-budgets ruling (#153 items 1-2) set `review_timeout_minutes: 30`. On
+2026-12-27 that limit cut 3 of 29 full code reviews, and 2 more finished after 27 and 29 minutes
+(**measured**: the durations of the `review` jobs in the last 40 runs of `claude-review`, leaving out
+the runs that a new push cancelled earlier). A review that is cut gives no verdict and has to be run
+again whole.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent):
+`review_timeout_minutes: 45`. The other four budgets stay as ruled on 2026-09-14, and so does the value
+an unreadable config falls back to, 30. **Accepted cost:** a stuck review can run 15 minutes longer.
+**Amends:** the 2026-09-14 ruling, for this one key. **Supersedes:** none. **Related:** #153,
+`docs/GOVERNANCE.md` section 4 "Gate budgets", whose text describes the fallback and stays correct.
+
 ---
 
 ## 2026-12-27 — #1511: the turns between discovery and the parameter ring as built, what each side waits, and three things left to a human
@@ -10661,6 +10675,8 @@ between the two, **by construction** of the shared function, and no case runs it
 questions 1 to 3. **Amends:** none by itself; the `research.md` R-07 and `data-model.md` §6 amendments
 ride with this entry's PR. **Supersedes:** none. **Related:** #1511, #1455, #1352, #1322, the two
 2026-11-24 FR-020 floor entries, the 2026-09-28 T022 entries, spec US1 AS3, FR-004, FR-020, R-07.
+
+---
 
 ## 2026-12-28 — #1511: the turns between discovery and the parameter ring, RATIFIED
 

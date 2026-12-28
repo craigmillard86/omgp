@@ -1723,6 +1723,8 @@ GATE_BUDGETS = ROOT / "tools" / "ci" / "gate-budgets.sh"
 BUDGET_DEFAULTS = {"review_timeout_minutes": "30", "red_team_timeout_minutes": "50",
                    "deep_verify_timeout_minutes": "45", "review_max_turns": "150",
                    "red_team_max_turns": "150"}
+# What the config holds where a later ruling moved it: the code review's 45 minutes, 2026-12-28.
+BUDGET_RULED = dict(BUDGET_DEFAULTS, review_timeout_minutes="45")
 MEASURED_MAX_TURNS = 62   # largest num_turns over the last six successful runs of each action, 2026-09-14
 
 
@@ -1768,18 +1770,20 @@ def test_gate_budgets_reader_fails_closed_to_the_hard_coded_values(tmp_path):
     assert missing["red_team_timeout_minutes"] == "50" and missing["red_team_deadline_minutes"] == "40"
 
 
-def test_gate_budgets_config_keys_are_present_and_measured():
+def test_gate_budgets_config_keys_are_present_and_measured(tmp_path):
     """The keys exist in agent-config.yml (a silent deletion is a policy reversal, not a
-    no-op), the timeouts are the values that were hard-coded, and the turn caps sit above
+    no-op), the timeouts are the ruled values as the gates get them (through the reader, which
+    falls back without failing on a value it cannot use), and the turn caps sit above
     the largest measured round with headroom (ruling: ~2.5x) but inside the reader's range."""
     cfg = (ROOT / ".github" / "agent-config.yml").read_text()
-    for key, default in BUDGET_DEFAULTS.items():
+    read = _budgets("", tmp_path, path=ROOT / ".github" / "agent-config.yml")
+    for key, default in BUDGET_RULED.items():
         m = re.search(rf"^{key}:\s*(\d+)", cfg, re.MULTILINE)
         assert m, f"agent-config.yml lost {key}"
         if key.endswith("_max_turns"):
             assert MEASURED_MAX_TURNS < int(m.group(1)) <= 500, (key, m.group(1))
         else:
-            assert m.group(1) == default, (key, m.group(1), "the ruling keeps the hard-coded budgets")
+            assert m.group(1) == read[key] == default, (key, m.group(1), read[key], "the rulings fix the timeouts")
 
 
 def _job(wfn, job):
