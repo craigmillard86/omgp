@@ -266,6 +266,8 @@ def main(argv=None) -> int:
     # mutants come back NoCoverage is the "the oracle does not reach this directory" blind spot
     # itself, not evidence against it.
     executed_by_dir: dict[str, int] = {d: 0 for d in scope_dirs}
+    # The same per file, for the per-changed-source rule (#1536).
+    executed_files: set[str] = set()
     for r in reports:
         try:
             doc = json.loads(r.read_text())
@@ -279,6 +281,7 @@ def main(argv=None) -> int:
                 rank = RANK.get(m.get("status"), 0)
                 if top in executed_by_dir and rank >= EXECUTED:
                     executed_by_dir[top] += 1
+                    executed_files.add(rel)
                 loc = (m.get("location") or {}).get("start") or {}
                 if not _in_scope(rel, loc.get("line")):
                     continue
@@ -578,6 +581,22 @@ def main(argv=None) -> int:
             print("mutation: the runner executed no mutants under " + ", ".join(f"{d}/" for d in silent)
                   + " although the diff changes sources there — failing (blind spot: the run-time path "
                   "filter or instrumentation is not reaching that directory)")
+            return 1
+        # Per changed SOURCE (#1536): the rule above is satisfied by any file of the directory, so
+        # on PR #1527 test_core_types, which links no engine code, met it with header mutants alone
+        # and mutate.sh stopped there: the changed core_engine.cpp had no mutant in any report.
+        # mutate.sh's early-stop probe is this same script, so this also keeps it running until a
+        # binary reaches each changed source. Not for headers (every source_ext starting with "h"):
+        # one that only gains a declaration has nothing to mutate, and that is an ordinary change.
+        # NOT established: that every changed LINE was reached. One executed mutant anywhere in the
+        # file satisfies this; mutants of a function that binary does not call are not in its report.
+        unrun = [rel for rel in sorted(ranges)
+                 if not pathlib.PurePosixPath(rel).suffix.startswith(".h")
+                 and rel not in executed_files and no_mutant_reason(rel) is None]
+        if unrun:
+            print("mutation: the runner executed no mutant in " + ", ".join(unrun)
+                  + " although the diff changes code there — failing (blind spot: no oracle binary "
+                  "run so far reaches that file, or no changed line in it can be mutated)")
             return 1
     if attest:
         # The same rule, per ATTESTED dir, and the one place it is reachable on this path: an
