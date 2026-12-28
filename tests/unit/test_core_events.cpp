@@ -465,7 +465,7 @@ struct Descriptor {
     uint16_t crc = 0;
 };
 
-Descriptor make_descriptor() {
+Descriptor make_descriptor(uint16_t settle_ms = 0u) {
     uint8_t buf[omgp::LIMIT_max_descriptor_bytes];
     omgp::l3::DescriptorWriter writer(buf, sizeof buf);
     REQUIRE(writer.add_protocol(omgp::l3::ProtocolRec{1, 0}) == omgp::l3::Status::Ok);
@@ -476,6 +476,7 @@ Descriptor make_descriptor() {
                                           static_cast<uint8_t>(__builtin_strlen(name))}) ==
             omgp::l3::Status::Ok);
     REQUIRE(writer.add_model_id(omgp::l3::ModelIdRec{0x4321, 2, 3}) == omgp::l3::Status::Ok);
+    REQUIRE(writer.add_switching(omgp::l3::SwitchingRec{0x00, settle_ms}) == omgp::l3::Status::Ok);
     // #1257: the engine admits only a descriptor the streaming validator accepts, so the
     // records this fixture does not care about are completed with §4.1's required set.
     omgp_test::add_missing_required(writer, buf);
@@ -494,7 +495,8 @@ Descriptor make_descriptor() {
 // which is also what makes the SC-006 flood case a statement about two nodes rather than one.
 class Rig {
   public:
-    Rig() : node_(clock_), descriptor_(make_descriptor()) {
+    // `settle_ms` is every module's declared switching time (FR-012).
+    explicit Rig(uint16_t settle_ms = 0u) : node_(clock_), descriptor_(make_descriptor(settle_ms)) {
         transcript_.now = &now_us_;
         recorder_.now = &now_us_;
         callbacks_.ctx = &recorder_;
@@ -603,6 +605,20 @@ class Rig {
         steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
                                                  static_cast<uint16_t>(descriptor_.bytes.size())}));
         steps.push_back(L3Step::of(ChannelStep{false, 0u, refuse_code}));
+        node_.set_script(addr, steps.data(), steps.size());
+    }
+
+    // One module that accepts every switch and settles it `delay_us` later. The standing pending
+    // count is what makes the host ask for the CHANNEL_SETTLED.
+    void install_settling(uint8_t addr, uint64_t delay_us) {
+        std::vector<L3Step>& steps = scripts_[addr];
+        steps.clear();
+        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x01u}));
+        steps.push_back(L3Step::of(StatusStep{ready_status(1u)}));
+        steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
+        steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
+                                                 static_cast<uint16_t>(descriptor_.bytes.size())}));
+        steps.push_back(L3Step::of(ChannelStep{true, delay_us, 0u}));
         node_.set_script(addr, steps.data(), steps.size());
     }
 
@@ -1750,8 +1766,11 @@ TEST_CASE("#1431: with no event pending, a refused module's retry goes out in th
     CHECK(waited[1] == waited[0]);
 }
 
-TEST_CASE("#1431: the yield is spent when the retry is issued — a later switch the module was not "
-          "refused goes ahead of a pending event again, after a TIMEOUT too [events][us4]") {
+TEST_CASE(
+    "#1431/#1535: the yield is spent when the retry is issued — once that retry TIMES OUT, the "
+    "module's next switch gives a pending event one turn, whenever it was queued "
+    "[events][us4]") {
+    // Until the 2026-12-28 ruling on #1535 the switch went first here.
     RefusalRig r;
     r.select(r.refusing);
     r.run_until_refused_again();
@@ -1767,8 +1786,92 @@ TEST_CASE("#1431: the yield is spent when the retry is issued — a later switch
     const size_t mark = r.rig.transcript().lines.size();
     r.select(r.refusing);
     r.run_until_sent(omgp::OP_GET_EVENT, r.event_node, mark);
-    CHECK(r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, mark) <
-          r.index_of(omgp::OP_GET_EVENT, r.event_node, mark));
+    r.run_until_sent(omgp::OP_SELECT_CHANNEL, r.refusing, mark);
+    CHECK(r.index_of(omgp::OP_GET_EVENT, r.event_node, mark) <
+          r.index_of(omgp::OP_SELECT_CHANNEL, r.refusing, mark));
+}
+
+// --- #1535: switches that finish without the event ring moving ------------------------------
+//
+// Maintainer ruling 2026-12-28 (docs/OPEN-QUESTIONS.md, "#1535"): after each finished switch, one
+// waiting event and one waiting switch of a demoted module go before that module's next. A switch
+// that SETTLES cannot starve anything: its CHANNEL_SETTLED is itself read by an event drain. One
+// that TIMES OUT needs no drain.
+
+TEST_CASE("#1535: modules whose switches keep TIMING OUT hold up neither a pending event nor a "
+          "demoted module's switch; settling ones never did [events][us4]") {
+    struct Arm {
+        bool settles;
+        uint16_t settle_ms;
+        uint8_t modules;
+    };
+    // Before the change, each of the three timing-out arms sent neither the event nor the demoted
+    // module's switch in 200 superframes (measured 2026-12-28).
+    const Arm arm =
+        GENERATE(Arm{false, 0u, 2u}, Arm{false, 1u, 4u}, Arm{false, 5u, 8u}, Arm{true, 100u, 8u});
+    CAPTURE(arm.settles, arm.settle_ms, static_cast<unsigned>(arm.modules));
+    constexpr uint32_t kHorizon = 64;
+    Rig rig(arm.settle_ms);
+    const uint8_t first_bp = static_cast<uint8_t>(omgp::ADDR_backplane_min + 2u);
+    const uint8_t event_node = rig.bring_up(omgp::ADDR_backplane_min);
+    (void)rig.bring_up(static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u));
+    const uint8_t demoted = rig.id_behind(static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u));
+    for (uint8_t i = 0; i < arm.modules; ++i) {
+        const uint8_t addr = static_cast<uint8_t>(first_bp + i);
+        if (arm.settles) {
+            rig.install_settling(addr, 200u);
+        } else {
+            rig.install_switchable(addr, 1u);
+        }
+    }
+    rig.run_until([&] { return rig.discovered_ids().size() == 2u + arm.modules; }, 900u);
+    std::vector<uint8_t> busy;
+    for (uint8_t i = 0; i < arm.modules; ++i) {
+        busy.push_back(rig.id_behind(static_cast<uint8_t>(first_bp + i)));
+    }
+    // The application asks for another switch the moment the last one is over.
+    const auto run = [&](uint32_t superframes) {
+        const uint32_t until = rig.transcript().last_superframe() + superframes;
+        rig.run_until(
+            [&] {
+                for (const uint8_t id : busy) {
+                    if (!Bk::node(rig.engine(), id).switch_outstanding) {
+                        REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
+                    }
+                }
+                return rig.transcript().last_superframe() >= until;
+            },
+            2u * superframes);
+    };
+    run(20u); // the loop is running before the event exists
+    Bk::node(rig.engine(), demoted).demoted = true;
+    const size_t mark = rig.transcript().lines.size();
+    const uint32_t start = rig.transcript().last_superframe();
+    rig.arm(omgp::ADDR_backplane_min, 1u, {event_of(omgp::EVT_FAULT_RAISED, 0u, {0xE1u})});
+    REQUIRE(rig.engine().select_channel(demoted, 0u) == CoreStatus::Ok);
+    run(kHorizon);
+
+    const std::vector<Line>& lines = rig.transcript().lines;
+    uint32_t event_after = kHorizon;
+    uint32_t switch_after = kHorizon;
+    size_t switches = 0;
+    for (size_t i = lines.size(); i-- > mark;) { // backwards: the first of each is kept
+        const TranscriptEntry& e = lines[i].entry;
+        if (e.opcode == omgp::OP_GET_EVENT && e.node_id == event_node) {
+            event_after = e.superframe - start;
+        }
+        if (e.opcode == omgp::OP_SELECT_CHANNEL) {
+            if (e.node_id == demoted) {
+                switch_after = e.superframe - start;
+            } else {
+                ++switches;
+            }
+        }
+    }
+    // One switch of each looping module, at worst one per superframe, and the wait for the poll.
+    CHECK(event_after <= 2u * arm.modules + 4u);
+    CHECK(switch_after <= arm.modules);
+    CHECK(switches >= kHorizon / 2u); // and the loop itself goes on
 }
 
 TEST_CASE("#1431/FR-010: a node id released and enrolled again owes no yield for the switch its "
@@ -3563,6 +3666,109 @@ void refuse_and_retry(Bare& b, uint8_t node_id) {
 }
 
 } // namespace
+
+TEST_CASE("#1535: after a switch that ended with no event drained, the module's next one gives "
+          "way to one event and to a demoted module's waiting switch, and to nothing else "
+          "[events][us4]") {
+    constexpr uint8_t kSwitching = 0x20;
+    constexpr uint8_t kEvent = 0x21;
+    constexpr uint8_t kDemoted = 0x22;
+    Bare b;
+    b.module(kSwitching, kBp);
+    b.module(kEvent, kBp);
+    b.module(kDemoted, kBp);
+    uint32_t sf = 6;
+    Bk::set_floor_anchor(b.engine(), 0u, sf);
+    omgp::core::NodeRecord& node = Bk::node(b.engine(), kSwitching);
+    const auto ask = [&] { REQUIRE(b.engine().select_channel(kSwitching, 0u) == CoreStatus::Ok); };
+    // One demand phase in a superframe of its own; true if it sent kSwitching's switch.
+    const auto sends_switch = [&] {
+        REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+        const bool sent = node.switch_outstanding && node.switch_issued;
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        return sent;
+    };
+    const auto time_out = [&] {
+        node.switch_outstanding = false;
+        node.switch_issued = false;
+    };
+    ask();
+
+    SECTION("a FIRST switch still goes ahead of a waiting event") {
+        Bk::queue_drain(b.engine(), kEvent);
+        CHECK(sends_switch());
+    }
+    SECTION("the next one lets one event go, and only one") {
+        REQUIRE(sends_switch());
+        time_out();
+        Bk::queue_drain(b.engine(), kEvent);
+        ask();
+        CHECK_FALSE(sends_switch());
+        CHECK(Bk::event_queued(b.engine()) == 0u);
+        Bk::queue_drain(b.engine(), kEvent);
+        CHECK(sends_switch());
+        CHECK(Bk::event_queued(b.engine()) == 1u);
+    }
+    SECTION("an event drained while the switch was outstanding was that turn") {
+        REQUIRE(sends_switch());
+        Bk::queue_drain(b.engine(), kEvent);
+        REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+        REQUIRE(Bk::event_queued(b.engine()) == 0u);
+        b.finish_transaction();
+        Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+        time_out();
+        Bk::queue_drain(b.engine(), kEvent);
+        ask();
+        CHECK(sends_switch());
+    }
+    SECTION("no event waiting, or one that cannot be sent: it goes out at once") {
+        REQUIRE(sends_switch());
+        time_out();
+        if (GENERATE(false, true)) {
+            Bk::queue_drain(b.engine(), kEvent);
+            Bk::node(b.engine(), kEvent).event_faulted = true;
+        }
+        ask();
+        CHECK(sends_switch());
+    }
+    SECTION("a refused switch keeps its own rule: an event queued after the refusal does not hold "
+            "the retry") {
+        REQUIRE(sends_switch());
+        answer_busy(b, kSwitching);
+        Bk::queue_drain(b.engine(), kEvent);
+        ask();
+        CHECK(sends_switch());
+    }
+    SECTION("a demoted module's waiting switch goes before the next one") {
+        REQUIRE(sends_switch());
+        time_out();
+        Bk::node(b.engine(), kDemoted).demoted = true;
+        REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
+        ask();
+        CHECK_FALSE(sends_switch());
+        CHECK(Bk::node(b.engine(), kDemoted).switch_issued);
+        CHECK(sends_switch());
+    }
+    SECTION("a queued switch that can no longer be sent holds nobody back") {
+        REQUIRE(sends_switch());
+        time_out();
+        omgp::core::NodeRecord& gone = Bk::node(b.engine(), kDemoted);
+        REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
+        gone.demoted = true;
+        const int why = GENERATE(0, 1, 2);
+        CAPTURE(why);
+        if (why == 0) {
+            gone.switch_outstanding = false;
+        } else if (why == 1) {
+            gone.discovery = DiscoveryState::Undiscovered;
+        } else {
+            gone.in_use = false;
+        }
+        ask();
+        CHECK(sends_switch());
+    }
+}
 
 TEST_CASE("#1431: a yielding switch gives way only to an event that can be issued, and keeps its "
           "place while it waits [events][us4]") {
