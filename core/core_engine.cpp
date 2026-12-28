@@ -4080,9 +4080,11 @@ uint32_t CoreEngine::misaddressed_answers_unattributed() const {
 
 bool CoreEngine::screen_addressee(TxKind kind, const link::FrameFields& response) {
     // Maintainer ruling 2026-12-22 (docs/OPEN-QUESTIONS.md, "Maintainer rulings on the f3-core
-    // backlog", item 13): these four kinds and no other.
+    // backlog", item 13): the first four kinds. GET_EVENT joined them on 2026-12-28 (#1530): an
+    // event read from another slot's answer would be delivered as the asked module's, and its
+    // CHANNEL_SETTLED could complete a switch that module never finished. No other kind.
     if (kind != TxKind::ParamGet && kind != TxKind::ParamSet && kind != TxKind::Identify &&
-        kind != TxKind::SlotMap) {
+        kind != TxKind::SlotMap && kind != TxKind::EventDrain) {
         return true;
     }
     // Fewer than a header's bytes carry no node_id; the per-opcode decoders refuse those.
