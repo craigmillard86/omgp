@@ -2516,12 +2516,14 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // long note below. Charged here as well, three of them between two of its
     // polls (trunk §6 polls a backplane every few superframes when many are enrolled) declared
     // SUSPECT a backplane that had answered every poll of its own. An
-    // answer the addressee rule refused (#1356) is no silence and is charged here, at once.
-    const bool held_silence = !answered && !misaddressed && !own_behalf && bp_idx != kNoNodeIndex &&
-                              backplanes_[bp_idx].own_transaction_answered &&
-                              node_index(tx_node_) != kNoNodeIndex &&
-                              nodes_[node_index(tx_node_)].in_use &&
-                              nodes_[node_index(tx_node_)].discovery == DiscoveryState::Discovered;
+    // answer the receiver rule discarded (#158) or the addressee rule refused (#1356) is no
+    // silence: the backplane sent something for its slot, under a wrong id. It alone is charged,
+    // here, at once (rulings 2026-12-27 and 2026-12-28; docs/OPEN-QUESTIONS.md "#1351: ...").
+    const bool held_silence =
+        !answered && !discarded && !misaddressed && !own_behalf && bp_idx != kNoNodeIndex &&
+        backplanes_[bp_idx].own_transaction_answered && node_index(tx_node_) != kNoNodeIndex &&
+        nodes_[node_index(tx_node_)].in_use &&
+        nodes_[node_index(tx_node_)].discovery == DiscoveryState::Discovered;
     // What trunk §7 makes of this transaction for the trunk address: a failure, or nothing at all.
     const bool own_failed =
         !answered || (own_behalf && (busy == BusyVerdict::Exhausted || completed_run));

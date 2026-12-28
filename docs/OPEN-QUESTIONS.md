@@ -10997,6 +10997,13 @@ backplane's next own outcome decides it. Four choices the ruling leaves open:
 4. **A slot whose module was never discovered is unchanged:** its silence is charged to the trunk address,
    at once. No liveness is reported for such a module (US5 AS1), so there is no module to charge.
 
+**Ruled in session, 2026-12-28 (human; recorded by the agent), on the red team's finding on #1561:** an
+answer the receiver rule discards (#158: an L3 `node_id` that is not the backplane's own nor one of its
+slots') is no silence. It is charged to the backplane alone, at once, like an answer refused for coming
+from the wrong module (ruled 2026-12-27, #1356). **Accepted cost:** when the backplane's own polls are
+answered in between they clear the charge, so in a small rig nobody is reported. The warning for that is
+#1534's. **Demonstrated by** `#1351/#158: an answer the receiver rule discards ...`.
+
 **What (4) leaves:** three slots that report occupied and never answer IDENTIFY can still have a backplane
 that answers its own polls reported SUSPECT. **Argued from the code, not measured.** One party is charged,
 so the invariant holds, but it is the wrong one by the ruling's own reasoning.
