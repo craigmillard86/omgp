@@ -2624,7 +2624,7 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
             nodes_[node_idx].silence_unattributed = true;
             backplanes_[bp_idx].bridged_silence_outstanding = true;
             // As many as declare SUSPECT are enough to remember.
-            if (backplanes_[bp_idx].held_silences < TRUNK_suspect_after_failures) {
+            if (backplanes_[bp_idx].held_silences != TRUNK_suspect_after_failures) {
                 ++backplanes_[bp_idx].held_silences;
             }
         }

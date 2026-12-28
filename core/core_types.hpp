@@ -547,7 +547,8 @@ struct BackplaneRecord {
     // How many silences of its modules' are held for that outcome and have been charged to nobody
     // yet (#1351), up to the TRUNK_suspect_after_failures that would declare SUSPECT. Charged to
     // this trunk address if that outcome is a failure, forgotten at any valid response from it
-    // (trunk §7).
+    // (trunk §7). NOT a data-model.md §4 field — with the two flags above, the state of the
+    // bracketing rule, whose result §3's consecutive_failures and link::HealthTracker hold.
     uint8_t held_silences = 0;
     // trunk §6 GET_STATUS/BP_SLOT_MAP alternation, PER BACKPLANE (#1127): whether this backplane
     // has had a status poll yet, and whether its last one was BP_SLOT_MAP. Its first poll takes
