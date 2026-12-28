@@ -1,0 +1,39 @@
+# Scenario: a backplane answers slot 0's GET_EVENT as the module in slot 1 (#1530).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only. The same outcome is pinned
+# today by tests/unit/test_core_response_filter.cpp, "#1530: a GET_EVENT answer under another id
+# than the module asked is refused ..."
+# (maintainer evidence ruling 2026-12-20).
+#
+# Verifies (once the runner exists): trunk §5's receiver rule accepts the answer, because both ids
+# sit behind bp1, but it is not the answer of the module that was asked. No event is delivered as
+# slot 0's, and one refusal is counted against bp1, none as a discard.
+name: f09-event-answer-foreign-slot
+requirement: "#1530 (protocol-l3 §3 node_id is the response's source; FR-016)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  - inject: {source: bp1, opcode: GET_EVENT, answer_as: bp1/slot1, count: 1}
+  - module_event: {node: bp1/slot0, type: USER_DEFINED}
+  - advance_ms: 10
+  - expect_event_count: {source: bp1/slot0, type: USER_DEFINED, count: 0}
+  - expect_counter: {name: misaddressed_answers, source: bp1, value: 1}
+  - expect_counter: {name: discarded_responses, source: bp1, value: 0}
