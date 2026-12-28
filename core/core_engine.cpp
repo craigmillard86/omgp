@@ -2519,11 +2519,11 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // answer the receiver rule discarded (#158) or the addressee rule refused (#1356) is no
     // silence: the backplane sent something for its slot, under a wrong id. It alone is charged,
     // here, at once (rulings 2026-12-27 and 2026-12-28; docs/OPEN-QUESTIONS.md "#1351: ...").
-    const bool held_silence =
-        !answered && !discarded && !misaddressed && !own_behalf && bp_idx != kNoNodeIndex &&
-        backplanes_[bp_idx].own_transaction_answered && node_index(tx_node_) != kNoNodeIndex &&
-        nodes_[node_index(tx_node_)].in_use &&
-        nodes_[node_index(tx_node_)].discovery == DiscoveryState::Discovered;
+    const size_t node_idx = node_index(tx_node_);
+    const bool held_silence = !answered && !discarded && !misaddressed && bp_idx != kNoNodeIndex &&
+                              backplanes_[bp_idx].own_transaction_answered &&
+                              node_idx != kNoNodeIndex && nodes_[node_idx].in_use &&
+                              nodes_[node_idx].discovery == DiscoveryState::Discovered;
     // What trunk §7 makes of this transaction for the trunk address: a failure, or nothing at all.
     const bool own_failed =
         !answered || (own_behalf && (busy == BusyVerdict::Exhausted || completed_run));
@@ -2541,7 +2541,6 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     if (bp_idx != kNoNodeIndex) {
         backplanes_[bp_idx].last_measured_duration_us = duration_us;
     }
-    const size_t node_idx = node_index(tx_node_);
     if (node_idx != kNoNodeIndex) {
         nodes_[node_idx].last_measured_duration_us = duration_us;
     }
