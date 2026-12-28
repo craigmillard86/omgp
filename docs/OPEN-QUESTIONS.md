@@ -10593,6 +10593,173 @@ an unreadable config falls back to, 30. **Accepted cost:** a stuck review can ru
 
 ---
 
+## 2026-12-27 — #1511: the turns between discovery and the parameter ring as built, what each side waits, and three things left to a human
+
+**Context:** item 8 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry gives
+discovery a floor against parameter traffic, option (a) of the three on #1511: (a) turns at the first
+demand slot, in the shape of the FR-020 floor; (b) the IDENTIFY scan always ahead of the parameter
+ring; (c) a cap of one operation per superframe. The maintainer's comment on the issue adds that "a
+discovery pass" means the descriptor recovery sweep, the stalled-read retry and the IDENTIFY scan. The
+item rules no figure and asks for the delay on both sides. The 2026-11-24 floor entry had rejected a
+floor for discovery alone because a parameter burst is finite. That is true, and the figures below are
+what finite meant.
+
+**What was there.** `issue_non_event_demand()` called `drain_params()` before all three passes, and an
+operation that was issued, or refused by the budget, ended the call. So no IDENTIFY went out while an
+operation was queued, **by construction**.
+
+**What was built.** The three passes and the parameter ring take turns at the first slot the
+descriptor chunks leave, one superframe each. The side that leads stays first for that superframe.
+Only an issued item counts as a turn, so a refused one is still owed, and a side with nothing to send
+gives its turn away. The last turn is remembered as such and not as a superframe number: with events
+pending, the FR-020 floor leaves the pair every second superframe, and a rule of the floor's own form
+("the superframe after yours") would then never apply.
+
+**What each side waits.** Superframes from the one the slot became occupied in, a backlog of
+SET_PARAM for eight other modules, `T_poll` = 2000 us each. **Measured** by `US1 AS3/FR-004/FR-020:
+how long a newly occupied slot waits ...` in `tests/unit/test_core_scheduler.cpp`, before at the
+commit that added it:
+
+| Descriptor | Backlog | Module `Discovered`: before | now | Last operation sent: before | now | Longest gap between operations: before | now |
+|---|---|---|---|---|---|---|---|
+| smallest, 2 chunks | 0 | 1 | 1 | - | - | - | - |
+| | 1 | 2 | 1 | 0 | 2 | 0 | 2 |
+| | 8 | 5 | 1 | 3 | 5 | 1 | 2 |
+| | 40 | 21 | 1 | 19 | 21 | 1 | 2 |
+| | 128 | 65 | 1 | 63 | 65 | 1 | 2 |
+| largest, 2048 bytes, 37 chunks | 0 | 36 | 36 | - | - | - | - |
+| | 1 | 37 | 36 | 0 | 37 | 0 | 37 |
+| | 8 | 40 | 36 | 3 | 40 | 1 | 37 |
+| | 40 | 56 | 36 | 19 | 56 | 1 | 37 |
+| | 128 | 100 | 36 | 63 | 100 | 1 | 37 |
+
+The "now" figures are for a turn that falls to discovery at once. If discovery had the last one, the
+module waits one superframe more; the same case asserts that bound at every depth. The figures first
+filed on #1511 (195, 3197, 4000) are 10 us steps of another harness and not superframes.
+
+**Question 1 — may a descriptor read in progress keep holding the backlog?** Item 8 says that neither
+side waits for the other to finish, and also that R-07's ring order is otherwise unchanged. In that
+order a chunk goes ahead of the parameter ring, so once a module has answered IDENTIFY its whole
+descriptor goes first: 37 superframes (74 ms) above. Two modules that arrive together hold the backlog
+twice, with one superframe of operations between their reads (**demonstrated by** `#1511/R-07: ...`).
+A module that answers in `module_bus_chunk` pieces needs 74 reads, and `desc_read_attempt_budget` lets
+one read take 128; neither delay is measured. Before #1511 the backlog did not meet this, because the
+IDENTIFY that starts the read came after it. **Built:** the ring order, as the ruling's list of three
+passes reads. **Recommendation:** keep it. Counting a chunk as discovery's turn should bring the gap
+down to about 2 superframes and about double the time to discover a module during a burst (an estimate,
+not run), and it changes R-07's ring order, which item 8 says it does not.
+
+**Question 2 — the stalled-read retry and the IDENTIFY scan no longer alternate by superframe parity.**
+Option (c) of the 2026-09-28 entry "T022 (#693): deprioritising a stalled `READ_DESC` behind the
+IDENTIFY scan means never, because that scan never empties" is still pending. It rests on both parities reaching those passes. Turns in every second
+superframe have one parity, so one pass got all of them: a module nobody could read got no retry at
+all beside one that never answered IDENTIFY (**demonstrated**: `#1511/US1 AS3: with one demand item to
+a superframe ...` fails with the parity rule put back). **Built:** the one that did not issue last goes
+first, and parity decides only before either has issued. The FR-020 floor could already leave those
+passes one parity without any parameter traffic; that follows **by construction** and was not run.
+**Recommendation:** ratify, with option (c) read this way.
+
+**Question 3 — `spec.md` FR-020 owes a sentence.** Agents do not edit it. **Recommended wording,**
+after the floor's text: "Within the non-event work, while discovery work (an IDENTIFY, or a
+descriptor-chunk read that is not already queued) and parameter operations are both pending, they MUST
+take turns at the first demand slot that queued descriptor chunks leave, so that neither leads two
+such superframes running (#1511)." User Story 1 AS3 could also name a parameter backlog beside a slot
+that does not answer.
+
+**Not covered.** A demotion (FR-028) of the new module or of the backlog's targets was not part of the
+measurement. The order in the fallback pass and in a turn for an unreachable module (#1352) is the same
+between the two, **by construction** of the shared function, and no case runs it with both pending.
+`tests/scenarios/f3-param-backlog-discovery.yaml` is lint-only until F4's runner exists.
+
+**Ruling:** human, 2026-12-26 (item 8 of the entry named above) for the turns; PENDING — human, for
+questions 1 to 3. **Amends:** none by itself; the `research.md` R-07 and `data-model.md` §6 amendments
+ride with this entry's PR. **Supersedes:** none. **Related:** #1511, #1455, #1352, #1322, the two
+2026-11-24 FR-020 floor entries, the 2026-09-28 T022 entries, spec US1 AS3, FR-004, FR-020, R-07.
+
+---
+
+## 2026-12-28 — #1511: the turns between discovery and the parameter ring, RATIFIED
+
+**Context:** the 2026-12-27 entry "#1511: the turns between discovery and the parameter ring as built,
+what each side waits, and three things left to a human" left three questions pending. The maintainer
+answered them in session on 2026-12-28, each as recommended.
+
+1. **A descriptor read in progress keeps holding the parameter backlog.** R-07's ring order stands. The
+   wait measured there is accepted: 37 superframes (74 ms) for the largest descriptor at R-09's chunk
+   size. The two waits that entry lists as not measured are still not measured.
+2. **The stalled-read retry and the IDENTIFY scan alternate by which issued last.** Superframe parity
+   decides only before either has issued. Option (c) of the 2026-09-28 entry "T022 (#693):
+   deprioritising a stalled `READ_DESC` behind the IDENTIFY scan means never, because that scan never
+   empties" is read this way.
+3. **`spec.md` FR-020 gains the recommended sentence,** word for word, in this entry's PR. User Story 1
+   AS3 is not changed.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent). **Amends:** `spec.md`
+FR-020. **Supersedes:** the PENDING status of questions 1 to 3 in the 2026-12-27 entry named above.
+**Related:** #1511, #693, FR-020, R-07.
+
+---
+
+## 2026-12-28 — #1521: a module's run of answers that no answer can be read from, as built
+
+**Context.** The 2026-12-26 "#1240: a node that answers nothing but undecodable frames is bounded ..."
+entry says under "Not covered" that a *module* which sends nothing else behind a healthy bridge is
+still unbounded. This entry records how that was closed. It makes no ruling.
+
+**The rulings applied.** Item 1 of the 2026-12-27 "Maintainer rulings on five design choices" entry:
+
+> a module's completed run of undecodable answers is one failed transaction of that module's own. It
+> is scored as an exhausted `ERR_BUSY` budget is (`ModuleEvidence::Unreachable`) [...] It is never
+> charged to the backplane. Accepted cost: a noisy connection could get a good module reported as
+> failing.
+
+And the 2026-12-27 "#1367: what bounds a node that sends only messages that are not answers" entry,
+whose ruling says: "A module's completed run, of either class, is #1521's." The maintainer repeated on
+#1521 that the rule should cover both verdicts.
+
+**What was built.** One condition in `CoreEngine::complete_request()`: for a discovered module, the
+answer that completes a run (`UndecodableRun` or `NotAnAnswerRun`) is `ModuleEvidence::Unreachable`.
+Everything else was there already: the count (#1240, #1367), the thresholds and the dwell (R-03). No
+field, constant or event was added.
+
+**What restarts the run**, since the rulings leave it to trunk §7 and to item 2 of the 2026-12-22
+"Maintainer rulings on the f3-core backlog" entry:
+
+- Proof of life (that item's allowlist, or any answer that is not an `ERROR`) restarts the run and
+  clears the module's failures.
+- A neutral readable answer restarts the run and leaves the failures and SUSPECT as they were.
+- A timeout or a CRC failure does neither. It is attributed by the bridged-silence rule (item 3 of the
+  same 2026-12-22 entry), so the two charges are for different transactions.
+
+**One of #1521's criteria is not met as written.** It says that a neutral readable answer leaves the
+busy count, the interval and the exhausted flag unchanged, and names `ERR_INTERNAL`. Under the
+2026-12-21 ruling on #157 any valid answer other than `ERR_BUSY` resets all of them, and an `ERR_BUSY`
+adds to the count. That ruling is older, is out of #1521's scope, and was left alone. What holds, and
+is tested, is that the *unreadable* answers leave all of them unchanged.
+
+**Not covered.** An unreadable bridged answer for an id with no record of its own is still credited to
+the backplane as an answer (`BusyVerdict::Untracked`; reading 6 of the #1367 entry calls it the
+weakness "#1521 records"). #1521's text does not cover it: with no record there is no module to charge.
+No current call site can produce it, which is a control on the contents of `core/` and not a guarantee.
+
+**Claim labels (CLAUDE.md rule 11).** Healthy after the 8th and SUSPECT on the 9th, one failure per
+completed run, OFFLINE at the dwell and not one microsecond earlier, both classes and their
+alternation, what restarts the run, the backplane neither charged nor credited, and the unchanged
+cascade are each **demonstrated by** a `#1521` case in `tests/unit/test_core_evidence.cpp`; one drives
+the real scheduler and `link::Master`. That one unreadable answer is counted for one party only is **by
+construction**: `account_busy()` advances the run of the id the request named and no other. That no
+file under `link/` changed is **by construction** of the diff. The rig-level outcome in
+`tests/scenarios/f01h-module-undecodable-forever.yaml` is **not demonstrated**: that file is lint-only
+until F4's runner exists.
+
+**Ruling:** human, 2026-12-27, in the two entries named above. **Amends:** none by itself; the
+`research.md` R-03 and `data-model.md` §3 amendments ride with this entry's PR. **Supersedes:** the
+"Not covered" paragraph of the #1240 entry as far as it says such a module is still unbounded, and
+"Not built yet" in item 1 of the "five design choices" entry. **Related:** #1521, #1240, #1367, #1074,
+#1350, #157, #1534, `docs/trunk-link-layer.md` §5, §7 and §8, `docs/protocol-l3.md` §3.1, spec FR-022.
+
+---
+
 ## 2026-12-28 — #1362: one filler per descriptor cache entry, as built, and a filler that may be sent nothing
 
 **Context:** item 2 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry rules

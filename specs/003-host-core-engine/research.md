@@ -178,6 +178,19 @@ until a ruling lists it. `ERR_BUSY` stays neutral and `ERR_UNKNOWN_TARGET` keeps
 reading, both unchanged. A neutral answer neither advances nor clears the module's trunk §7 run.
 Pinned by `tests/unit/test_core_evidence.cpp` (its own binary; the file header says why).
 
+**A module's run of answers that no answer can be read from** *(Amended 2026-12-28, #1521:
+maintainer rulings 2026-12-27, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on five design choices",
+item 1, and the #1367 entry)*: "failed or absent" above includes such a run. The run is the one trunk
+§7 "Undecodable answers" defines, counted per node id (data-model.md §3): `TRUNK_suspect_after_failures`
+undecodable answers, or messages protocol-l3 §3.1 does not allow to be read as an answer, in a row and
+in any mix. A completed run is **one** failed transaction of the **module's** own, as an exhausted
+`ERR_BUSY` budget is, and is never charged to the backplane. So a module that sends nothing else is
+`NodeSuspect` on its 9th such message and `NodeOffline` `TRUNK_offline_after_suspect_ms` later. An
+unfinished run is no evidence. Any readable answer, a neutral one included, restarts **this** run; only
+proof of life also clears the failures already counted. A timeout or a CRC failure does not restart it,
+and is attributed as before. Accepted cost: the host cannot tell a garbling module from a garbling connection, so a good
+module can be reported as failing. Pinned by the `#1521` cases in `tests/unit/test_core_evidence.cpp`.
+
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
 `HealthTracker` is hard-sized to `kAddrCount` (16) and is L2's own type, tied to `next_probe()`
@@ -447,6 +460,32 @@ with nothing queued at all — holds the same way, per node: it passes over a no
 held and serves every other one regardless (red team PR #1527, finding 1). Holding is never applied
 by withholding a pass, because a pass withheld strands the nodes it was the only route for, which is
 User Story 1 AS3's "does not block the discovery of any other slot or backplane".
+
+**Amendment (2026-12-27, #1511): discovery and the parameter ring take turns.** Maintainer ruling
+2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on eight open design choices", item 8. The
+discovery work that has no ring (the descriptor recovery sweep, the stalled-read retry and the
+IDENTIFY scan) came after the parameter ring, so a newly occupied slot waited for the whole backlog:
+**measured**, 65 superframes to `Discovered` behind a full ring, against 1 with none queued. While
+both have something to send they now take turns at the first demand slot the descriptor chunks leave,
+one superframe each, and the one that leads stays first for the rest of that superframe. A turn counts
+only once an item is issued, so one the budget refused is still owed; a side with nothing to send
+gives its turn to the other. With events pending the pair divides the FR-020 floor's share, so each
+leads every fourth superframe. The channel-switch ring, the floor, the event ring and the
+descriptor-chunk ring keep the order above. The fallback pass and the turn for an unreachable module
+(#1352) use the same order between the two.
+
+Accepted cost: the backlog waits. A read in progress is in the chunk ring, ahead of the parameter
+ring as before, so one new module holds the backlog for its IDENTIFY and its whole descriptor.
+**Measured** by the `US1 AS3/FR-004/FR-020: how long a newly occupied slot waits ...` and
+`#1511/R-07: ...` cases of `tests/unit/test_core_scheduler.cpp`: 2 superframes for the smallest
+descriptor, 37 for the largest at R-09's chunk size, with one superframe of operations between two
+modules' reads. A module that answers with `module_bus_chunk` bytes needs 74 reads for the largest;
+that delay is not measured.
+
+The stalled-read retry and the IDENTIFY scan alternate by which of them issued last. They did so by
+superframe parity, which no longer works: turns that fall in every second superframe all have one
+parity, and gave every one of them to the same pass (**demonstrated by** `#1511/US1 AS3: with one
+demand item to a superframe ...`).
 
 ## R-08: Test double — this feature builds its own message-level `MockTransport`
 

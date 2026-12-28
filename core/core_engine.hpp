@@ -452,9 +452,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Refused is kept apart from Nothing for exactly that decision: a pass the BUDGET stopped has
     // not shown that nothing reachable wanted the superframe.
     Resume issue_demand_pass(uint64_t now_us);
-    // The part of that pass behind the event ring: descriptor chunks, parameter operations, the
-    // recovery sweep and the two discovery passes. Apart so that a turn can offer it on its own.
+    // The part of that pass behind the event ring: descriptor chunks, then parameter operations and
+    // issue_discovery(), which take turns at going first (#1511). Apart so that a turn can offer it
+    // on its own.
     Resume issue_non_event_demand(uint64_t now_us);
+    // The discovery work that has no ring: the recovery sweep, then the two discovery passes.
+    Resume issue_discovery(uint64_t now_us);
     // Maintainer ruling 2026-12-27 (#1352): "Let one held-back request through every 10 rounds."
     // Once kUnreachableTurnSuperframes have passed since the last such turn, one held item of one
     // module unreachable on its OWN account takes the superframe's first demand slot though
@@ -483,10 +486,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // that a node resumed by either is resumed identically; the passes differ only in WHICH nodes
     // they offer.
     Resume resume_desc_read(uint8_t node_id, NodeRecord& node, uint64_t now_us);
-    // issue_demand()'s two discovery passes, which ALTERNATE by superframe parity because each
-    // can have work for ever and so would starve the other if either were permanently first (see
-    // issue_demand()). Same tri-state as resume_desc_read(): nothing to do, a request issued, or
-    // the budget / link::Master refusing — which ends the demand phase for this superframe.
+    // issue_discovery()'s two discovery passes, which ALTERNATE because each can have work for ever
+    // and so would starve the other if either were permanently first (see issue_discovery()). Same
+    // tri-state as resume_desc_read(): nothing to do, a request issued, or the budget /
+    // link::Master refusing — which ends the demand phase for this superframe.
     Resume scan_identify(uint64_t now_us);      // spec FR-006: nodes not yet identified
     Resume retry_stalled_desc(uint64_t now_us); // nodes whose last chunk made no progress
     // One READ_DESC for `node_id` at `offset`, at the R-09 chunk size (protocol-l3 §3.1).
@@ -536,7 +539,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         Undecodable,
         // The Undecodable answer that completed a run of TRUNK_suspect_after_failures answers from
         // this node out of which no answer could be read, with no valid answer between: ONE failed
-        // transaction (trunk §7 "Undecodable answers", amended 2026-12-22, #1240).
+        // transaction (trunk §7 "Undecodable answers", amended 2026-12-22, #1240) of the node the
+        // request named, a module included (#1521), and never of the backplane that bridged it.
         UndecodableRun,
         // A message that DECODES but that protocol-l3 §3.1 does not let the host read as an answer
         // (reads_as_answer(), #1367). No "valid response" either, so it resets no busy count and
@@ -685,10 +689,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // is NOT the same question as what it proves about the backplane that bridged it (trunk §8).
     // Three outcomes, because two would force an answer that proves nothing into one of the two
     // that do: `Alive` is positive evidence (the module answered, including by refusing the
-    // request), `Unreachable` is positive evidence of absence (the bridge disowned the slot, or a
-    // silence the bridge's own answers bracket — settle_bridged_silence()), and `Inconclusive` is
-    // the honest third — the bridge answered on the module's behalf, the answer is ambiguous or
-    // unreadable, or nothing answered at all AND the bracket is not yet closed. A silence is
+    // request), `Unreachable` is one failed transaction of the module's own (the bridge disowned
+    // the slot, a silence the bridge's own answers bracket — settle_bridged_silence() — or trunk
+    // §7's counted failures: an exhausted busy budget, or a completed run of answers no answer
+    // could be read from, #1521), and `Inconclusive` is the honest third — the bridge answered on
+    // the module's behalf, the answer is ambiguous or unreadable without completing such a run, or
+    // nothing answered at all AND the bracket is not yet closed. A silence is
     // Inconclusive HERE and decided later, never discarded: trunk §5 puts no module on the trunk,
     // so the party that failed to respond is the trunk address, and only the backplane's own next
     // own-behalf outcome says whether that address was in fact failing (see complete_request()).
@@ -1158,6 +1164,16 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // after a quiet spell is never delayed — every backplane's GET_STATUS falls on one parity
     // (issue_next()), so parity alone would have cost every first drain a superframe or none.
     uint32_t event_issued_superframe_ = 0;
+    // Whose turn it is at the first slot the descriptor chunks leave, discovery's or the parameter
+    // ring's (#1511, maintainer ruling 2026-12-26, item 8; issue_non_event_demand()). A record of
+    // who had the last turn and not a superframe number like the one above: with events pending the
+    // floor leaves this pair every SECOND superframe, where "the one after yours" never comes.
+    bool discovery_leads_ = false;      // in this superframe; fixed when it opens
+    bool discovery_leads_next_ = false; // in the next one
+    bool lead_taken_ = false;           // whether either has issued in this superframe yet
+    // The discovery pass that issued last, for the alternation in issue_discovery().
+    enum class DiscoveryPass : uint8_t { None, Retry, Identify };
+    DiscoveryPass last_discovery_pass_ = DiscoveryPass::None;
     bool probe_issued_ = false;  // this superframe's one enrolment probe (FR-003)
     bool demand_issued_ = false; // whether the first-item exception has been spent
     // True only while issue_demand()'s SECOND pass runs — the one that releases the hold on

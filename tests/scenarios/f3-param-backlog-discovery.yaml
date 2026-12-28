@@ -1,0 +1,47 @@
+# Scenario: a module plugged in while the application has a full ring of parameter operations queued
+# (#1511; maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open
+# design choices", item 8; spec-003 User Story 1 AS3, FR-004, FR-020; research.md R-07).
+#
+# NOT EVIDENCE YET, and deliberately committed anyway. tests/scenarios/ has no runner on main:
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner, so this file is checked for SHAPE only and asserts nothing about the
+# host-core today. What pins the outcome now is `US1 AS3/FR-004/FR-020: how long a newly occupied
+# slot waits for its discovery while a parameter backlog is queued ...` and the `#1511...` cases in
+# tests/unit/test_core_scheduler.cpp. (CLAUDE.md names tests/scenarios/SCHEMA.md as the scenario
+# schema; that file does not exist, so this follows the shape of the committed scenarios.
+# `param_burst:` and `expect_param_queue:` name runner capabilities F4 does not have yet.)
+#
+# Verifies (once the runner exists): the new module is discovered while most of the backlog is still
+# queued, and the backlog is then sent in full. Emptying the ring takes 63 superframes (126 ms) with
+# nothing else to do, and before #1511 the module waited for all of them.
+name: f3-param-backlog-discovery
+requirement: "spec-003 US1 AS3, FR-004, FR-020 (research.md R-07; #1511)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - {backplane: bp1, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp1, slot: 1, module: virtual-modules/ts808.json}
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  # The whole parameter ring (LIMIT_max_nodes), and a module of the cached model in a spare slot.
+  - param_burst: {targets: [bp1/slot0, bp1/slot1], count: 128}
+  - insert: {backplane: bp2, slot: 0, module: virtual-modules/ts808.json}
+  # Its slot is reported within two superframes and it is identified within two more.
+  - advance_ms: 20
+  - expect: {node: bp2/slot0, state: READY}
+  - expect_param_queue: {at_least: 64}
+  # Nothing the application queued is lost.
+  - advance_ms: 400
+  - expect_param_queue: {equals: 0}
+  - expect_event_count: {source: bp2/slot0, type: NODE_DISCOVERED, count: 1}

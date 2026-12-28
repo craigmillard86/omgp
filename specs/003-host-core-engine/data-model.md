@@ -177,8 +177,12 @@ message can be read from: a valid non-busy one, with the rest of the state, and 
 resets the run and nothing else. A timeout or a CRC failure is not an answer and does not reset it;
 it is charged as its own failed transaction, as before. The charge reaches `link::HealthTracker`
 only for a backplane's own requests, as an exhausted busy budget's does. A **bridged** undecodable
-answer charges the backplane nothing and is not a valid response of the backplane's either; what it
-says about the module is unchanged (`Inconclusive`).
+answer charges the backplane nothing and is not a valid response of the backplane's either. By
+itself it says nothing about the module (`Inconclusive`); the one that completes the module's run is
+**one** failed transaction of the module's own (`Unreachable`: one `consecutive_failures`), so a
+module that answers nothing else is SUSPECT on its 9th answer and OFFLINE
+`TRUNK_offline_after_suspect_ms` later, behind a backplane that stays ENROLLED (amended 2026-12-28,
+#1521; ruling 2026-12-27, docs/OPEN-QUESTIONS.md "Maintainer rulings on five design choices", item 1).
 
 A message that decodes but **is not an answer** (amended 2026-12-27, #1367; protocol-l3 §3.1
 "Response and error flags", ruling 2026-12-22 item 11) is a third class: one with flags bit0 clear,
@@ -189,7 +193,7 @@ response nor a failed transaction, bridged or not. `account_busy()` gives it its
 run (`undecodable_run`), because no answer was read out of either class:
 `TRUNK_suspect_after_failures` of them in a row, of either class and in any order, are **one** failed
 transaction (`NotAnAnswerRun`), so a trunk node whose own answers are nothing but these reaches SUSPECT and then
-OFFLINE like a garbling one (a module behind a bridge does not until #1521). One run for both, since two could be alternated for ever. An `OP_ERROR`
+OFFLINE like a garbling one, and so does a module behind a bridge (#1521). One run for both, since two could be alternated for ever. An `OP_ERROR`
 with no body is undecodable whatever its flags say. §7 names the class since the
 ruling of 2026-12-27 (docs/OPEN-QUESTIONS.md, #1367).
 
@@ -364,6 +368,23 @@ module whose switches keep settling still goes ahead of every event, and of a de
 switch, for as long as it does. Which case or argument each part rests on is tabled in the 2026-12-27
 "#1431: the yield after a refused channel switch, as applied" entry of `docs/OPEN-QUESTIONS.md`. The
 pins above (3 and 54) are unchanged.
+
+*(Amended 2026-12-27, #1511: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on eight open design choices", item 8.)* The parameter ring is not always last. The discovery
+work that has no ring (the descriptor recovery sweep, the stalled-read retry and the IDENTIFY scan)
+takes turns with it at the first demand slot the descriptor chunks leave: while both have something to
+send, neither leads two such superframes running. The other three rings keep their places. State:
+
+```cpp
+bool discovery_leads;       // in this superframe; fixed when it opens
+bool discovery_leads_next;  // in the next one: set by the superframe's first issued item of the two
+bool lead_taken;            // whether either has issued in this superframe yet
+enum class DiscoveryPass : uint8_t { None, Retry, Identify } last_discovery_pass;
+                            // the retry and the IDENTIFY scan alternate: the one that did not issue
+                            // last goes first; before either has, the superframe's parity decides
+```
+
+What each side waits was measured and is recorded at `research.md` R-07.
 
 ## 7. Lifecycle event (spec FR-016/017/022/026/028, callback R-04)
 
