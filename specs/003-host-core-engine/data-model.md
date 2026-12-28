@@ -55,10 +55,13 @@ it is recorded in `docs/OPEN-QUESTIONS.md` (2026-12-21, #161) and is not decided
 2026-12-21 in `docs/OPEN-QUESTIONS.md`.)* `DescriptorRejected`: the node's descriptor was read
 completely and passed its CRC check, but failed the referential-integrity pass
 (`core/descriptor_admission.hpp`): a `PARAM_ENUM.param_id` or a `PARAM.scope` names something
-the descriptor does not declare. Every node reading that cache entry enters this state and is
-reported once (`NodeDescriptorRejected`, §7). The entry is freed, never cached, so a re-attach
+the descriptor does not declare. The node that served those bytes, and no other, enters this state
+and is reported once (`NodeDescriptorRejected`, §7); a node that was waiting on its read makes its
+own (§5). The entry is freed, never cached, so a re-attach
 reads and checks the descriptor again. As with `DescriptorUnreadable`, nothing further is sent
-to the node until the slot is vacated and re-occupied; only the cause differs.
+to the node until the slot is vacated and re-occupied; only the cause differs. *(Who is rejected was
+amended 2026-12-28, #1362: `docs/OPEN-QUESTIONS.md` 2026-12-26 "Maintainer rulings on eight open
+design choices", item 2. Before, every node reading the entry was.)*
 
 *(Amended 2026-12-22, #1257 and #1259; maintainer rulings 2026-12-21 in `docs/OPEN-QUESTIONS.md`.)*
 Two more causes enter the same state through the same path. (1) Before the referential-integrity
@@ -249,6 +252,9 @@ rather than cached, a graceful degradation, not a crash:
 ```cpp
 struct DescriptorCacheEntry {
     bool in_use = false;
+    uint8_t filler_node = 0;                            // the one node whose READ_DESC answers fill
+                                                        // this entry; 0 = none (free or complete)
+                                                        // (Amended 2026-12-28, #1362, see below)
     uint16_t model_vendor = 0, model_hw_rev = 0, model_fw_rev = 0, desc_crc = 0;
     uint16_t len = 0;                                   // <= LIMIT_max_descriptor_bytes
     uint8_t blob[LIMIT_max_descriptor_bytes];            // raw TLV bytes, l3::RecordCursor over it
@@ -263,6 +269,29 @@ struct DescriptorCacheEntry {
                                                            // still points at it
 };
 ```
+
+*(Amended 2026-12-28, #1362: maintainer ruling 2026-12-26, `docs/OPEN-QUESTIONS.md` "Maintainer
+rulings on eight open design choices", item 2.)* An entry that is `in_use` and not yet complete is
+the reassembly buffer of a read in progress, and **one node fills it**: `filler_node`, recorded when
+`on_identify()` claims the entry. The key a lookup can use before the read, `(module_type, desc_len,
+desc_crc)`, is what a module claims about itself, so another node whose key matches may hold
+different bytes. Such a node **waits**. It stays in `ReadingDescriptor`, is sent no `READ_DESC`,
+spends none of protocol-l3 §4's read budget and contributes no chunk. The read then ends in one of
+these ways:
+
+| The filler's read | The filler | A waiter |
+|---|---|---|
+| admitted | `Discovered` | `Discovered` on the same entry, having read nothing (SC-004) |
+| rejected (§2) | `DescriptorRejected`, reported once | back to `Identifying`, then its own read |
+| abandoned: a wrong offset, an empty or over-long chunk, a content-CRC mismatch, a full chunk ring | back to `Identifying` | the same |
+| read budget spent (§2) | `DescriptorUnreadable`, reported once | the same |
+| its slot is vacated (FR-010) | its record is reset | the same |
+| its backplane is SUSPECT or OFFLINE, and the waiter's is not | starts again when it can be reached: it shares the next read, or waits on it | back to `Identifying`, then its own read |
+
+In every row but the first the entry is freed. Of several waiters the first to identify again fills
+the next read and the others wait on it. The wait is bounded by the filler's read budget, which is
+per attach and is not reset by going back through `IDENTIFY`. The last row is there because a module
+behind a down backplane may be sent nothing (R-07's #1352 amendment), so its budget may not move.
 
 ## 6. Demand items (R-07)
 
@@ -341,7 +370,10 @@ pins above (3 and 54) are unchanged.
 rulings on eight open design choices", item 8.)* The parameter ring is not always last. The discovery
 work that has no ring (the descriptor recovery sweep, the stalled-read retry and the IDENTIFY scan)
 takes turns with it at the first demand slot the descriptor chunks leave: while both have something to
-send, neither leads two such superframes running. The other three rings keep their places. State:
+send, neither leads two such superframes running. *(Amended 2026-12-28, #1511: `docs/OPEN-QUESTIONS.md`
+"#1511: a turn the budget refuses goes to the other side for that superframe".)* A side whose item does
+not fit in what is left of the budget gives the slot to the other for that superframe and is still owed
+its turn. The other three rings keep their places. State:
 
 ```cpp
 bool discovery_leads;       // in this superframe; fixed when it opens

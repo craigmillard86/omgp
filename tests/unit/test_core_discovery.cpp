@@ -2492,6 +2492,7 @@ DescriptorCacheEntry& start_read(CoreEngine& engine, uint8_t node_id, const Desc
     DescriptorCacheEntry* e =
         Bk::claim(engine, module_type, static_cast<uint16_t>(d.bytes.size()), d.crc);
     REQUIRE(e != nullptr);
+    e->filler_node = node_id; // #1362: on_identify() names the node that claimed
     return *e;
 }
 
@@ -2942,13 +2943,16 @@ TEST_CASE("on_desc_chunk: refusals leave the reassembly alone and spend the node
     REQUIRE(entry.received == 10u);
     REQUIRE(Bk::desc_queue_size(engine) == 0u);
     REQUIRE_FALSE(entry.in_use);
+    REQUIRE(entry.filler_node == 0u); // #1362: a freed entry names nobody
     REQUIRE(node.discovery == DiscoveryState::Identifying);
     entry.in_use = true;
+    entry.filler_node = id;
     node.discovery = DiscoveryState::ReadingDescriptor;
 
-    // The ASKED offset echoed, but the reassembly has moved past it (a second reader resumed the
-    // same entry): not a module fault, so the rule above does not apply. Re-queued at the
-    // entry's own cursor, attempt spent, nothing written — the case's original assertions.
+    // The ASKED offset echoed, but the reassembly does not stand there (a request queued for a
+    // read of this node's that was abandoned and begun again): not a module fault, so the rule
+    // above does not apply. Re-queued at the entry's own cursor, attempt spent, nothing written —
+    // the case's original assertions.
     Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, id, 11, 0);
     node.desc_stalled_superframe = 0;
     answer.set_chunk(id, 11, desc.bytes.data(), 8);
@@ -3107,6 +3111,7 @@ DescriptorCacheEntry& reading(CoreEngine& engine, uint8_t id, uint8_t type, uint
     Bk::put_reading(engine, id, type, len, crc);
     DescriptorCacheEntry* e = Bk::claim(engine, type, len, crc);
     REQUIRE(e != nullptr);
+    e->filler_node = id; // #1362, as in start_read()
     return *e;
 }
 
@@ -3777,11 +3782,288 @@ TEST_CASE("#1356: scope boundary — a READ_DESC answer naming the backplane, no
     Bk::put_reading(engine, omgp::ADDR_module_min, 0x01, len, desc.crc);
     DescriptorCacheEntry* e = Bk::claim(engine, 0x01, len, desc.crc);
     REQUIRE(e != nullptr);
+    e->filler_node = omgp::ADDR_module_min; // #1362, as in start_read()
     ForgedAnswer chunk;
     chunk.set_chunk(omgp::ADDR_backplane_min, 0, desc.bytes.data(), 40);
     Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, omgp::ADDR_module_min, 0, 0);
     Bk::complete_request(engine, chunk.ev, 20);
     CHECK(e->received == 40u);
+}
+
+// =================================================================================================
+// #1362 (maintainer ruling 2026-12-26, docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open
+// design choices", item 2): one module fills a descriptor cache entry at a time. What the waiting
+// module's record, the chunk ring and the entry do, one decision at a time; the rig-level outcomes
+// are test_core_descriptor_admission.cpp's `#1362: ...` cases.
+// =================================================================================================
+
+namespace {
+
+constexpr uint8_t kFiller = 0x10;
+constexpr uint8_t kWaiter = 0x11;
+
+// kFiller filling the entry keyed (0x05, 100, 0x1111), 17 bytes in, and kWaiter waiting on it.
+DescriptorCacheEntry& filled_and_waited_on(CoreEngine& engine) {
+    DescriptorCacheEntry& entry = reading(engine, kFiller, 0x05, 100, 0x1111);
+    entry.received = 17;
+    Bk::put_reading(engine, kWaiter, 0x05, 100, 0x1111);
+    return entry;
+}
+
+} // namespace
+
+TEST_CASE("#1362: resume_desc_read() issues nothing for a waiter, charges it nothing and leaves it "
+          "waiting; the filler's own read resumes [discovery]") {
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+
+    CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
+    CHECK(rig.wire.sent.empty());
+    CHECK(Bk::node(engine, kWaiter).desc_requests == 0u);
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+    CHECK(entry.in_use);
+    CHECK(entry.received == 17u);
+
+    // protocol-l3 §4's budget is asked about only where a READ_DESC would be issued, so one that
+    // an earlier read of this attach has spent does not end the wait.
+    Bk::node(engine, kWaiter).desc_requests = omgp::LIMIT_desc_read_attempt_budget;
+    CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+    CHECK(entry.in_use);
+
+    CHECK(Bk::resume_desc_read(engine, kFiller, kT0) == 1);
+    CHECK(Bk::tx_node(engine) == kFiller);
+    CHECK(Bk::tx_offset(engine) == 17u);
+    CHECK(Bk::node(engine, kFiller).desc_requests == 1u);
+}
+
+TEST_CASE(
+    "#1362: a waiter abandons the read of a filler whose backplane is down, unless its own is "
+    "down too [discovery]") {
+    // #1352 may send such a filler nothing, so protocol-l3 §4's budget would not bound the wait.
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+    enrol(engine, 0x01, kT0);
+    enrol(engine, 0x02, kT0);
+    REQUIRE(Bk::node(engine, kFiller).backplane_addr == 0x01);
+    fail_to_suspect(engine, 0x01, kT0);
+    REQUIRE(Bk::health(engine).state(0x01) == HealthState::SUSPECT);
+    REQUIRE(Bk::health(engine).state(0x02) == HealthState::ENROLLED);
+
+    SECTION("the waiter can read: the entry is freed and it starts from IDENTIFY") {
+        Bk::node(engine, kWaiter).backplane_addr = 0x02;
+        CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
+        CHECK_FALSE(entry.in_use);
+        CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::Identifying);
+    }
+    SECTION("the waiter is behind the same backplane: the bytes read so far are kept") {
+        CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
+        CHECK(entry.in_use);
+        CHECK(entry.received == 17u);
+        CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+    }
+    CHECK(rig.wire.sent.empty());
+}
+
+TEST_CASE("#1362: a queued chunk naming a node that only waits on the entry is dropped, and the "
+          "filler's own is issued [discovery]") {
+    // What an abandoned read leaves in the ring when its module then joins another's read.
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    filled_and_waited_on(engine);
+    Bk::node(engine, kWaiter).desc_requests = omgp::LIMIT_desc_read_attempt_budget;
+    REQUIRE(Bk::push_desc(engine, kWaiter, 17));
+    REQUIRE(Bk::push_desc(engine, kFiller, 17));
+
+    REQUIRE(Bk::issue_demand(engine, kT0));
+
+    CHECK(Bk::tx_node(engine) == kFiller);
+    CHECK(Bk::tx_offset(engine) == 17u);
+    CHECK(Bk::desc_queue_size(engine) == 0u);
+    // Dropped before the budget is asked about: the waiter is not made unreadable by it.
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+}
+
+TEST_CASE(
+    "#1362: on_desc_chunk() writes nothing, frees nothing and queues nothing on the answer of "
+    "a node that is not filling the entry [discovery]") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+    const std::vector<uint8_t> bytes(kDescChunkMax, 0xABu);
+    ForgedAnswer answer;
+    Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, kWaiter, 17, 0);
+    SECTION("the very chunk the entry wants next") {
+        answer.set_chunk(kWaiter, 17, bytes.data(), 10);
+    }
+    SECTION("an offset nobody asked for") {
+        answer.set_chunk(kWaiter, 18, bytes.data(), 10);
+    }
+    SECTION("an empty chunk while bytes remain") {
+        answer.set_chunk(kWaiter, 17, bytes.data(), 0);
+    }
+    SECTION("more bytes than the entry has room for") {
+        entry.received = 90;
+        Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, kWaiter, 90, 0);
+        answer.set_chunk(kWaiter, 90, bytes.data(), 11);
+    }
+    SECTION("an ERROR") {
+        const uint8_t busy[1] = {omgp::ERR_BUSY};
+        answer.set(omgp::OP_ERROR, kWaiter, busy, sizeof busy);
+    }
+    const uint16_t held = entry.received;
+    Bk::deliver_desc_chunk(engine, answer.ev, 10);
+    CHECK(entry.in_use);
+    CHECK_FALSE(entry.complete);
+    CHECK(entry.received == held);
+    CHECK(entry.blob[held] == 0u);
+    CHECK(Bk::desc_queue_size(engine) == 0u);
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+    CHECK(Bk::node(engine, kFiller).discovery == DiscoveryState::ReadingDescriptor);
+}
+
+TEST_CASE("#1362: a module made unreadable by a changed desc_crc does not take the entry another "
+          "module is filling under its old key [discovery]") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+    NodeRecord& changed = Bk::node(engine, kWaiter);
+    changed.discovery = DiscoveryState::Identifying; // its own read of this key was abandoned
+    changed.attach_crc_known = true;
+    changed.attach_crc = 0x1111;
+    ForgedAnswer answer;
+    answer.set_identify(kWaiter, 0x05, 100, 0x2222);
+    Bk::set_tx(engine, 4, omgp::ADDR_backplane_min, kWaiter, 0, 0);
+    Bk::on_identify(engine, answer.ev, 10);
+    REQUIRE(changed.discovery == DiscoveryState::DescriptorUnreadable);
+    CHECK(entry.in_use);
+    CHECK(entry.received == 17u);
+    CHECK(Bk::node(engine, kFiller).discovery == DiscoveryState::ReadingDescriptor);
+}
+
+TEST_CASE("#1362/FR-010: a departing filler frees the entry it was filling and no other; a "
+          "departing waiter frees nothing [discovery]") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const uint8_t all[1] = {0b111};
+    engine.reconcile_slot_map(0x01, raw_slot_map(3, all, all, 1), 0);
+    const uint8_t other = 0x12;
+    REQUIRE(Bk::backplane(engine, 0x01).node_id_by_slot[0] == kFiller);
+    REQUIRE(Bk::backplane(engine, 0x01).node_id_by_slot[1] == kWaiter);
+    REQUIRE(Bk::backplane(engine, 0x01).node_id_by_slot[2] == other);
+
+    SECTION("slots reporting empty") {
+        DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+        DescriptorCacheEntry& others = reading(engine, other, 0x06, 100, 0x2222);
+        const uint8_t waiter_gone[1] = {0b101};
+        engine.reconcile_slot_map(0x01, raw_slot_map(3, waiter_gone, waiter_gone, 1), 0);
+        REQUIRE_FALSE(Bk::node(engine, kWaiter).in_use);
+        CHECK(entry.in_use);
+        const uint8_t filler_gone[1] = {0b100};
+        engine.reconcile_slot_map(0x01, raw_slot_map(3, filler_gone, filler_gone, 1), 0);
+        REQUIRE_FALSE(Bk::node(engine, kFiller).in_use);
+        CHECK_FALSE(entry.in_use);
+        CHECK(others.in_use);
+    }
+    SECTION("slots past a slot_count that shrank") {
+        // The roles the other way round, because it is the higher slot that goes first here.
+        DescriptorCacheEntry& entry = reading(engine, kWaiter, 0x05, 100, 0x1111);
+        DescriptorCacheEntry& kept = reading(engine, kFiller, 0x06, 100, 0x2222);
+        Bk::put_reading(engine, other, 0x05, 100, 0x1111); // waits on `entry`
+        engine.reconcile_slot_map(0x01, raw_slot_map(2, all, all, 1), 0);
+        REQUIRE_FALSE(Bk::node(engine, other).in_use);
+        CHECK(entry.in_use);
+        engine.reconcile_slot_map(0x01, raw_slot_map(1, all, all, 1), 0);
+        REQUIRE_FALSE(Bk::node(engine, kWaiter).in_use);
+        CHECK_FALSE(entry.in_use);
+        CHECK(kept.in_use);
+    }
+    SECTION("a COMPLETE entry outlives the module it was read from (SC-004)") {
+        DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+        entry.complete = true;
+        entry.filler_node = 0; // as finish_descriptor() leaves it (the case below)
+        const uint8_t filler_gone[1] = {0b110};
+        engine.reconcile_slot_map(0x01, raw_slot_map(3, filler_gone, filler_gone, 1), 0);
+        REQUIRE_FALSE(Bk::node(engine, kFiller).in_use);
+        CHECK(entry.in_use);
+    }
+}
+
+TEST_CASE("#1362: an entry names the node that claimed it from the claim until the read ends, and "
+          "nobody after [discovery]") {
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    const Descriptor desc = make_descriptor(0x11, 0x22, 0x33, 0x09, 100);
+    const uint16_t len = static_cast<uint16_t>(desc.bytes.size());
+    REQUIRE(len > kDescChunkMax);
+    REQUIRE(len <= 2u * kDescChunkMax);
+    const auto identify = [&](uint8_t id) {
+        Bk::put_reading(engine, id, 0, 0, 0);
+        Bk::node(engine, id).discovery = DiscoveryState::Identifying;
+        ForgedAnswer answer;
+        answer.set_identify(id, 0x09, len, desc.crc);
+        Bk::set_tx(engine, 4, omgp::ADDR_backplane_min, id, 0, 0);
+        Bk::on_identify(engine, answer.ev, 10);
+        REQUIRE(Bk::node(engine, id).discovery == DiscoveryState::ReadingDescriptor);
+    };
+    const auto chunk = [&](uint8_t id, uint16_t offset, const std::vector<uint8_t>& bytes) {
+        ForgedAnswer answer;
+        const size_t n = std::min<size_t>(kDescChunkMax, len - offset);
+        answer.set_chunk(id, offset, bytes.data() + offset, static_cast<uint8_t>(n));
+        Bk::set_tx(engine, 5, omgp::ADDR_backplane_min, id, offset, 0);
+        Bk::deliver_desc_chunk(engine, answer.ev, 10);
+    };
+
+    identify(kFiller);
+    DescriptorCacheEntry* entry = Bk::find(engine, 0x09, len, desc.crc);
+    REQUIRE(entry != nullptr);
+    CHECK(entry->filler_node == kFiller);
+    identify(kWaiter); // the same key: it joins, and the entry still names the first
+    CHECK(Bk::find(engine, 0x09, len, desc.crc) == entry);
+    CHECK(entry->filler_node == kFiller);
+    chunk(kFiller, 0, desc.bytes);
+    CHECK(entry->received == kDescChunkMax);
+
+    SECTION("admitted: complete, filled by nobody, shared by both") {
+        chunk(kFiller, kDescChunkMax, desc.bytes);
+        CHECK(entry->complete);
+        CHECK(entry->filler_node == 0u);
+        CHECK(entry->refcount == 2u);
+        CHECK(Bk::node(engine, kFiller).discovery == DiscoveryState::Discovered);
+        CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::Discovered);
+    }
+    SECTION("abandoned: free, and the SAME entry then names the waiter that claims it") {
+        // The re-keyed slot of the table is what tells a record of who claimed from a comparison of
+        // keys: index and key are what they were, and the old filler no longer fills it.
+        std::vector<uint8_t> wrong = desc.bytes;
+        wrong.back() ^= 0xFFu; // fails the content-CRC comparison
+        chunk(kFiller, kDescChunkMax, wrong);
+        CHECK_FALSE(entry->in_use);
+        CHECK(entry->filler_node == 0u);
+        CHECK(Bk::node(engine, kFiller).discovery == DiscoveryState::Identifying);
+        CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+        identify(kWaiter);
+        REQUIRE(Bk::find(engine, 0x09, len, desc.crc) == entry);
+        CHECK(entry->filler_node == kWaiter);
+        identify(kFiller);
+        chunk(kFiller, 0, desc.bytes);
+        CHECK(entry->received == 0u);
+        chunk(kWaiter, 0, desc.bytes);
+        CHECK(entry->received == kDescChunkMax);
+    }
+}
+
+TEST_CASE("#1362: a waiter does not wait on an incomplete entry that names no filler [discovery]") {
+    // No path of the engine leaves one; the wait must still end if one ever did.
+    Seam4 rig;
+    CoreEngine& engine = rig.engine;
+    DescriptorCacheEntry& entry = filled_and_waited_on(engine);
+    entry.filler_node = 0;
+    CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
+    CHECK_FALSE(entry.in_use);
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::Identifying);
 }
 
 // =================================================================================================

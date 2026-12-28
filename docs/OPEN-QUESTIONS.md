@@ -10826,6 +10826,132 @@ pending status of the entry named above. **Related:** #1551, #1127, #157, #158, 
 
 ---
 
+## 2026-12-28 — #1511: a turn the budget refuses goes to the other side for that superframe
+
+**Context:** discovery and the parameter ring take turns at the first demand slot the descriptor chunks
+leave (the 2026-12-27 and 2026-12-28 "#1511: the turns between discovery and the parameter ring ..." entries). As
+built, a leader whose item did not fit in the superframe's budget ended the demand phase, and the turn
+stayed owed. The first item of a superframe is never refused, so this needs something ahead of the pair
+in every superframe. A channel switch is that.
+
+**Measured** over 40 superframes with a switch, queued parameter operations and one module that was
+never identified, and so is costed at the unmeasured estimate: 0 operations sent, against 40 on the code
+before #1511. The review of that PR had suspected it, without a reproducer. Nothing is lost: the
+operations go once the switches stop.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): when the side whose turn
+it is cannot be fitted in, the other side may go instead. The turn stays owed, as before.
+**Demonstrated by** `#1511: a turn the budget refuses goes to the other side for that superframe, and is
+still owed`, in both directions.
+
+**Not covered.** While a switch takes the first item of every superframe, a side that never fits behind
+it still gets nothing. For a new module that was so before #1511 too (0 IDENTIFYs in the same 40
+superframes, **measured**). The maintainer was told and left it: it ends when the switches do.
+
+**Amends:** the 2026-12-27 "#1511 ... as built" entry, for the refused turn; `spec.md` FR-020, with the
+wording the maintainer approved in session on the same day; `research.md` R-07 and `data-model.md` §6. All
+in this entry's PR. **Supersedes:** none. **Related:** #1511, #1548, FR-020, R-07.
+
+---
+
+## 2026-12-28 — #1362: one filler per descriptor cache entry, as built, and a filler that may be sent nothing
+
+**Context:** item 2 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry rules
+that one module fills a descriptor cache entry at a time. It left two things to settle: what the
+existing tests of the old behaviour may become, and what a waiter does when the module it waits on
+can be sent nothing.
+
+**On the tests:** answered by the maintainer on #1362 itself, in its "Amended 2026-12-27
+(maintainer)" section, which carries the wording. Cited here, not restated: recording a decision is
+the maintainer's act and not an agent's (`docs/GOVERNANCE.md` §1), so this entry asks only the
+question below. *(Restated here when first written in #1550; moved back to the issue in review-fix 1
+of that PR, which found the transcription was a ruling recorded by an agent.)*
+
+**What was built:** a cache entry records the node that claimed it (`DescriptorCacheEntry::
+filler_node`). Only that node is sent `READ_DESC` for it and only its answers are written to it. A
+rejected or abandoned read affects that node alone, and its waiters start again from `IDENTIFY`. The
+outcomes are tabled in `specs/003-host-core-engine/data-model.md` §5.
+
+**What the accepted cost comes to.** A twin that answers `ERR_BUSY` for ever holds an honest module for
+**116 s** (measured 2026-12-28 in a scratch run: 61,164 superframes until the honest module was
+`Discovered`). The twin's 128 requests take that long because trunk §7 spaces them out. Several such
+modules on one key can hold it one after another, so their waits add up (argued, not measured).
+
+**Question — is a waiter also held while the backplane of the module it waits on is SUSPECT or
+OFFLINE?** The ruling bounds the wait by protocol-l3 §4's read budget. Since #1352, demand for a module
+behind such a backplane is held while anything reachable has work, so it may be sent nothing, its
+budget does not move, and the wait would have no bound.
+
+**Options:** (a) treat that read as abandoned: the waiter reads the descriptor itself. (b) Keep
+waiting. (c) Give the wait a time limit of its own.
+
+**Default taken: (b)** — the safe default, because it is the ruling read to the letter: it ends a
+wait on a read that is *rejected or abandoned*, and an outage is neither. `core/` therefore does
+nothing about an unreachable filler, and the waiter goes on waiting. In the test rig that costs 127
+superframes, against 3 under (a), where the entry is handed over as soon as the filler's backplane
+goes SUSPECT. **Recommended answer: (a)**, and only when the waiter's own backplane is up — if both
+are down neither can read, and freeing the entry would only lose the bytes read so far; its cost is
+that a read a short outage would merely have paused is made again by another module. (c) needs a
+number no document gives. *(The first head of #1550 implemented (a); review-fix 1 dropped it for (b),
+because a recommendation in this file is not a ruling and `core/` may not run ahead of one.)*
+
+**Claim labels (CLAUDE.md rule 11).** That only the filler is sent `READ_DESC` for an entry and that
+only its answers are written is **by construction** of `resume_desc_read()`, the chunk ring's check and
+`on_desc_chunk()`, given that they are the only places `core/` does either (true of its current
+contents, not a guarantee). Each outcome in the table is **demonstrated by** a `#1362` or `#1343` case
+in `tests/unit/test_core_descriptor_admission.cpp` or `test_core_discovery.cpp`, except a full chunk
+ring with a waiter present, which is by construction of the same path. That the waiter waits through
+its filler's outage and reads only once the filler's budget is spent is **demonstrated by** `#1362: a
+waiter waits out the outage of its filler's backplane ...` and, at the seam, `#1362: a waiter goes on
+waiting while its filler's backplane is down ...`. Of the two figures above, 127 was measured in that
+first rig and 3 on the earlier head of #1550 that carried (a), which this tree does not. That (b) has
+no bound under endless reachable work is **argued** from #1352's hold, not demonstrated.
+`tests/scenarios/f7-descriptor-cokeyed-forger.yaml` is lint-only until F4's runner exists and
+demonstrates nothing yet.
+
+**Ruling:** PENDING — human, on (a), (b) or (c). The question about the tests was answered on #1362.
+**Amends:** none. **Supersedes:** the PENDING status that item 5 of the 2026-12-23 "Maintainer rulings
+on the review follow-ups" entry left on the 2026-12-22 "#1343 CONFIRMED" entry, which the 2026-12-26
+ruling answered. **Related:** #1362, #1361, #1171, #1343, #1352, #160, #161, #110 F3,
+`docs/protocol-l3.md` §4, `docs/THREAT-MODEL.md` §3 and §5, `docs/trunk-link-layer.md` §7 and §8.
+
+---
+
+## 2026-12-28 — #1362: a waiter reads for itself when its filler's backplane is down, RATIFIED
+
+**Context:** the 2026-12-28 entry "#1362: one filler per descriptor cache entry, as built, and a filler
+that may be sent nothing" asked whether a waiter also waits while the backplane of the module it waits
+on is SUSPECT or OFFLINE, and took (b), keep waiting, as its default.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): **option (a)**, as that
+entry recommends. The read counts as abandoned: the entry is freed and the waiter starts again from
+`IDENTIFY`. This holds only while the waiter's own backplane is up. If both are down it waits on and
+the bytes read so far are kept. **Accepted cost:** a read that a short outage would only have paused is
+made again.
+
+**Accepted with it, in session on the same day,** after the red team's reproducer on #1550: the read goes
+to whichever co-keyed module identifies next. If the backplane of an honest module drops out for a
+moment while a co-keyed module answers `ERR_BUSY` for ever, that module takes the read over, and the
+honest one waits until its budget is spent. **Measured** by the red team: 79,191 superframes, about 150 s.
+Giving the read back when the backplane returns was considered and not taken: it needs both faults at
+once, and the wait ends. **Demonstrated by** `#1362: a filler whose backplane flickers can end up waiting
+on a busy twin, and only as long as the twin's read budget lasts`, with the budget nearly spent by hand.
+
+**The entry named above describes a head this PR no longer has:** the two cases its claim labels cite for
+the waiter that keeps waiting pinned (b), and were replaced by the ones below.
+
+**What was built:** `filler_unreachable()` and its use in `resume_desc_read()`, as at the first head of
+#1550 (`f1cd386`). An incomplete entry that names no filler ends the wait too; no path in `core/`
+leaves one (a control on its current contents, not a guarantee). **Demonstrated by** the cases `#1362: a
+waiter does not wait out the outage of its filler's backplane` and `#1362: a waiter abandons the read
+of a filler whose backplane is down, unless its own is down too`. The accepted wait behind a filler
+that answers `ERR_BUSY` for ever is unchanged: its backplane is up.
+
+**Amends:** `data-model.md` section 5, in this entry's PR. **Supersedes:** the "Default taken" and the
+PENDING status of the entry named above. **Related:** #1362, #1352, `docs/protocol-l3.md` section 4.
+
+---
+
 ## 2026-12-28 — the `unit` stage warns when `UNIT_TEST_FLOOR` lags the executed count by more than 500
 
 **Context:** the floor in `pipeline.sh` is raised by hand to the total minus 5, and exists to catch tests

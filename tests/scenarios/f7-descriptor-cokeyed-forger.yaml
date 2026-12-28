@@ -1,0 +1,44 @@
+# Scenario: a module that advertises an honest product's descriptor key and serves refused bytes under
+# it is rejected alone; the honest module it shares the key with is discovered (#1362, #1343).
+#
+# NOT EVIDENCE YET: tests/scenarios/ has no runner on main, so pipeline.sh checks this file for SHAPE
+# only (tools/scenario_lint.py) until F4 delivers build/native/scenario_runner. The same outcome is
+# pinned by tests/unit/test_core_descriptor_admission.cpp, "#1343 CONFIRMED, closed by #1362: ...",
+# forger first. The `override:` keys name module behaviours F4's virtual modules do not have yet.
+#
+# Verifies (once the runner exists), against docs/OPEN-QUESTIONS.md 2026-12-26 "Maintainer rulings on
+# eight open design choices", item 2: bp1/slot0 identifies first and its bridge is busy for a while in
+# the middle of its descriptor read, so bp2/slot0, whose IDENTIFY answer carries the same
+# (module_type, desc_len, desc_crc), waits on that read. The bytes bp1/slot0 serves have the
+# advertised CRC-16 and scope a PARAM to an undeclared channel. The host rejects bp1/slot0, once, and
+# bp2/slot0 then reads its own descriptor and works.
+name: f7-descriptor-cokeyed-forger
+requirement: "#1362 (protocol-l3 §4 host admission rules; #110 F7(4); docs/THREAT-MODEL.md §3)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {descriptor_crc_collision: {param_scope: 5}, busy_after_chunk: {chunk: 0, count: 6}}
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json            # honest, the same product
+
+script:
+  - boot: {}
+  - advance_ms: 400                                     # enrolment, both IDENTIFYs, both reads
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, status: DANGLING_PARAM_SCOPE}
+  - expect: {node: bp2/slot0, state: READY}
+  - set_param: {node: bp2/slot0, param: 1, value: 100}
+  - advance_ms: 1500
+  - expect_request_count: {target: bp2/slot0, opcode: SET_PARAM, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, count: 1}
+  - expect_no_event: {source: bp2/slot0, type: NODE_DESCRIPTOR_REJECTED}
