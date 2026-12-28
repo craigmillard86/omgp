@@ -245,6 +245,12 @@ struct BusyState {
     // node of which no L3 message can be read, with no readable answer between them. Reset by any
     // readable answer, ERR_BUSY included, and on reaching TRUNK_suspect_after_failures, which is
     // one failed transaction. Not by a timeout or a CRC failure: those are not answers.
+    //
+    // Also counts, in the same run, a message protocol-l3 §3.1 does not let the host read as an
+    // answer (#1367; red team BLOCKING-02/03 on PR #1538): no answer was read out of either class,
+    // and separate runs could be alternated for ever. §7 names both classes
+    // since the ruling of 2026-12-27 (docs/OPEN-QUESTIONS.md, #1367). The name is kept
+    // rather than churned across #1240's cases and comments.
     uint8_t undecodable_run = 0;
 };
 static_assert(TRUNK_suspect_after_failures > 0 && TRUNK_suspect_after_failures <= UINT8_MAX,
