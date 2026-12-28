@@ -421,8 +421,16 @@ by at most one demand item for each event queued at the refusal and one for each
 224 and 787400 us if all 111 other modules are also asked to switch; both accepted by the maintainer,
 2026-12-27), and an event
 that arrives after the refusal can go after the retry (**measured**: 1 superframe behind 2 looping
-modules, 56 behind 111, with no floor and no demotion). With no retry queued, a module whose switches
-keep settling still goes ahead of every event, as before.
+modules, 56 behind 111, with no floor and no demotion). With no retry queued, #1535's rule (next) applies.
+
+**Amendment (2026-12-28, #1535): a module's next switch also gives way after one that was not refused.**
+Maintainer ruling 2026-12-28, `docs/OPEN-QUESTIONS.md` "#1535: ...". Modules whose switches keep **timing
+out** could keep the ring non-empty as well. **Demonstrated** before the change: 2 such modules with a
+declared window of 0 ms, or 8 with 5 ms, left an event and a demoted module's switch unsent for 200
+superframes. A module's next switch now gives way to one event if none has been drained since its last
+switch was sent, and no module goes past any one queued switch twice, a retry or not. A switch that settles
+pays nothing for the first rule: its `CHANNEL_SETTLED` was itself read by an event drain, which is also why
+settling switches never starved anything.
 
 With #1352's hold (below) the same rules read what can go out in that pass. A retry gives way only to an
 event that is not held, and a retry held with its unreachable module holds no other module back. In a

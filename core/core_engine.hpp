@@ -931,7 +931,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // "Maintainer rulings on five design choices", item 4). With no such
     // event it is not passed over. Any other module's switch goes out ahead of a queued retry at
     // most ONCE, turns apart (#1352): once that module has sent one, its next stays behind
-    // (switch_sent_before).
+    // (switch_sent_before). Since #1535 that holds for ANY queued switch, not only for a retry.
+    //
+    // AFTER A SWITCH THAT WAS NOT REFUSED (#1535, ruling 2026-12-28): the module's next one is
+    // passed over while an event would go out in this demand phase and none has been drained since
+    // the last one was sent. So between two switches of one module at least one event goes, if one
+    // can (by construction), FR-020 floor superframes apart. A switch that SETTLED never waits for
+    // this: its CHANNEL_SETTLED was read by an event drain. One that TIMED OUT may.
     //
     // THE BOUND ON A RETRY'S WAIT, from its acceptance and while its module is reachable: at most
     // one demand item for each event queued at the refusal, one for each other module, and the
@@ -947,17 +953,16 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // another module, each time.
     //
     // WHILE THE RETRY'S OWN MODULE IS UNREACHABLE (#1352) that count stops: the retry is held,
-    // holds nobody else back (oldest_queued_retry()), and goes out in a fallback or a turn. In both
-    // it still gives way to an event queued at the refusal that would go out in that same pass; in
-    // a turn that is its own module's alone, so the turn is spent on that module either way. That
-    // costs a retry one more round of its module's three kinds of demand: a turn within 6N turns
-    // and not 3N, for N such modules, by construction. A module behind a down backplane gets no
-    // turns, so its retry has no bound until the backplane is back.
+    // holds nobody else back (oldest_queued_switch()), and goes out in a fallback or a turn. In
+    // both it still gives way to an event queued at the refusal that would go out in that same
+    // pass; in a turn that is its own module's alone, so the turn is spent on that module either
+    // way. That costs a retry one more round of its module's three kinds of demand: a turn within
+    // 6N turns and not 3N, for N such modules, by construction. A module behind a down backplane
+    // gets no turns, so its retry has no bound until the backplane is back.
     //
-    // WHAT IS NOT BOUNDED, before #1431 or by it: with no retry queued, a module whose switches
-    // keep settling (or timing out) is served ahead of every event for ever, and ahead of a demoted
-    // module's ORDINARY switch for ever. A demoted module's event also waits for the others'
-    // events (FR-028), however many come.
+    // WHAT IS NOT BOUNDED: a demoted module's event waits for the others' events (FR-028), however
+    // many come. Until #1535 modules whose switches kept timing out were also served ahead of every
+    // event, and of a demoted module's switch, for ever.
     //
     // THE REFILL. A retry that goes ahead of an event is refused with that event queued, so the
     // module's next retry gives way to it. While the event is the next one out and can be sent,
@@ -979,10 +984,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // #1431's yield asks this together, outside a turn, with event_floor_defers(), so a switch
     // never waits for an event that is not going to be sent.
     uint64_t next_event_order(uint64_t now_us) const;
-    // The ChannelSwitchItem::order of the oldest queued switch whose module had its last one
-    // refused (#1431) and that is not held as unreachable (#1352), or UINT64_MAX when there is
-    // none. Read-only, over the whole ring.
-    uint64_t oldest_queued_retry() const;
+    // The ChannelSwitchItem::order of the oldest queued switch that can still be sent and is not
+    // held as unreachable (#1352), or UINT64_MAX when there is none. Read-only, over the whole
+    // ring.
+    uint64_t oldest_queued_switch() const;
     // Brings to the head of `ring` the first of its `window` leading items whose target is neither
     // demoted (FR-028) nor unreachable (R-07's #1352 amendment); failing that, the first whose
     // target is only demoted; failing that, leaves the head where it is. One pass over the window,
@@ -1081,6 +1086,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // exists because the ring's contract has it.
     Ring<ChannelSwitchItem, LIMIT_max_nodes> channel_queue_;
     uint64_t next_switch_order_ = 0; // the ChannelSwitchItem::order the next one gets (#1431)
+    // Advanced by every GET_EVENT that goes on the wire (#1535). From 1, so that a module's mark
+    // taken from it is never 0, which means "none".
+    uint64_t event_turn_ = 1;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
     // delivered or its delivery refused. Sized by the ring's capacity, which is also the id space

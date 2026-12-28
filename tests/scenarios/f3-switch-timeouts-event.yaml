@@ -1,0 +1,40 @@
+# Scenario: modules whose channel switches keep timing out do not hold up another module's event
+# (#1535; spec-003 FR-011, FR-013, FR-020).
+#
+# NOT EVIDENCE YET, exactly as f3-settle-timeout says of itself: this file is checked for SHAPE only
+# until F4 delivers build/native/scenario_runner. The same outcome is pinned today by "#1535: modules
+# whose switches keep TIMING OUT ..." in tests/unit/test_core_events.cpp.
+#
+# Verifies (once the runner exists): two modules accept every SELECT_CHANNEL and never settle it, and
+# the application asks again after each timeout. An event of a third module is still delivered.
+# Before #1535 no GET_EVENT went out for as long as the two were asked again.
+name: f3-switch-timeouts-event
+requirement: "#1535 (spec-003 FR-011, FR-013, FR-020)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {settle_ms: 0, settles: false, reselect_on_timeout: true}
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+      override: {settle_ms: 0, settles: false, reselect_on_timeout: true}
+    - backplane: bp1
+      slot: 2
+      module: virtual-modules/ts808.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - select_channel: {node: bp1/slot1, channel: 1}
+  - advance_ms: 20                                  # the two are timing out and being asked again
+  - inject_event: {source: bp1/slot2, type: FAULT_RAISED}
+  - advance_ms: 100
+  - expect_event: {source: bp1/slot2, type: FAULT_RAISED}

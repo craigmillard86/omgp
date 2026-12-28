@@ -220,6 +220,9 @@ struct CoreEngineTestSeam {
         engine.demand_issued_ = true;
         engine.budget_.remaining_us = left_us;
     }
+    static void forget_switch(CoreEngine& engine, uint8_t node_id) {
+        engine.forget_queued_switch(node_id);
+    }
     static size_t switches_queued(CoreEngine& engine) {
         return engine.channel_queue_.size();
     }
@@ -3695,7 +3698,17 @@ TEST_CASE("#1535: after a switch that ended with no event drained, the module's 
     };
     ask();
 
-    SECTION("a FIRST switch still goes ahead of a waiting event") {
+    SECTION("a FIRST switch still goes ahead of a waiting event, and of one after a drain") {
+        if (GENERATE(false, true)) {
+            Bk::forget_switch(b.engine(), kSwitching);
+            Bk::queue_drain(b.engine(), kEvent);
+            REQUIRE(Bk::issue_demand(b.engine(), b.now_us()));
+            b.finish_transaction();
+            Bk::set_floor_anchor(b.engine(), 0u, ++sf);
+            Bk::node(b.engine(), kEvent).event_drain_pending = false;
+            node.switch_outstanding = false;
+            ask();
+        }
         Bk::queue_drain(b.engine(), kEvent);
         CHECK(sends_switch());
     }
@@ -3706,6 +3719,7 @@ TEST_CASE("#1535: after a switch that ended with no event drained, the module's 
         ask();
         CHECK_FALSE(sends_switch());
         CHECK(Bk::event_queued(b.engine()) == 0u);
+        Bk::node(b.engine(), kEvent).event_drain_pending = false; // that drain is over
         Bk::queue_drain(b.engine(), kEvent);
         CHECK(sends_switch());
         CHECK(Bk::event_queued(b.engine()) == 1u);
@@ -3740,22 +3754,22 @@ TEST_CASE("#1535: after a switch that ended with no event drained, the module's 
         ask();
         CHECK(sends_switch());
     }
-    SECTION("a demoted module's waiting switch goes before the next one") {
-        REQUIRE(sends_switch());
-        time_out();
+    SECTION("a demoted module's waiting switch is passed once by another module's, not twice") {
         Bk::node(b.engine(), kDemoted).demoted = true;
         REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
+        REQUIRE(sends_switch()); // FR-028: ahead of the demoted one
+        time_out();
         ask();
         CHECK_FALSE(sends_switch());
         CHECK(Bk::node(b.engine(), kDemoted).switch_issued);
         CHECK(sends_switch());
     }
     SECTION("a queued switch that can no longer be sent holds nobody back") {
+        omgp::core::NodeRecord& gone = Bk::node(b.engine(), kDemoted);
+        gone.demoted = true;
+        REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
         REQUIRE(sends_switch());
         time_out();
-        omgp::core::NodeRecord& gone = Bk::node(b.engine(), kDemoted);
-        REQUIRE(b.engine().select_channel(kDemoted, 0u) == CoreStatus::Ok);
-        gone.demoted = true;
         const int why = GENERATE(0, 1, 2);
         CAPTURE(why);
         if (why == 0) {
@@ -3988,6 +4002,9 @@ TEST_CASE(
         next_item();
         REQUIRE(Bk::switches_queued(b.engine()) == 0u);
         Bk::tick_switch_timeouts(b.engine(), b.now_us()); // no declared window: over already
+        Bk::queue_drain(b.engine(), kLate);
+        next_item(); // the one event #1535 puts before the next switch
+        REQUIRE(Bk::event_queued(b.engine()) == 1u);
         Bk::node(b.engine(), kOld).event_faulted = false;
         REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
         next_item();
@@ -4071,8 +4088,10 @@ TEST_CASE("#1431: another module's switches, one after another, go past a waitin
         Bk::set_floor_anchor(b.engine(), 0u, ++sf);
         REQUIRE(b.engine().select_channel(kRefused, 0u) == CoreStatus::Ok);
         run({kAccepting});
-        CHECK(event_phase == 2u);
-        CHECK(retry_phase == 3u);
+        // No event has gone since that module's switch, so its next one gives way too (#1535).
+        // It has still gone past the retry no more than once.
+        CHECK(event_phase == 1u);
+        CHECK(retry_phase == 2u);
     }
 }
 
@@ -4296,7 +4315,9 @@ TEST_CASE("#1431/#1352: a retry held back with its unreachable module holds nobo
             (void)m.phase();
             sent += m.sent(Mixed::kOther) ? 1u : 0u;
         }
-        CHECK(sent == 32u);
+        // Every second phase: each switch is over without an event drained, so the waiting event
+        // goes before the next one (#1535). The held retry costs it nothing.
+        CHECK(sent == 16u);
         CHECK_FALSE(m.sent(Mixed::kDown));
         Bk::bridge_up(m.e(), Mixed::kDownBp);
         REQUIRE_FALSE(m.node(Mixed::kDown).suspect_or_worse);
@@ -4323,6 +4344,21 @@ TEST_CASE("#1431/#1352: a retry held back with its unreachable module holds nobo
 TEST_CASE("#1431/#1352: an unreachable module's turn is not lost to the yield or the once-only "
           "rule, and its own event still goes first [events][us4]") {
     Mixed m;
+    SECTION("its last switch ended with no event drained: in its turn the next goes all the same, "
+            "ahead of its own event (#1535)") {
+        m.ask(Mixed::kOwn);
+        REQUIRE(m.phase());
+        REQUIRE(m.sent(Mixed::kOwn));
+        m.node(Mixed::kOwn).switch_outstanding = false;
+        m.node(Mixed::kOwn).switch_issued = false;
+        Bk::queue_drain(m.e(), Mixed::kOwn);
+        m.ask(Mixed::kOwn);
+        m.own_down();
+        m.turn_due();
+        REQUIRE(m.phase());
+        CHECK(m.sent(Mixed::kOwn));
+        CHECK(Bk::event_queued(m.e()) == 1u);
+    }
     SECTION("another module's event and an older retry wait, but not in this turn") {
         Bk::queue_drain(m.e(), Mixed::kEvent);
         refuse_and_retry(m.b, Mixed::kRefused);
