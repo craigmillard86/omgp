@@ -1964,10 +1964,17 @@ def test_report_changed_source_that_was_not_compiled_fails_closed(tmp_path):
     assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
 
 
-def test_report_objects_naming_no_mutant_at_all_fail_closed(tmp_path):
-    """A Mull release that stores its mutants another way must not read as "nothing planted"."""
+@pytest.mark.parametrize("own_record", [None, "/elsewhere/l3/x.cpp"], ids=["none", "foreign-prefix"])
+@pytest.mark.parametrize("sibling", [True, False])
+def test_report_object_naming_no_mutant_of_its_own_source_fails_closed(tmp_path, own_record, sibling):
+    """Silence about a file is not evidence that nothing in it can be mutated: it may not have been
+    instrumented, or be recorded under another path (red team round 2 on PR #1563). A sibling's
+    records do not vouch for it."""
     root, reports = _two_changed_files(tmp_path, INCLUDE, [])
-    rc, out, _ = _report(tmp_path, root, reports, *_object(tmp_path, root, "l3/x.cpp"))
+    if sibling:
+        _object(tmp_path, root, "l3/y.cpp", ("l3/y.cpp", 2))
+    own = [(own_record, 3)] if own_record else []
+    rc, out, _ = _report(tmp_path, root, reports, *_object(tmp_path, root, "l3/x.cpp", *own))
     assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
 
 
