@@ -533,7 +533,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
         Undecodable,
         // The Undecodable answer that completed a run of TRUNK_suspect_after_failures answers from
         // this node out of which no answer could be read, with no valid answer between: ONE failed
-        // transaction (trunk §7 "Undecodable answers", amended 2026-12-22, #1240).
+        // transaction (trunk §7 "Undecodable answers", amended 2026-12-22, #1240) of the node the
+        // request named, a module included (#1521), and never of the backplane that bridged it.
         UndecodableRun,
         // A message that DECODES but that protocol-l3 §3.1 does not let the host read as an answer
         // (reads_as_answer(), #1367). No "valid response" either, so it resets no busy count and
@@ -682,10 +683,12 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // is NOT the same question as what it proves about the backplane that bridged it (trunk §8).
     // Three outcomes, because two would force an answer that proves nothing into one of the two
     // that do: `Alive` is positive evidence (the module answered, including by refusing the
-    // request), `Unreachable` is positive evidence of absence (the bridge disowned the slot, or a
-    // silence the bridge's own answers bracket — settle_bridged_silence()), and `Inconclusive` is
-    // the honest third — the bridge answered on the module's behalf, the answer is ambiguous or
-    // unreadable, or nothing answered at all AND the bracket is not yet closed. A silence is
+    // request), `Unreachable` is one failed transaction of the module's own (the bridge disowned
+    // the slot, a silence the bridge's own answers bracket — settle_bridged_silence() — or trunk
+    // §7's counted failures: an exhausted busy budget, or a completed run of answers no answer
+    // could be read from, #1521), and `Inconclusive` is the honest third — the bridge answered on
+    // the module's behalf, the answer is ambiguous or unreadable without completing such a run, or
+    // nothing answered at all AND the bracket is not yet closed. A silence is
     // Inconclusive HERE and decided later, never discarded: trunk §5 puts no module on the trunk,
     // so the party that failed to respond is the trunk address, and only the backplane's own next
     // own-behalf outcome says whether that address was in fact failing (see complete_request()).
