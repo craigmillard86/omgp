@@ -1,0 +1,53 @@
+# Scenario: three modules fall silent together behind a backplane that answers its own polls (#1351,
+# #1074; maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer rulings on the f3-core
+# backlog", item 3; research.md R-03).
+#
+# NOT EVIDENCE YET: tests/scenarios/ has no runner on main. pipeline.sh's stage_scenarios checks this
+# file for SHAPE only until F4 delivers build/native/scenario_runner. What pins the outcome now is
+# `#1351/US5 AS4: three modules falling silent together ...` in tests/unit/test_core_lifecycle.cpp.
+# (`override:` names a virtual-backplane behaviour F4 does not have yet; `event_pending: 1` is what
+# keeps the host addressing the slots, as f3-bridged-error-not-alive.yaml explains.)
+#
+# Verifies (once the runner exists): each module is reported, and their backplane is not. Before the
+# fix each silence was also charged to the trunk address, and three between two of its polls declared
+# it. That needs seven or more backplanes, because trunk §6 then polls each only every third superframe.
+name: f3-bridged-silence-one-party
+requirement: "#1351 (maintainer ruling 2026-12-22 item 3; trunk §7/§8; research.md R-03; spec-003 US5 AS4)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - {id: bp2, type: fx, slots: 4}
+    - {id: bp3, type: fx, slots: 4}
+    - {id: bp4, type: fx, slots: 4}
+    - {id: bp5, type: fx, slots: 4}
+    - {id: bp6, type: fx, slots: 4}
+    - {id: bp7, type: fx, slots: 4}
+    - {id: bp8, type: fx, slots: 4}
+    - {id: bp9, type: fx, slots: 4}
+  modules:
+    - {backplane: bp1, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp1, slot: 1, module: virtual-modules/ts808.json}
+    - {backplane: bp1, slot: 2, module: virtual-modules/ts808.json}
+
+script:
+  - boot: {}
+  - advance_ms: 2000                                  # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  - expect: {node: bp1/slot2, state: READY}
+  - override: {source: bp1/slot0, answer: silence, event_pending: 1}
+  - override: {source: bp1/slot1, answer: silence, event_pending: 1}
+  - override: {source: bp1/slot2, answer: silence, event_pending: 1}
+  - param_burst: {targets: [bp1/slot0, bp1/slot1, bp1/slot2], count: 30}
+  - advance_ms: 200                                   # > 3 module-addressed transactions each
+  - expect_event_count: {source: bp1/slot0, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp1/slot1, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp1/slot2, type: NODE_SUSPECT, count: 1}
+  - advance_ms: 1200                                  # past offline_after_suspect_ms
+  - expect_event_count: {source: bp1/slot0, type: NODE_OFFLINE, count: 1}
+  - expect_event_count: {source: bp1/slot1, type: NODE_OFFLINE, count: 1}
+  - expect_event_count: {source: bp1/slot2, type: NODE_OFFLINE, count: 1}
+  - expect_event_count: {source: bp1, type: BACKPLANE_SUSPECT, count: 0}

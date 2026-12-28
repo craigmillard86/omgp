@@ -131,7 +131,10 @@ Expected: `NodeDiscovered` → (slot map `changed` bit clears occupancy) → `No
 (occupied again) → `NodeRediscovered`, in that order; separately, a node scripted `Silence`
 on its own status-level demand items (not its slot) produces `NodeSuspect` then `NodeOffline`
 at the same failure-count/elapsed-time bounds `TRUNK_suspect_after_failures`/
-`TRUNK_offline_after_suspect_ms` name, then `NodeRecovered` on the next scripted answer;
+`TRUNK_offline_after_suspect_ms` name, then `NodeRecovered` on the next scripted answer
+(such a silence is the module's only between two answers of its backplane's own, and then never the
+backplane's too: with several silent modules behind a backplane that answers its own polls there is no
+`BackplaneSuspect`, #1351);
 a whole backplane's nodes going quiet at the L2 level (scripted through `MockL3Node`'s
 backplane-level silence, not per-module) produces `BackplaneSuspect`/`BackplaneOffline` and,
 once every enrolled backplane is down, `BusFault` — each reported exactly once

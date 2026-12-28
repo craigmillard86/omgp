@@ -774,8 +774,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // complete_request() sets), on that backplane's OWN next transaction outcome. `answered` is
     // that outcome: true charges each held silence to its module as `Unreachable` — the bridge
     // answered for itself either side of a silence while producing nothing for its slot, which
-    // trunk §8 leaves no room for — and false drops them, because the trunk address has now failed
-    // and link::HealthTracker holds that failure already. Also records `answered` as
+    // trunk §8 leaves no room for — and false charges them to the trunk address instead
+    // (BackplaneRecord::held_silences), never to both (#1351). Not called for an outcome trunk §7
+    // calls neither an answer nor a failure. Also records `answered` as
     // BackplaneRecord::own_transaction_answered, which is the OTHER half of the bracket for the
     // next silence. Takes the record by reference because its caller has already resolved the
     // index; `backplane_addr` is still needed, to select the modules behind it.

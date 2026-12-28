@@ -503,6 +503,10 @@ unit_sources_plain() {
 # main and PR #1553 at b2d5c12: total 22558250 over 36 binaries, floor total-5 = 22558245. Falsifier,
 # demonstrated there: at 22558251, one above the total, `./pipeline.sh unit` printed "executed
 # check count (22558250) below floor (22558251)".
+# Raised again 2026-12-28 by #1351 (one silence, one party), on the tree that merges
+# main at 128711f: total 23256206 over 36 binaries, floor total-5 = 23256201. Falsifier,
+# demonstrated there: at 23256207, one above the total, `./pipeline.sh unit` printed "executed
+# check count (23256206) below floor (23256207)".
 # Raised again 2026-12-28 by #1558 (16 ids for one backplane), on the tree that merges
 # main at 128711f: total 22558361 over 36 binaries, floor total-5 = 22558356. Falsifier,
 # demonstrated there: at 22558362, one above the total, `./pipeline.sh unit` printed "executed

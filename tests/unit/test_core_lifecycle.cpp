@@ -86,6 +86,7 @@
 #include "omgp_protocol.h"
 #include "required_records.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -373,10 +374,12 @@ class Rig {
 
     // A backplane with `occupied` as its slot bitmap over one slot, answering IDENTIFY and
     // READ_DESC for whatever that bitmap says is there.
-    void install_live(uint8_t addr, uint32_t occupied) {
+    // `slot_count` is 1 except in the #1351 cases, which put several silent slots behind one
+    // bridge.
+    void install_live(uint8_t addr, uint32_t occupied, uint8_t slot_count = 1) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
-        steps.push_back(L3Step::of(SlotMapStep{1, occupied, 0x01u}));
+        steps.push_back(L3Step::of(SlotMapStep{slot_count, occupied, occupied | 0x01u}));
         steps.push_back(L3Step::of(StatusStep{ready_status()}));
         steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
         steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
@@ -428,10 +431,12 @@ class Rig {
     // `event_pending` is 1 by default, which is what keeps the ENGINE addressing GET_EVENTs to the
     // slot with no application traffic at all; 0 instead leaves the application's own parameter
     // operations as the only module-addressed traffic.
-    void arm_bridged_silence(uint8_t addr, uint8_t event_pending = 1) {
+    // `occupied` and `slot_count` are what its slot map reports meanwhile (#1351, #1075).
+    void arm_bridged_silence(uint8_t addr, uint8_t event_pending = 1, uint32_t occupied = 0x01u,
+                             uint8_t slot_count = 1) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
-        steps.push_back(L3Step::of(SlotMapStep{1, 0x01u, 0x00u}));
+        steps.push_back(L3Step::of(SlotMapStep{slot_count, occupied, 0x00u}));
         steps.push_back(L3Step::of(StatusStep{ready_status(event_pending)}));
         steps.push_back(L3Step::of(SilenceStep{}));
         node_.set_script(addr, steps.data(), steps.size());
@@ -468,6 +473,20 @@ class Rig {
         }
         FAIL("no discovered module behind backplane " << static_cast<unsigned>(addr));
         return 0;
+    }
+
+    // The same for a backplane with several slots: every module behind it, in id order.
+    std::vector<uint8_t> bring_up_slots(uint8_t addr, uint8_t slot_count) {
+        install_live(addr, (1u << slot_count) - 1u, slot_count);
+        const size_t before = discovered_ids().size();
+        run_until([&] { return discovered_ids().size() == before + slot_count; }, 200u);
+        std::vector<uint8_t> ids;
+        for (const uint8_t id : discovered_ids()) {
+            if (Bk::node(*engine_, id).backplane_addr == addr) {
+                ids.push_back(id);
+            }
+        }
+        return ids;
     }
 
     void step() {
@@ -1705,6 +1724,176 @@ TEST_CASE("US5 AS5: module-addressed traffic that the BACKPLANE never answered i
     CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, node) == 1u);
     CHECK_FALSE(Bk::node(rig.engine(), node).suspect_or_worse);
     CHECK_FALSE(Bk::node(rig.engine(), node).offline);
+}
+
+// #1351 (maintainer ruling 2026-12-22, item 3): one silence, one party. A silent transaction spends
+// trunk §7's whole retry window, so one superframe holds one of them. What lets three land between
+// two polls of the same backplane is trunk §6's round-robin: with many enrolled, each is polled
+// every few superframes only.
+constexpr uint8_t kSilentSlots = 3;
+constexpr uint8_t kOtherBackplanes = 8;
+
+// `ops` parameter operations, handed to `nodes` in turn: the traffic that keeps their slots
+// addressed.
+void queue_params(Rig& rig, const std::vector<uint8_t>& nodes, unsigned ops) {
+    for (unsigned i = 0; i < ops; ++i) {
+        ParamRequestId request = 0;
+        REQUIRE(rig.engine().get_param(nodes[i % nodes.size()], kParamId, kParamScope, request) ==
+                CoreStatus::Ok);
+    }
+}
+
+TEST_CASE(
+    "#1351/US5 AS4: three modules falling silent together behind a bridge that answers its own "
+    "polls are each condemned once, and the bridge never is") {
+    const uint8_t others = GENERATE(uint8_t{0}, kOtherBackplanes);
+    CAPTURE(others);
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const std::vector<uint8_t> nodes = rig.bring_up_slots(bp, kSilentSlots);
+    REQUIRE(nodes.size() == kSilentSlots);
+    for (uint8_t i = 1; i <= others; ++i) {
+        rig.bring_up(static_cast<uint8_t>(bp + i));
+    }
+    rig.recorder().clear();
+
+    rig.arm_bridged_silence(bp, 1, 0b111u, kSilentSlots);
+    queue_params(rig, nodes, 30u);
+    const size_t from = rig.transcript().lines.size();
+    rig.run_until(
+        [&] {
+            for (const uint8_t id : nodes) {
+                if (Bk::node(rig.engine(), id).consecutive_failures <
+                    omgp::TRUNK_suspect_after_failures) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        400u);
+    rig.run_for(kModuleOfflineAfterSuspectUs + 4u * static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+
+    // The shape the case is about, not assumed: how many went unanswered between two of its polls.
+    unsigned run = 0;
+    unsigned longest = 0;
+    for (size_t i = from; i < rig.transcript().lines.size(); ++i) {
+        const uint8_t to = rig.transcript().lines[i].node_id;
+        if (to == bp) {
+            run = 0;
+        } else if (std::find(nodes.begin(), nodes.end(), to) != nodes.end()) {
+            longest = std::max(longest, ++run);
+        }
+    }
+    CHECK((longest >= omgp::TRUNK_suspect_after_failures) == (others != 0u));
+
+    for (const uint8_t id : nodes) {
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, id) == 1u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeOffline, id) == 1u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, id) == 0u);
+    }
+    CHECK(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::BackplaneOffline) == 0u);
+}
+
+TEST_CASE(
+    "#1351/US5 AS5: three modules behind a backplane that is silent itself are not charged for "
+    "it, and come back with it") {
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    // A second, healthy one: with every backplane down, trunk §7 allows probes only.
+    const uint8_t healthy = static_cast<uint8_t>(omgp::ADDR_backplane_min + 1u);
+    const std::vector<uint8_t> nodes = rig.bring_up_slots(bp, kSilentSlots);
+    rig.bring_up(healthy);
+    rig.recorder().clear();
+
+    rig.go_silent(bp);
+    for (const uint8_t id : nodes) {
+        ParamRequestId request = 0;
+        REQUIRE(rig.engine().get_param(id, kParamId, kParamScope, request) == CoreStatus::Ok);
+    }
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  400u);
+    REQUIRE(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp) == 1u);
+    for (const uint8_t id : nodes) {
+        CHECK(Bk::node(rig.engine(), id).consecutive_failures == 0u);
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeSuspect, id) == 1u); // the cascade's
+    }
+
+    rig.install_live(bp, 0b111u, kSilentSlots);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneRecovered) >= 1u; },
+                  400u);
+    for (const uint8_t id : nodes) {
+        CHECK(rig.recorder().count_for(LifecycleKind::NodeRecovered, id) == 1u);
+    }
+}
+
+TEST_CASE(
+    "#1351: silences held open when the backplane's own next poll fails are its own, and count "
+    "as failed transactions in its run") {
+    // Two silences and one failed poll make trunk §7's three. Drop the two instead of charging them
+    // and the backplane is declared two polls later than before #1351.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const std::vector<uint8_t> nodes = rig.bring_up_slots(bp, 2);
+    for (uint8_t i = 1; i <= kOtherBackplanes; ++i) {
+        rig.bring_up(static_cast<uint8_t>(bp + i));
+    }
+    rig.recorder().clear();
+
+    // Its polls answer until both slots have been asked and have not answered.
+    rig.arm_bridged_silence(bp, 1, 0b11u, 2);
+    queue_params(rig, nodes, 30u);
+    rig.run_until(
+        [&] {
+            return Bk::node(rig.engine(), nodes[0]).silence_unattributed &&
+                   Bk::node(rig.engine(), nodes[1]).silence_unattributed;
+        },
+        20u);
+    const uint8_t charged[2] = {Bk::node(rig.engine(), nodes[0]).consecutive_failures,
+                                Bk::node(rig.engine(), nodes[1]).consecutive_failures};
+    REQUIRE(rig.recorder().count(LifecycleKind::BackplaneSuspect) == 0u);
+
+    rig.go_silent(bp);
+    rig.run_until([&] { return !Bk::node(rig.engine(), nodes[0]).silence_unattributed; }, 20u);
+    CHECK(rig.recorder().count_for(LifecycleKind::BackplaneSuspect, bp) == 1u);
+    CHECK(Bk::node(rig.engine(), nodes[0]).consecutive_failures == charged[0]);
+    CHECK(Bk::node(rig.engine(), nodes[1]).consecutive_failures == charged[1]);
+}
+
+TEST_CASE(
+    "#1075/US5 AS4: one slot map that both settles a silence and reports the slot empty tells "
+    "the application SUSPECT and then REMOVED") {
+    // The one way a slot-reported removal is preceded by a liveness report: a silence was still
+    // open. `removed, never silent` below is the removal with none open.
+    Rig rig;
+    const uint8_t bp = omgp::ADDR_backplane_min;
+    const uint8_t node = rig.bring_up(bp);
+    rig.recorder().clear();
+
+    rig.arm_bridged_silence(bp);
+    rig.run_until(
+        [&] {
+            return Bk::node(rig.engine(), node).consecutive_failures ==
+                       omgp::TRUNK_suspect_after_failures - 1u &&
+                   Bk::node(rig.engine(), node).silence_unattributed;
+        },
+        60u);
+    REQUIRE(rig.recorder().deliveries.empty());
+    // The silence that settles next is the last of its run. Whichever own poll comes first settles
+    // it, and only a slot map can empty the slot, so wait for one that is due.
+    const uint32_t maps =
+        static_cast<uint32_t>(rig.transcript().count_for(omgp::OP_BP_SLOT_MAP, bp));
+    const uint32_t polls =
+        static_cast<uint32_t>(rig.transcript().count_for(omgp::OP_GET_STATUS, bp));
+    rig.arm_bridged_silence(bp, 1, 0x00u);
+    rig.run_until([&] { return rig.recorder().deliveries.size() >= 2u; }, 20u);
+    INFO("maps before " << maps << ", status polls before " << polls);
+    CHECK(rig.transcript().count_for(omgp::OP_GET_STATUS, bp) == polls);
+    CHECK(rig.recorder().kinds() ==
+          std::vector<LifecycleKind>{LifecycleKind::NodeSuspect, LifecycleKind::NodeRemoved});
+    rig.run_for(kModuleOfflineAfterSuspectUs + static_cast<uint64_t>(omgp::TRUNK_T_poll_us));
+    CHECK(rig.recorder().deliveries.size() == 2u);
+    CHECK_FALSE(rig.engine().node_in_use(node));
 }
 
 TEST_CASE("US5 AS1/AS4: no liveness is reported for a module the application was never told was "

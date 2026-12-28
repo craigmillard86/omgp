@@ -2509,17 +2509,38 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // The answer that completed a run of them: ONE failed transaction (§7).
     const bool completed_run =
         busy == BusyVerdict::UndecodableRun || busy == BusyVerdict::NotAnAnswerRun;
-    if (own_behalf && (busy == BusyVerdict::Exhausted || completed_run)) {
-        health_.on_result(tx_addr_, false, now_us);
-    } else if (!no_answer_read && !(own_behalf && busy == BusyVerdict::AfterExhaustion)) {
-        health_.on_result(tx_addr_, answered, now_us);
+    const size_t bp_idx = backplane_index(tx_addr_);
+    // #1351 (maintainer ruling 2026-12-22, item 3): ONE failure, one party. A Discovered module's
+    // silence that began after its backplane answered for itself is not charged here. It is held
+    // until the backplane's next own outcome says whose it was — settle_bridged_silence(), and the
+    // long note below. Charged here as well, three of them between two of its
+    // polls (trunk §6 polls a backplane every few superframes when many are enrolled) declared
+    // SUSPECT a backplane that had answered every poll of its own. An
+    // answer the receiver rule discarded (#158) or the addressee rule refused (#1356) is no
+    // silence: the backplane sent something for its slot, under a wrong id. It alone is charged,
+    // here, at once (rulings 2026-12-27 and 2026-12-28; docs/OPEN-QUESTIONS.md "#1351: ...").
+    const size_t node_idx = node_index(tx_node_);
+    const bool held_silence = !answered && !discarded && !misaddressed && bp_idx != kNoNodeIndex &&
+                              backplanes_[bp_idx].own_transaction_answered &&
+                              node_idx != kNoNodeIndex && nodes_[node_idx].in_use &&
+                              nodes_[node_idx].discovery == DiscoveryState::Discovered;
+    // What trunk §7 makes of this transaction for the trunk address: a failure, or nothing at all.
+    const bool own_failed =
+        !answered || (own_behalf && (busy == BusyVerdict::Exhausted || completed_run));
+    const bool own_neither =
+        !own_failed && (no_answer_read || (own_behalf && busy == BusyVerdict::AfterExhaustion));
+    if (!held_silence && !own_neither) {
+        health_.on_result(tx_addr_, !own_failed, now_us);
+        if (!own_failed && bp_idx != kNoNodeIndex) {
+            // trunk §7: any valid response clears the run, and the silences held here are part of
+            // it.
+            backplanes_[bp_idx].held_silences = 0;
+        }
     }
 
-    const size_t bp_idx = backplane_index(tx_addr_);
     if (bp_idx != kNoNodeIndex) {
         backplanes_[bp_idx].last_measured_duration_us = duration_us;
     }
-    const size_t node_idx = node_index(tx_node_);
     if (node_idx != kNoNodeIndex) {
         nodes_[node_idx].last_measured_duration_us = duration_us;
     }
@@ -2528,8 +2549,10 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // kNoNodeIndex for exactly those (the module-liveness block below is keyed off the same test,
     // the other way round). It is the second half of the bracket a deferred module silence waits
     // on: see settle_bridged_silence() and the long note below.
-    if (bp_idx != kNoNodeIndex && node_idx == kNoNodeIndex) {
-        settle_bridged_silence(tx_addr_, backplanes_[bp_idx], answered, now_us);
+    // Only an outcome trunk §7 calls an answer or a failure can close it. One that is neither says
+    // nothing about the bridge, so the silence waits for the next.
+    if (bp_idx != kNoNodeIndex && node_idx == kNoNodeIndex && !own_neither) {
+        settle_bridged_silence(tx_addr_, backplanes_[bp_idx], !own_failed, now_us);
     }
     // R-03 / spec FR-022: module liveness, DERIVED. node_index() is kNoNodeIndex for every
     // backplane address, so this runs for exactly the transactions whose L3 node id names a module
@@ -2549,16 +2572,16 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     //
     // AN UNANSWERED one names no party YET, so it is Inconclusive here and DEFERRED — neither
     // charged to the module on the spot nor thrown away. trunk §5 puts no module on the trunk: what
-    // failed to respond within T_resp, after trunk §7's retries, is the trunk ADDRESS, and
-    // `health_.on_result()` above has charged it there. But that charge only decides the matter
-    // while the backplane's own L2 run is RUNNING: the tracker declares on three CONSECUTIVE
-    // failures and any ok resets the run (link/health.cpp, trunk §7), so a backplane that keeps
-    // answering its own polls and answers nothing for its slot has the charge wiped every
-    // superframe. Charging the module instead, unconditionally, is the other error: it hands ONE
-    // failure to two parties and lets a backplane's own silence disqualify its modules from
-    // restore_nodes_behind()'s route back, leaving a module reported NodeOffline indefinitely
-    // (review round 3). Charging it to neither leaves a module that answers nothing undetectable:
-    // no NodeSuspect, no NodeOffline, no BackplaneSuspect, for ever (red team round 4).
+    // failed to respond within T_resp, after trunk §7's retries, is the trunk ADDRESS. Charging it
+    // there and nowhere else only decides the matter while the backplane's own L2 run is RUNNING:
+    // the tracker declares on three CONSECUTIVE failures and any ok resets the run
+    // (link/health.cpp, trunk §7), so a backplane that keeps answering its own polls and answers
+    // nothing for its slot has the charge wiped every superframe. Charging the module instead,
+    // unconditionally, is the other error: it hands ONE failure to two parties and lets a
+    // backplane's own silence disqualify its modules from restore_nodes_behind()'s route back,
+    // leaving a module reported NodeOffline indefinitely (review round 3). Charging it to neither
+    // leaves a module that answers nothing undetectable: no NodeSuspect, no NodeOffline, no
+    // BackplaneSuspect, for ever (red team round 4).
     //
     // The reading that costs nothing on either side is BRACKETING. A silence belongs to the slot
     // only when the backplane answered for ITSELF on both sides of it — before it
@@ -2568,8 +2591,9 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
     // the module's reply if it is ready, otherwise ERR_BUSY ... or ERR_UNKNOWN_TARGET for a slot
     // with no live module", and "MUST NOT stall the trunk" (CLAUDE.md rule 6) — so a bridge that
     // demonstrably answers for itself and still produces nothing for its slot has a slot that
-    // produced nothing to bridge. A silence with a failure of the backplane's own on either side
-    // stays with the trunk address, where the tracker's run is in fact accumulating.
+    // produced nothing to bridge. A silence with a failure of the backplane's own on either side is
+    // the trunk address's: charged above when the failure came first, and by
+    // settle_bridged_silence() when it comes after. Never both (ruling 2026-12-22, item 3; #1351).
     // Demonstrated by `US5 AS4: a backplane answering its OWN polls while never answering for its
     // slot condemns the MODULE ...` (red team round 4) and, for the trunk-address side,
     // `US5 AS5: module-addressed traffic that the BACKPLANE never answered is not evidence about
@@ -2591,8 +2615,7 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
                 ? classify_module_answer(kind, tx_opcode_, ev.response.payload, ev.response.len)
                 : ModuleEvidence::Inconclusive;
         note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
-        if (!answered && !misaddressed && bp_idx != kNoNodeIndex &&
-            backplanes_[bp_idx].own_transaction_answered) {
+        if (held_silence) {
             // Half a bracket. The other half is the backplane's next own-behalf outcome.
             // Not for an answer the addressee rule refused (#1356): that is no silence. The
             // backplane did produce something for its slot, under the wrong id, and it alone was
@@ -2601,6 +2624,10 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
             // Demonstrated by `#1356: a refused answer is no silence of the module's ...`.
             nodes_[node_idx].silence_unattributed = true;
             backplanes_[bp_idx].bridged_silence_outstanding = true;
+            // As many as declare SUSPECT are enough to remember.
+            if (backplanes_[bp_idx].held_silences != TRUNK_suspect_after_failures) {
+                ++backplanes_[bp_idx].held_silences;
+            }
         }
     }
     if (kind == TxKind::EventDrain && node_idx != kNoNodeIndex) {
@@ -4749,8 +4776,10 @@ void CoreEngine::settle_bridged_silence(uint8_t backplane_addr, BackplaneRecord&
     //                producing nothing for its slot, which trunk §8 forbids of a working bridge:
     //                the slot is what was unreachable, so the module takes the failure.
     //   !answered -> the trunk address itself has now failed, so the silence is plausibly the same
-    //                outage and link::HealthTracker is already accumulating it (trunk §7). Dropped
-    //                rather than charged — one failure, one party.
+    //                outage. No module is charged; the trunk address is, for each silence held
+    //                since it last answered, so its run stands where it would have stood had they
+    //                been charged as they happened (trunk §7).
+    // One failure, one party (maintainer ruling 2026-12-22, item 3; #1351).
     // Either way the flag is consumed, so a single unanswered transaction is settled at most once
     // and can never be counted twice.
     if (backplane.bridged_silence_outstanding) {
@@ -4772,7 +4801,12 @@ void CoreEngine::settle_bridged_silence(uint8_t backplane_addr, BackplaneRecord&
             }
         }
     }
+    const uint8_t held = backplane.held_silences;
+    backplane.held_silences = 0;
     backplane.own_transaction_answered = answered;
+    for (uint8_t i = 0; !answered && i < held; ++i) {
+        health_.on_result(backplane_addr, false, now_us);
+    }
 }
 
 void CoreEngine::degrade_node(NodeRecord& node, uint8_t node_id, bool to_offline, uint64_t now_us) {
