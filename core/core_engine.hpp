@@ -145,7 +145,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // (ascending slot index within this response, ascending backplane address across them);
     // a slot newly unoccupied has its id released to the pool, its NodeRecord cleared, its
     // DescriptorCacheEntry refcount decremented and LifecycleKind::NodeRemoved enqueued —
-    // whether or not it had reached Discovered. Pool exhaustion enqueues
+    // whether or not it had reached Discovered. Pool exhaustion, or a backplane that already
+    // holds LIMIT_max_slots_per_backplane ids (#1558), enqueues
     // LifecycleKind::NodeIdPoolExhausted for that slot and never wraps onto a live id —
     // EDGE-triggered, once per transition into the shortage per slot, never once per sweep that
     // re-observes the same standing shortage (BackplaneRecord::exhaustion_reported; a repeat per
