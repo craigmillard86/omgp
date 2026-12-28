@@ -957,7 +957,9 @@ TEST_CASE("#160: every node reading the SAME rejected descriptor is rejected and
           "each — a waiter is not left reading nor handed a Discovered state") {
     // Two modules serving byte-identical (so identically keyed) dangling descriptors. Whether the
     // second waits on the first's read (on_identify()'s shared-entry path) or reads its own after
-    // the first's entry is freed, each must end rejected, reported once.
+    // the first's entry is freed, each must end rejected, reported once. Since #1362 the verdict on
+    // a read reaches only the module that made it, so the second is always judged on its OWN
+    // bytes: the same outcome for a like-for-like module, from evidence about itself.
     const Served d = served(blob_of(dangling_enum_tail()));
     Rig rig;
     rig.install(kBp, slot_script(0x01u, d));
@@ -1345,6 +1347,7 @@ TEST_CASE("#1331: desc_len 0 carries MissingRequired, the first required record 
 }
 
 TEST_CASE("#1331: every co-keyed waiter on a rejected entry is told the same validator report") {
+    // Since #1362 by way of its own read of the same bytes, not of the first module's rejection.
     const InvalidCase c = invalid_cases().front();
     const Served d = served(c.blob);
     Rig rig;

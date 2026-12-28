@@ -10590,3 +10590,63 @@ again whole.
 an unreadable config falls back to, 30. **Accepted cost:** a stuck review can run 15 minutes longer.
 **Amends:** the 2026-09-14 ruling, for this one key. **Supersedes:** none. **Related:** #153,
 `docs/GOVERNANCE.md` section 4 "Gate budgets", whose text describes the fallback and stays correct.
+
+---
+
+## 2026-12-28 — #1362: one filler per descriptor cache entry, as built, and a filler whose backplane is down
+
+**Context:** item 2 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry rules
+that one module fills a descriptor cache entry at a time. It left two things to settle: what the
+existing tests of the old behaviour may become, and what a waiter does when the module it waits on
+can be sent nothing.
+
+**Ruling on the tests:** human, 2026-12-27, on #1362 (given in session, recorded by the agent there):
+"yes to both questions. 1. The `#1343 ... CRC-16 DIFFERS` test may be edited, limited to the lines
+listed in the stop comment above. Every other assertion in it is kept. 2. The inverted `#1343
+CONFIRMED` case covers both orders, with the outcomes proposed there." Those outcomes: with the honest
+module first both modules are `Discovered` on the honest bytes, the forger having been sent no
+`READ_DESC` (the inheritance accepted as #110 F3); with the forger first it alone is
+`DescriptorRejected` and the honest module is `Discovered`.
+
+**What was built:** a cache entry records the node that claimed it (`DescriptorCacheEntry::
+filler_node`). Only that node is sent `READ_DESC` for it and only its answers are written to it. A
+rejected or abandoned read affects that node alone, and its waiters start again from `IDENTIFY`. The
+outcomes are tabled in `specs/003-host-core-engine/data-model.md` §5.
+
+**What the accepted cost comes to.** A twin that answers `ERR_BUSY` for ever holds an honest module for
+**116 s** (measured 2026-12-28 in a scratch run: 61,164 superframes until the honest module was
+`Discovered`). The twin's 128 requests take that long because trunk §7 spaces them out. Several such
+modules on one key can hold it one after another, so their waits add up (argued, not measured).
+
+**Question — is a waiter also held while the backplane of the module it waits on is SUSPECT or
+OFFLINE?** The ruling bounds the wait by protocol-l3 §4's read budget. Since #1352, demand for a module
+behind such a backplane is held while anything reachable has work, so it may be sent nothing, its
+budget does not move, and the wait would have no bound.
+
+**Options:** (a) treat that read as abandoned: the waiter reads the descriptor itself. (b) Keep
+waiting. (c) Give the wait a time limit of its own.
+
+**Default taken: (a)**, and only when the waiter's own backplane is up. If both are down, neither can
+read, and freeing the entry would lose the bytes read so far. In the test rig the waiter is
+`Discovered` 3 superframes after the backplane goes silent, against 127 with (b), where the module it
+waits on is still being retried. (b) is the ruling read to the letter, at the cost above. (c) needs a
+number no document gives. **Cost of (a):** a read that a short outage would only have paused is made
+again by another module.
+
+**Claim labels (CLAUDE.md rule 11).** That only the filler is sent `READ_DESC` for an entry and that
+only its answers are written is **by construction** of `resume_desc_read()`, the chunk ring's check and
+`on_desc_chunk()`, given that they are the only places `core/` does either (true of its current
+contents, not a guarantee). Each outcome in the table is **demonstrated by** a `#1362` or `#1343` case
+in `tests/unit/test_core_descriptor_admission.cpp` or `test_core_discovery.cpp`, except a full chunk
+ring with a waiter present, which is by construction of the same path. The two figures for (a) and (b)
+were measured in the rig of `#1362: a waiter does not wait out the outage of its filler's backplane`,
+the second with the rule switched off. That (b) has no bound under endless reachable work is
+**argued** from #1352's hold, not demonstrated.
+`tests/scenarios/f7-descriptor-cokeyed-forger.yaml` is lint-only until F4's runner exists and
+demonstrates nothing yet.
+
+**Ruling:** PENDING — human, on (a), (b) or (c). The ruling on the tests is recorded above.
+**Amends:** none. **Supersedes:** the PENDING status that item 5 of the 2026-12-23 "Maintainer rulings
+on the review follow-ups" entry left on the 2026-12-22 "#1343 CONFIRMED" entry, which the 2026-12-26
+ruling answered. **Related:** #1362, #1361, #1171, #1343, #1352, #160, #161, #110 F3,
+`docs/protocol-l3.md` §4, `docs/THREAT-MODEL.md` §3 and §5, `docs/trunk-link-layer.md` §7 and §8.
