@@ -2263,6 +2263,19 @@ TEST_CASE("#1558: one backplane is given node ids for at most LIMIT_max_slots_pe
         CHECK(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == 0u);
     }
 
+    SECTION("a slot past the response's own slot_count is not counted as keeping its id") {
+        // Slots 1..16 hold the ids. The backplane shrinks to 16 slots, so slot 16 is gone although
+        // its bit is still set (a bit at or past slot_count is ignored), and slot 0 fills.
+        const uint8_t first[3] = {0xFE, 0xFF, 0x01};
+        engine.reconcile_slot_map(0x01, raw_slot_map(24, first, first, 3), 0);
+        REQUIRE(holders(bp).back() == kCap);
+        const uint8_t shrunk[3] = {0xFF, 0xFF, 0x01};
+        engine.reconcile_slot_map(0x01, raw_slot_map(kCap, shrunk, shrunk, 3), 1);
+        CHECK(holders(bp).size() == kCap);
+        CHECK(holders(bp).front() == 0u);
+        CHECK(holders(bp).back() == kCap - 1u);
+    }
+
     SECTION("a slot that empties makes room in the same response, wherever the two slots are") {
         // Slots 1..16 hold the ids. Slot 16 empties while slot 0 fills: the slot that fills comes
         // first in the response's order, and must not be refused for the one that is leaving.
