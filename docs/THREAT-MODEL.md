@@ -53,7 +53,7 @@ A backplane writes the L3 `node_id` of every response it sends and can write any
 
 A backplane reports its own slot occupancy (`BP_SLOT_MAP`, Protocol Draft §3.1) and can report modules that are not there, consuming module node IDs from the 112 available (`0x10`–`0x7F`, Protocol Draft §2). A module cannot: "Modules never self-assign" (Protocol Draft §2) — the host maps `(backplane, slot)` to a node ID from what the backplane reports.
 
-**Control:** slots per backplane are capped and node IDs are allocated from a per-backplane quota (ruling 2026-09-06, #110 F12; `limits.max_slots_per_backplane` and the `BP_SLOT_MAP` wire cap, Protocol Draft §3.1). The cap bounds how much of the ID space one backplane can claim; it does not stop a backplane fabricating modules within its quota. Within the quota: **accepted risk, named.**
+**Control:** The host gives node IDs to at most `limits.max_slots_per_backplane` (16) slots of one backplane, from one pool that all backplanes share (ruling 2026-12-28, #1558; it amends the ruling of 2026-09-06, #110 F12). The cap bounds how much of the ID space one backplane can claim; it does not stop a backplane fabricating modules within it. Within the cap: **accepted risk, named.**
 
 ### 4.3 Babble on the shared trunk
 
@@ -106,7 +106,6 @@ Spec §21's start-up sequence verifies heater current and B+ current, and Spec �
 A control this document cites is a statement in an authoritative document. Whether code enforces it is a separate fact, and at the time of writing several are not enforced as cited. These are the known ones, as of 2026-12-28 (a fact about the repository's current contents, not a property, and not a claim that the list is complete):
 
 - every backplane-side rule (slot recovery, per-slot IRQ#, babble containment, the eFuse): no backplane firmware or hardware exists yet;
-- the cap of `limits.max_slots_per_backplane` (16) slots and the per-backplane node-ID quota (§4.2): host-core clamps a claimed slot count to the `BP_SLOT_MAP` wire cap (232) only, and allocates node IDs from one pool that all backplanes share;
 - the per-node event-rate budget (§4.5): retired by the 2026-11-24 ruling in `docs/OPEN-QUESTIONS.md`. What host-core has instead is a fault after a run of 256 answers that each report more events (`kEventRunFaultThreshold`). §4.5 and Protocol Draft §3.4 still name the budget.
 
 Four host-side controls that this section used to list are now code in host-core (as of 2026-12-28): the F5 receiver rule (§4.1, #158: `response_node_id_acceptable()`), the round-robin status-poll regime of trunk §6 (§4.4, #1127: `status_poll_capacity()`), the `ERR_BUSY` budget of trunk §7 (#157: `TRUNK_busy_budget`), and the descriptor referential-integrity pass and read budget of Protocol Draft §4 (#160, #161: `descriptor_admission.cpp`, `desc_budget_spent()`).

@@ -10990,7 +10990,8 @@ until this is raised, and seven backplanes that each claim 16 still spend the po
 
 **Amends:** the 2026-09-22 ruling on item 2 of the `BP_SLOT_MAP` entry, which made 16 guidance only. A
 backplane may still **report** up to 232 slots; the wire format does not change. It is **given ids** for 16.
-Also `research.md` R-06. **Settles** the 2026-09-28 "R-06's shared node-id pool versus F12's adopted
+Also `research.md` R-06, and `spec.md` FR-009 and `docs/THREAT-MODEL.md` §4.2 and §6 in wording the
+maintainer approved in session on the same day. **Settles** the 2026-09-28 "R-06's shared node-id pool versus F12's adopted
 per-backplane quota" entry: ids stay in one shared pool, with this bound as the quota.
 **Demonstrated by** `#1558: one backplane is given node ids for at most LIMIT_max_slots_per_backplane
 slots ...`. **Supersedes:** none. **Related:** #1551, #110 F12, #154.
