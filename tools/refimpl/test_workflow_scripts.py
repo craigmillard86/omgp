@@ -239,12 +239,6 @@ def test_dispatch_implement_may_run_the_bootstrap_pipeline():
         "(T044) AC2'. If this assertion fails, that entry is stale and must be re-ruled.")
 
 
-# The jobs still to be changed. An edit to their workflows stops the reviews of the PR that makes it
-# (the action refuses a workflow file that differs from the default branch's), so it goes alone.
-CHECKOUT_CREDENTIAL_STILL_STORED = {"claude-review.yml:review", "red-team.yml:attack-pr",
-                                    "red-team.yml:attack-protocol"}
-
-
 def test_no_agent_job_stores_the_checkout_credential():
     """#1541: an agent listed git's configuration and printed the job's GitHub credential, which
     actions/checkout had stored in a file it includes. Any agent that can read a file can read that
@@ -262,7 +256,7 @@ def test_no_agent_job_stores_the_checkout_credential():
                         and s.get("with", {}).get("persist-credentials") is not False):
                     stored.add(f"{path.name}:{name}")
     assert len(agent_jobs) == 11, agent_jobs   # the loop found them; a new one is a decision
-    assert stored == CHECKOUT_CREDENTIAL_STILL_STORED
+    assert stored == set()
 
 
 # --- model tiers for agent workflows (ruling 2026-08-31) ---------------------------------------
