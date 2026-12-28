@@ -496,9 +496,10 @@ unit_sources_plain() {
 # demonstrated there: at 21243545, one above the total, `./pipeline.sh unit` printed "executed
 # check count (21243544) below floor (21243545)".
 UNIT_TEST_FLOOR=21243539
-# How far the executed count may stand above the floor (ruling 2026-12-28, docs/OPEN-QUESTIONS.md).
-# A loss smaller than the slack is one the floor cannot see, so the slack is held small: past this
-# CI fails until the floor is raised by hand to total-5, and a local run only says so.
+# How far the executed count may stand above the floor before the stage says so (ruling 2026-12-28,
+# docs/OPEN-QUESTIONS.md). A loss smaller than that gap is one the floor cannot see. A warning and
+# not a failure: this file is an owned path, so a failure would put every change that adds many
+# tests in front of the maintainer. Raise the floor by hand to total-5 when it shows.
 UNIT_TEST_FLOOR_SLACK_MAX=500
 
 # unit_floor_check <executed count>: the COUNT gate, both of its directions.
@@ -508,8 +509,10 @@ unit_floor_check() {
     return 1
   fi
   if [ $(($1 - UNIT_TEST_FLOOR)) -gt "$UNIT_TEST_FLOOR_SLACK_MAX" ]; then
-    echo "unit: executed check count ($1) is more than $UNIT_TEST_FLOOR_SLACK_MAX above floor ($UNIT_TEST_FLOOR) - raise UNIT_TEST_FLOOR in pipeline.sh to $(($1 - 5)) (CI fails on this)" >&2
-    [ -z "${GITHUB_ACTIONS:-}" ] || return 1   # not $CI: a local CI=false must not count as CI
+    echo "unit: executed check count ($1) is more than $UNIT_TEST_FLOOR_SLACK_MAX above floor ($UNIT_TEST_FLOOR) - raise UNIT_TEST_FLOOR in pipeline.sh to $(($1 - 5))" >&2
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then   # shown on the run's page, where a passing job's log is not read
+      echo "::warning title=UNIT_TEST_FLOOR lags::executed $1, floor $UNIT_TEST_FLOOR - raise it to $(($1 - 5))"
+    fi
   fi
 }
 

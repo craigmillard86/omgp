@@ -10805,19 +10805,19 @@ PR #1377, `docs/protocol-l3.md` §3/§3.1, `docs/trunk-link-layer.md` §7/§8.
 
 ---
 
-## 2026-12-28 — `UNIT_TEST_FLOOR` may lag the executed count by at most 500 checks on CI
+## 2026-12-28 — the `unit` stage warns when `UNIT_TEST_FLOOR` lags the executed count by more than 500
 
 **Context:** the floor in `pipeline.sh` is raised by hand to the total minus 5, and exists to catch tests
 going missing. Nothing checked that it was raised, so it could not see a loss smaller than its own lag.
 The 2026-12-28 continuous-improvement report (#1552, item A1) counts heads that stood 28,356, 43,424 and
-472,831 checks above their floor.
+472,831 checks above their floor, and proposes a failure on CI.
 
-**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): the check fails when the
-minimum falls too far behind. **Accepted cost:** a change that adds many tests has to raise the number
-each time. **The figure is the agent's:** 500, from the report's "a few hundred, not 5". On CI a larger
-gap fails the `unit` stage; locally it is reported and the stage passes. The floor is still moved by
-hand only.
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): a **warning**, on CI too,
+and not a failure. `pipeline.sh` is an owned path, so a failure would send every change that adds many
+tests to the maintainer and stop `agent-merge` from merging it; #1396's PR, merged the same day, added
+about 26,600 checks and left the floor alone for that reason. **Accepted cost:** someone has to notice
+the warning and raise the number. **The figure 500 is the agent's,** from the report's "a few hundred,
+not 5". The floor is still moved by hand only, and a count below it still fails.
 
-**Demonstrated by** `test_a_floor_left_far_below_the_count_fails_on_ci`, on both of the stage's paths.
-**Amends:** the slack rule in `pipeline.sh`'s floor comments, which bounded the slack by habit only.
-**Supersedes:** none. **Related:** #1552, #50, #133.
+**Demonstrated by** `test_a_floor_left_far_below_the_count_is_reported`, on both of the stage's paths.
+**Amends:** none. **Supersedes:** none. **Related:** #1552, #1396, #50, #133.

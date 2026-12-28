@@ -255,21 +255,22 @@ def test_fixture_counts_still_clear_the_floor():
 @pytest.mark.parametrize("ctest", [
     pytest.param(True, marks=pytest.mark.skipif(not HAVE_CTEST and not ON_CI, reason="no ctest on PATH")),
     False])
-def test_a_floor_left_far_below_the_count_fails_on_ci(tmp_path, ctest):
+def test_a_floor_left_far_below_the_count_is_reported(tmp_path, ctest):
     """A floor nobody raises stops seeing a loss as large as its own lag (#1529 stood 43,424
-    below its total, #1201 472,831). The slack may be UNIT_TEST_FLOOR_SLACK_MAX and no more: past
-    it CI fails and a local run says so. Both of stage_unit's paths, and the edge from both sides."""
+    below its total, #1201 472,831). Past UNIT_TEST_FLOOR_SLACK_MAX the stage says so and still
+    passes (ruling 2026-12-28); on GitHub it also annotates the run. Both of stage_unit's paths,
+    and the edge from both sides."""
     m = re.search(r"^UNIT_TEST_FLOOR_SLACK_MAX=(\d+)", (ROOT / "pipeline.sh").read_text(), re.M)
     assert m, "pipeline.sh sets no UNIT_TEST_FLOOR_SLACK_MAX"
     edge = FLOOR + int(m.group(1))
     at = make_tree(tmp_path / "at", sources=("test_a",), executed=edge, ctest=ctest, real_slack=True)
     r = run_unit(at, ci=True)
-    assert r.returncode == 0 and "above floor" not in r.stderr, r.stdout + r.stderr
+    assert r.returncode == 0 and "above floor" not in r.stderr and "::warning" not in r.stdout, r.stdout + r.stderr
     over = make_tree(tmp_path / "over", sources=("test_a",), executed=edge + 1, ctest=ctest, real_slack=True)
-    r = run_unit(over, ci=True)
-    assert r.returncode != 0 and f"({edge + 1})" in r.stderr and "above floor" in r.stderr, r.stdout + r.stderr
-    r = run_unit(over, ci=False)
-    assert r.returncode == 0 and "above floor" in r.stderr, r.stdout + r.stderr
+    for ci in (True, False):
+        r = run_unit(over, ci=ci)
+        assert r.returncode == 0 and f"({edge + 1}) is more than" in r.stderr, r.stdout + r.stderr
+        assert ("::warning title=UNIT_TEST_FLOOR lags::" in r.stdout) == ci, r.stdout
 
 
 # --- ctest path: the four outcomes -------------------------------------------------------
