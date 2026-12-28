@@ -341,7 +341,10 @@ pins above (3 and 54) are unchanged.
 rulings on eight open design choices", item 8.)* The parameter ring is not always last. The discovery
 work that has no ring (the descriptor recovery sweep, the stalled-read retry and the IDENTIFY scan)
 takes turns with it at the first demand slot the descriptor chunks leave: while both have something to
-send, neither leads two such superframes running. The other three rings keep their places. State:
+send, neither leads two such superframes running. *(Amended 2026-12-28, #1511: `docs/OPEN-QUESTIONS.md`
+"#1511: a turn the budget refuses goes to the other side for that superframe".)* A side whose item does
+not fit in what is left of the budget gives the slot to the other for that superframe and is still owed
+its turn. The other three rings keep their places. State:
 
 ```cpp
 bool discovery_leads;       // in this superframe; fixed when it opens

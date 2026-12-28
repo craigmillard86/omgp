@@ -3386,12 +3386,10 @@ TEST_CASE("#1511: a turn the budget refuses goes to the other side for that supe
             (void)rig.engine().select_channel(switched, 1); // refused while one is pending
         }
     };
-    constexpr uint32_t kSpan = 20u;
-    // How many of the `kSpan` superframes from the next one carried `opcode`.
+    // Both parities: a lead that wrongly alternated would come out right after one of them.
+    const uint32_t kSpan = GENERATE(20u, 21u);
+    // How many of the `kSpan` superframes run by one call carried `opcode`.
     const auto superframes_with = [&](uint8_t opcode) {
-        const std::string first = first_demands(rig, kSpan, hold);
-        INFO(first);
-        CHECK(repeats(first, "C")); // the premise
         const uint32_t end = rig.transcript().last_superframe();
         uint32_t with = 0;
         for (uint32_t sf = end - kSpan; sf < end; ++sf) {
@@ -3400,24 +3398,33 @@ TEST_CASE("#1511: a turn the budget refuses goes to the other side for that supe
         }
         return with;
     };
+    const auto run_switching = [&] {
+        const std::string first = first_demands(rig, kSpan, hold);
+        INFO(first);
+        CHECK(repeats(first, "C")); // the premise
+    };
 
     SECTION("discovery does not fit: the operations go") {
         dear = unidentified;
+        run_switching();
         CHECK(superframes_with(omgp::OP_SET_PARAM) == kSpan);
         CHECK(superframes_with(omgp::OP_IDENTIFY) == 0u);
         // Every one of those turns was discovery's, so the first free slot is too.
         switching = false;
         const std::string after = first_demands(rig, 8u, hold);
         INFO(after);
+        REQUIRE(after.find_first_not_of('C') != std::string::npos);
         CHECK(after.substr(after.find_first_not_of('C'), 2) == "IP");
     }
     SECTION("the operations do not fit: discovery goes") {
         dear = target;
+        run_switching();
         CHECK(superframes_with(omgp::OP_IDENTIFY) == kSpan);
         CHECK(superframes_with(omgp::OP_SET_PARAM) == 0u);
         switching = false;
         const std::string after = first_demands(rig, 8u, hold);
         INFO(after);
+        REQUIRE(after.find_first_not_of('C') != std::string::npos);
         CHECK(after.substr(after.find_first_not_of('C'), 2) == "PI");
     }
 }
