@@ -10968,3 +10968,48 @@ not 5". The floor is still moved by hand only, and a count below it still fails.
 
 **Demonstrated by** `test_a_floor_left_far_below_the_count_is_reported`, on both of the stage's paths.
 **Amends:** none. **Supersedes:** none. **Related:** #1552, #1396, #50, #133.
+
+---
+
+## 2026-12-28 — #1351: one bridged silence, one party, as built
+
+**Context:** item 3 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry: a bridged silence
+is charged to the module when the bridge's own answers bracket it, otherwise to the backplane, never to
+both. On `main` it was charged to the trunk address when it happened, and again to the module when the
+backplane next answered. **Measured** on `main`, with parameter traffic to three silent modules behind one
+backplane that answered every poll: with 7 or more backplanes enrolled it was reported SUSPECT (2 to 5
+times in 60 superframes), and with 6 or fewer it was not. A silent transaction takes most of a superframe,
+so three of them fall between two polls only when trunk §6's round-robin polls each backplane every third
+superframe or less often. The issue expected it within one superframe; that does not happen.
+
+**Built:** a discovered module's silence that starts after its backplane answered for itself is held. The
+backplane's next own outcome decides it. Four choices the ruling leaves open:
+
+1. **If that outcome is a failure, the trunk address is charged for each silence held**, not for the
+   failure alone. Its run then stands where it did before this change, so `BackplaneSuspect` comes at most
+   one own outcome later than before, not up to two failures later.
+2. **An outcome trunk §7 calls neither an answer nor a failure decides nothing:** the silence waits for
+   the next. (An answer nothing can be read from, or a busy after an exhausted budget.) Read as an answer,
+   it would have moved the charge for a garbling backplane to its modules. Read as a failure, a bridge that
+   garbles every other poll would have hidden a dead module for ever.
+3. **An own outcome that completes a failed transaction (an exhausted busy budget, a completed unreadable
+   run) counts as a failure here too.** Before, it settled the silence against the module.
+4. **A slot whose module was never discovered is unchanged:** its silence is charged to the trunk address,
+   at once. No liveness is reported for such a module (US5 AS1), so there is no module to charge.
+
+**Ruled in session, 2026-12-28 (human; recorded by the agent), on the red team's finding on #1561:** an
+answer the receiver rule discards (#158: an L3 `node_id` that is not the backplane's own nor one of its
+slots') is no silence. It is charged to the backplane alone, at once, like an answer refused for coming
+from the wrong module (ruled 2026-12-27, #1356). **Accepted cost:** when the backplane's own polls are
+answered in between they clear the charge, so in a small rig nobody is reported. The warning for that is
+#1534's. **Demonstrated by** `#1351/#158: an answer the receiver rule discards ...`.
+
+**What (4) leaves:** three slots that report occupied and never answer IDENTIFY can still have a backplane
+that answers its own polls reported SUSPECT. **Argued from the code, not measured.** One party is charged,
+so the invariant holds, but it is the wrong one by the ruling's own reasoning.
+
+**Demonstrated by** the `#1351` cases in `test_core_lifecycle.cpp` and `test_core_evidence.cpp`, and #1075's
+order (SUSPECT, then REMOVED) by `#1075/US5 AS4: ...`.
+**Ruling:** pending — human, on 1 to 4. The recommendation is what is built. **Amends:** `research.md` R-03
+and `quickstart.md` §7, as the 2026-12-22 entry names. **Supersedes:** none. **Related:** #1074, #1075,
+#1114, #1240, #1367, #1521.

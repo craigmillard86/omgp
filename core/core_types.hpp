@@ -330,8 +330,8 @@ struct NodeRecord {
     // silence whose party is not yet decided. It becomes this module's failure only when the
     // backplane answers for ITSELF again (trunk §8 leaves a working bridge no way to produce
     // nothing for its slot while producing answers for itself), and is dropped if the backplane's
-    // own next transaction fails instead, because then the silence was plausibly the trunk
-    // address's and link::HealthTracker already holds it. NOT a data-model.md §3 field: §3 derives
+    // own next transaction fails instead: the silence was then plausibly the trunk address's, which
+    // is charged for it (BackplaneRecord::held_silences). NOT a data-model.md §3 field: §3 derives
     // module liveness from "failed or absent answers" without saying which party an absent one
     // belongs to, which is the question this flag defers (docs/OPEN-QUESTIONS.md 2026-12-20).
     bool silence_unattributed = false;
@@ -544,6 +544,12 @@ struct BackplaneRecord {
     // every poll. May read true with nothing left to settle (a flag cleared by a module's own
     // answer, or by its record being reset) — that costs one idle walk, never a wrong charge.
     bool bridged_silence_outstanding = false;
+    // How many silences of its modules' are held for that outcome and have been charged to nobody
+    // yet (#1351), up to the TRUNK_suspect_after_failures that would declare SUSPECT. Charged to
+    // this trunk address if that outcome is a failure, forgotten at any valid response from it
+    // (trunk §7). NOT a data-model.md §4 field — with the two flags above, the state of the
+    // bracketing rule, whose result §3's consecutive_failures and link::HealthTracker hold.
+    uint8_t held_silences = 0;
     // trunk §6 GET_STATUS/BP_SLOT_MAP alternation, PER BACKPLANE (#1127): whether this backplane
     // has had a status poll yet, and whether its last one was BP_SLOT_MAP. Its first poll takes
     // the superframe's parity; every later one is the other opcode. NOT a data-model.md §4 field —

@@ -131,6 +131,14 @@ out its own counter, when its backplane itself goes SUSPECT/OFFLINE/BUS_FAULT �
 an unreachable backplane cannot be answering regardless of its own counter — and recovers only
 when both its backplane and its own polling say so.
 
+**A bridged silence is charged to exactly one party** *(Amended 2026-12-28, #1351: maintainer ruling
+2026-12-22, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on the f3-core backlog", item 3)*: a
+transaction to a discovered module that nothing answered is evidence about the **slot** exactly when
+the backplane's own answers stand on both sides of it, and about the **trunk address** otherwise,
+never about both. It is therefore held until the backplane's next own outcome. An answer makes it the
+module's failure. A failure makes it the trunk address's, which is charged for each silence held since
+it last answered. An outcome trunk §7 calls neither leaves it held.
+
 **Cascade restore** *(Amended 2026-12-21, #1126: maintainer ruling 2026-12-20, `docs/OPEN-QUESTIONS.md`
 "Maintainer rulings on seven pending entries", item 4, option (a), which ruled the behaviour on
 `main`)*: a backplane's `RECOVERED` notice restores, and reports `NodeRecovered` for, **only** those
