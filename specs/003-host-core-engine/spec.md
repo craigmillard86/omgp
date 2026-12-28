@@ -456,6 +456,11 @@ confirm the application is told it has become unreachable and later told when it
   while discovery work (an IDENTIFY, or a descriptor-chunk read that is not already queued) and
   parameter operations are both pending, they MUST take turns at the first demand slot that
   queued descriptor chunks leave, so that neither leads two such superframes running (#1511).
+  A side whose item does not fit in what is left of the superframe's budget gives the slot to
+  the other side for that superframe and is still owed its turn. It can be passed over for as
+  long as other demand work, such as a channel switch, comes first in every superframe
+  (amended 2026-12-28, ratified by the maintainer; `docs/OPEN-QUESTIONS.md` "#1511: a turn the
+  budget refuses goes to the other side for that superframe").
   (Strict priority let a steady source of events — an endless honest backlog from two
   modules, or unjustified attribution probes from several backplanes — take every demand
   slot for ever and stop all discovery.) The latency bound above therefore holds for a

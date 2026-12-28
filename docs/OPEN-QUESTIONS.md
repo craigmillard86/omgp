@@ -10805,6 +10805,55 @@ PR #1377, `docs/protocol-l3.md` §3/§3.1, `docs/trunk-link-layer.md` §7/§8.
 
 ---
 
+## 2026-12-28 — the "not yet implemented" notes of trunk §6 and THREAT-MODEL §6 are brought up to date
+
+**Context:** the 2026-12-23 entry "#1127: the round-robin regime has landed, so two implementation-status
+notes now read backwards" proposed both edits. Since then #157, #158, #160 and #161 have turned out to be
+in the same position: the threat model listed them as document text, and `core/` implements them. The
+2026-12-28 converge audit (#1551, finding A) found this.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): correct the notes. Only the
+statements of what is built change, and no rule, bound or accepted risk. The trunk §6 sentence is a
+shortened form of the one proposed on 2026-12-23. **Still open:** the wording of the staleness bound
+itself (the 2026-12-23 and 2026-12-26 entries on #1127), which the new sentence points to.
+
+**Added to the threat model's list:** two host-side controls it cites and `core/` does not have, found by the
+reviews of this change: the 16-slot cap with its per-backplane node-ID quota (§4.2), and the retired
+event-rate budget (§4.5; #1551, finding B). They are disclosed there, not decided.
+
+**Amends:** `docs/trunk-link-layer.md` §6 (last sentence), `docs/THREAT-MODEL.md` §6. **Supersedes:** the
+pending status of the entry named above. **Related:** #1551, #1127, #157, #158, #160, #161.
+
+---
+
+## 2026-12-28 — #1511: a turn the budget refuses goes to the other side for that superframe
+
+**Context:** discovery and the parameter ring take turns at the first demand slot the descriptor chunks
+leave (the 2026-12-27 and 2026-12-28 "#1511: the turns between discovery and the parameter ring ..." entries). As
+built, a leader whose item did not fit in the superframe's budget ended the demand phase, and the turn
+stayed owed. The first item of a superframe is never refused, so this needs something ahead of the pair
+in every superframe. A channel switch is that.
+
+**Measured** over 40 superframes with a switch, queued parameter operations and one module that was
+never identified, and so is costed at the unmeasured estimate: 0 operations sent, against 40 on the code
+before #1511. The review of that PR had suspected it, without a reproducer. Nothing is lost: the
+operations go once the switches stop.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): when the side whose turn
+it is cannot be fitted in, the other side may go instead. The turn stays owed, as before.
+**Demonstrated by** `#1511: a turn the budget refuses goes to the other side for that superframe, and is
+still owed`, in both directions.
+
+**Not covered.** While a switch takes the first item of every superframe, a side that never fits behind
+it still gets nothing. For a new module that was so before #1511 too (0 IDENTIFYs in the same 40
+superframes, **measured**). The maintainer was told and left it: it ends when the switches do.
+
+**Amends:** the 2026-12-27 "#1511 ... as built" entry, for the refused turn; `spec.md` FR-020, with the
+wording the maintainer approved in session on the same day; `research.md` R-07 and `data-model.md` §6. All
+in this entry's PR. **Supersedes:** none. **Related:** #1511, #1548, FR-020, R-07.
+
+---
+
 ## 2026-12-28 — #1362: one filler per descriptor cache entry, as built, and a filler that may be sent nothing
 
 **Context:** item 2 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry rules
@@ -10887,6 +10936,9 @@ honest one waits until its budget is spent. **Measured** by the red team: 79,191
 Giving the read back when the backplane returns was considered and not taken: it needs both faults at
 once, and the wait ends. **Demonstrated by** `#1362: a filler whose backplane flickers can end up waiting
 on a busy twin, and only as long as the twin's read budget lasts`, with the budget nearly spent by hand.
+
+**The entry named above describes a head this PR no longer has:** the two cases its claim labels cite for
+the waiter that keeps waiting pinned (b), and were replaced by the ones below.
 
 **What was built:** `filler_unreachable()` and its use in `resume_desc_read()`, as at the first head of
 #1550 (`f1cd386`). An incomplete entry that names no filler ends the wait too; no path in `core/`
