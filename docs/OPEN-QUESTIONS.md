@@ -10880,6 +10880,14 @@ entry recommends. The read counts as abandoned: the entry is freed and the waite
 the bytes read so far are kept. **Accepted cost:** a read that a short outage would only have paused is
 made again.
 
+**Accepted with it, in session on the same day,** after the red team's reproducer on #1550: the read goes
+to whichever co-keyed module identifies next. If the backplane of an honest module drops out for a
+moment while a co-keyed module answers `ERR_BUSY` for ever, that module takes the read over, and the
+honest one waits until its budget is spent. **Measured** by the red team: 79,191 superframes, about 150 s.
+Giving the read back when the backplane returns was considered and not taken: it needs both faults at
+once, and the wait ends. **Demonstrated by** `#1362: a filler whose backplane flickers can end up waiting
+on a busy twin, and only as long as the twin's read budget lasts`, with the budget nearly spent by hand.
+
 **What was built:** `filler_unreachable()` and its use in `resume_desc_read()`, as at the first head of
 #1550 (`f1cd386`). An incomplete entry that names no filler ends the wait too; no path in `core/`
 leaves one (a control on its current contents, not a guarantee). **Demonstrated by** the cases `#1362: a

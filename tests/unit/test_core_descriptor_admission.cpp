@@ -2214,6 +2214,42 @@ TEST_CASE("#1362: a waiter does not wait out the outage of its filler's backplan
     CHECK(rig.engine().discovery_state(waiter) == DiscoveryState::Discovered);
     CHECK(same_bytes(Bk::node(rig.engine(), waiter).descriptor, d.bytes));
     CHECK(reads(rig, waiter) == chunks_for(d));
+
+    // The filler shares what the waiter read once it can be reached again.
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.run_until([&] { return terminal_state(rig.engine().discovery_state(filler)); }, 400u);
+    CHECK(rig.engine().discovery_state(filler) == DiscoveryState::Discovered);
+    CHECK(Bk::entry_for(rig.engine(), filler) == Bk::entry_for(rig.engine(), waiter));
+}
+
+TEST_CASE("#1362: a filler whose backplane flickers can end up waiting on a busy twin, and only as "
+          "long as the twin's read budget lasts") {
+    // The accepted cost of the case above (ruling 2026-12-28, docs/OPEN-QUESTIONS.md): the read
+    // goes to whichever module identifies next, and the honest one cannot while it is out of reach.
+    const Served d = served(poison_honest_blob());
+    Rig rig;
+    rig.install(kBp, stalling_slot_script(d));
+    rig.install(kBp2, busy_slot_script(d, 0x01u)); // ERR_BUSY to every READ_DESC
+    uint8_t honest = 0;
+    uint8_t twin = 0;
+    run_to_shared_entry(rig, honest, twin);
+
+    const auto filled_by = [&](uint8_t waiting, uint8_t filler) {
+        const auto* entry = Bk::entry_for(rig.engine(), waiting);
+        return entry != nullptr && entry->filler_node == filler;
+    };
+    rig.install(kBp, {L3Step::of(SilenceStep{})});
+    rig.run_until([&] { return filled_by(twin, twin); }, 60u);
+    rig.install(kBp, slot_script(0x01u, d));
+    rig.run_until([&] { return filled_by(honest, twin); }, 60u);
+    CHECK(reading(rig, honest));
+
+    // Two requests short of the twin's budget: spending all of it takes about 79,000 superframes.
+    Bk::node(rig.engine(), twin).desc_requests = omgp::LIMIT_desc_read_attempt_budget - 2u;
+    rig.run_until([&] { return terminal_state(rig.engine().discovery_state(honest)); }, 4000u);
+    CHECK(rig.engine().discovery_state(twin) == DiscoveryState::DescriptorUnreadable);
+    CHECK(rig.engine().discovery_state(honest) == DiscoveryState::Discovered);
+    CHECK(same_bytes(Bk::node(rig.engine(), honest).descriptor, d.bytes));
 }
 
 TEST_CASE("#1362 rule 5: waiting on another module's read, its rejection and the waiter's own read "

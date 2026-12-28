@@ -286,7 +286,7 @@ these ways:
 | abandoned: a wrong offset, an empty or over-long chunk, a content-CRC mismatch, a full chunk ring | back to `Identifying` | the same |
 | read budget spent (§2) | `DescriptorUnreadable`, reported once | the same |
 | its slot is vacated (FR-010) | its record is reset | the same |
-| its backplane is SUSPECT or OFFLINE, and the waiter's is not | waits, or back to `Identifying` | the same |
+| its backplane is SUSPECT or OFFLINE, and the waiter's is not | starts again when it can be reached: it shares the next read, or waits on it | back to `Identifying`, then its own read |
 
 In every row but the first the entry is freed. Of several waiters the first to identify again fills
 the next read and the others wait on it. The wait is bounded by the filler's read budget, which is
