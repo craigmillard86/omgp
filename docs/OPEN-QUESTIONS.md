@@ -10661,3 +10661,23 @@ between the two, **by construction** of the shared function, and no case runs it
 questions 1 to 3. **Amends:** none by itself; the `research.md` R-07 and `data-model.md` §6 amendments
 ride with this entry's PR. **Supersedes:** none. **Related:** #1511, #1455, #1352, #1322, the two
 2026-11-24 FR-020 floor entries, the 2026-09-28 T022 entries, spec US1 AS3, FR-004, FR-020, R-07.
+
+## 2026-12-28 — #1511: the turns between discovery and the parameter ring, RATIFIED
+
+**Context:** the 2026-12-27 entry "#1511: the turns between discovery and the parameter ring as built,
+what each side waits, and three things left to a human" left three questions pending. The maintainer
+answered them in session on 2026-12-28, each as recommended.
+
+1. **A descriptor read in progress keeps holding the parameter backlog.** R-07's ring order stands. The
+   wait measured there is accepted: 37 superframes (74 ms) for the largest descriptor at R-09's chunk
+   size. The two waits that entry lists as not measured are still not measured.
+2. **The stalled-read retry and the IDENTIFY scan alternate by which issued last.** Superframe parity
+   decides only before either has issued. Option (c) of the 2026-09-28 entry "T022 (#693):
+   deprioritising a stalled `READ_DESC` behind the IDENTIFY scan means never, because that scan never
+   empties" is read this way.
+3. **`spec.md` FR-020 gains the recommended sentence,** word for word, in this entry's PR. User Story 1
+   AS3 is not changed.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent). **Amends:** `spec.md`
+FR-020. **Supersedes:** the PENDING status of questions 1 to 3 in the 2026-12-27 entry named above.
+**Related:** #1511, #693, FR-020, R-07.
