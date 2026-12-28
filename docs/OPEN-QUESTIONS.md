@@ -10949,3 +10949,22 @@ that answers `ERR_BUSY` for ever is unchanged: its backplane is up.
 
 **Amends:** `data-model.md` section 5, in this entry's PR. **Supersedes:** the "Default taken" and the
 PENDING status of the entry named above. **Related:** #1362, #1352, `docs/protocol-l3.md` section 4.
+
+---
+
+## 2026-12-28 — the `unit` stage warns when `UNIT_TEST_FLOOR` lags the executed count by more than 500
+
+**Context:** the floor in `pipeline.sh` is raised by hand to the total minus 5, and exists to catch tests
+going missing. Nothing checked that it was raised, so it could not see a loss smaller than its own lag.
+The 2026-12-28 continuous-improvement report (#1552, item A1) counts heads that stood 28,356, 43,424 and
+472,831 checks above their floor, and proposes a failure on CI.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): a **warning**, on CI too,
+and not a failure. `pipeline.sh` is an owned path, so a failure would send every change that adds many
+tests to the maintainer and stop `agent-merge` from merging it; #1396's PR, merged the same day, added
+about 26,600 checks and left the floor alone for that reason. **Accepted cost:** someone has to notice
+the warning and raise the number. **The figure 500 is the agent's,** from the report's "a few hundred,
+not 5". The floor is still moved by hand only, and a count below it still fails.
+
+**Demonstrated by** `test_a_floor_left_far_below_the_count_is_reported`, on both of the stage's paths.
+**Amends:** none. **Supersedes:** none. **Related:** #1552, #1396, #50, #133.

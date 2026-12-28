@@ -504,6 +504,25 @@ unit_sources_plain() {
 # demonstrated there: at 22558251, one above the total, `./pipeline.sh unit` printed "executed
 # check count (22558250) below floor (22558251)".
 UNIT_TEST_FLOOR=22558245
+# How far the executed count may stand above the floor before the stage says so (ruling 2026-12-28,
+# docs/OPEN-QUESTIONS.md). A loss smaller than that gap is one the floor cannot see. A warning and
+# not a failure: this file is an owned path, so a failure would put every change that adds many
+# tests in front of the maintainer. Raise the floor by hand to total-5 when it shows.
+UNIT_TEST_FLOOR_SLACK_MAX=500
+
+# unit_floor_check <executed count>: the COUNT gate, both of its directions.
+unit_floor_check() {
+  if [ "$1" -lt "$UNIT_TEST_FLOOR" ]; then
+    echo "unit: executed check count ($1) below floor ($UNIT_TEST_FLOOR) - test filter may be broken" >&2
+    return 1
+  fi
+  if [ $(($1 - UNIT_TEST_FLOOR)) -gt "$UNIT_TEST_FLOOR_SLACK_MAX" ]; then
+    echo "unit: executed check count ($1) is more than $UNIT_TEST_FLOOR_SLACK_MAX above floor ($UNIT_TEST_FLOOR) - raise UNIT_TEST_FLOOR in pipeline.sh to $(($1 - 5))" >&2
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then   # shown on the run's page, where a passing job's log is not read
+      echo "::warning title=UNIT_TEST_FLOOR lags::executed $1, floor $UNIT_TEST_FLOOR - raise it to $(($1 - 5))"
+    fi
+  fi
+}
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
@@ -658,10 +677,7 @@ stage_unit() {
     # `ctest --show-only` rewrites LastTest.log (the tool restores it, belt and braces).
     local rc=0
     python3 tools/check_test_set.py --ctest --pre - <<<"$pre" || rc=1
-    if [ "$n" -lt "$UNIT_TEST_FLOOR" ]; then
-      echo "unit: executed check count ($n) below floor ($UNIT_TEST_FLOOR) - test filter may be broken" >&2
-      rc=1
-    fi
+    unit_floor_check "$n" || rc=1
     return "$rc"
   else
     # One binary per SOURCE (the same unit_sources() list stage_build compiles): a source
@@ -739,10 +755,7 @@ stage_unit() {
     fi
     echo "unit: verified $count test binaries (built and executed; bootstrap path)"   # one per source: basenames are unique (checked above)
     echo "unit: executed $total check(s) (bootstrap path)"
-    if [ "$total" -lt "$UNIT_TEST_FLOOR" ]; then
-      echo "unit: executed check count ($total) below floor ($UNIT_TEST_FLOOR) - test filter may be broken" >&2
-      return 1
-    fi
+    unit_floor_check "$total" || return 1
   fi
 }
 
