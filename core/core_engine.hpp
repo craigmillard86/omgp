@@ -514,15 +514,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // arm and a default-constructed one ("no detail") on every other (#1331).
     void reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
                            const l3::DescriptorReport& detail);
-    // Records the outstanding request's identity for the ERR_BUSY budget (#157), and its opcode for
-    // reads_as_answer() (#1367).
+    // Records the outstanding request's identity for the ERR_BUSY budget (#157).
     void note_request_signature(uint8_t opcode, const uint8_t* payload, uint8_t len);
     // protocol-l3 §3.1 "Response and error flags" (amended 2026-12-22, ruling item 11; #1367):
-    // whether a decoded message may be read as an answer to a request of `request_opcode`. False
-    // for a message with bit0 clear, which "is not a response", and for one carrying the request's
-    // own opcode with bit1 set, which is malformed and whose payload is not interpreted. An ERROR
-    // is never refused for LACKING bit1, and the reserved bits are ignored (§3).
-    static bool reads_as_answer(const l3::Header& hdr, uint8_t request_opcode);
+    // whether a decoded message may be read as an answer. False for a message with bit0 clear,
+    // which "is not a response", and for one with bit1 set under any opcode but ERROR, which is
+    // malformed and whose payload is not interpreted (#1540 for an opcode that is not the request's
+    // own either). Whether the opcode answers THIS request is the caller's question. An ERROR is
+    // never refused for LACKING bit1, and the reserved bits are ignored (§3).
+    static bool reads_as_answer(const l3::Header& hdr);
     // trunk §7 ERR_BUSY budget (#157). What one answered transaction did to its node's budget:
     // NotBusy (not an ERR_BUSY answer), Untracked (no record for that node id), WithinBudget,
     // Exhausted (this busy completed a budget: one failed transaction), AfterExhaustion (a busy
