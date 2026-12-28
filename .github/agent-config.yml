@@ -102,7 +102,9 @@ agent_retry_max: 1
 # over the last six successful runs of each: attack-pr 33-57 turns, claude-review 26-62;
 # 150 is ~2.5x the largest, so a normal round is never cut. Unreadable or out-of-range
 # values (timeouts outside 5..120, caps outside 10..500) fail closed to the old literals.
-review_timeout_minutes: 30
+# review_timeout_minutes raised 30 -> 45 (ruling 2026-12-28): on 2026-12-27 the limit cut 3 of 29
+# full reviews, and 2 more finished after 27 and 29 minutes.
+review_timeout_minutes: 45
 red_team_timeout_minutes: 50
 deep_verify_timeout_minutes: 45
 review_max_turns: 150
