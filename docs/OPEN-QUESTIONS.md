@@ -11112,8 +11112,18 @@ node sending nothing else would never be reported), and leaving it.
 and a faulty one can still clear its record with a properly formed answer.
 
 **Amends:** the 2026-12-21 reset rule (#1148): "any valid non-`ERR_BUSY` answer from the node, to any request"
-means the answer to whichever request the host made, not a response to one it did not make. Also the
-2026-12-28 "#1396: an answer under another request's opcode ..." entry: its option (a) stands for one such
-answer, but a whole run now counts against the module, which that entry left bounded by nothing.
+means the answer to whichever request the host made, not a response to one it did not make.
+**Does not rule on** the pending 2026-12-28 "#1396: an answer under another request's opcode ..." entry: whether
+one such answer proves the module alive is still open there, with option (a) in the code.
+**Supersedes**, because this change makes them false:
+- in that #1396 entry, the paragraph "What (a) leaves as it was". Such an answer now resets no `ERR_BUSY`
+  budget, advances the run of unreadable answers instead of restarting it, and does not credit the backplane.
+  A module that sends nothing else reaches SUSPECT. The `#157` case that pinned the old reading is the one
+  inverted here;
+- in the same entry's claim labels, "that it restarts the run of unreadable answers" and the row cited for it
+  in the `#1521 ...: a NEUTRAL readable answer ...` case, which is gone;
+- in the 2026-12-21 "#157, red team round 1 on PR #1228" entry, the control "an unknown opcode still decodes, so it *does* reset". Rule 7's
+  forward compatibility now means only that such a message is ignored as an answer and never fatal.
+
 **Demonstrated by** the two `#1566 (ruling 2026-12-28): ...` cases, in `tests/unit/test_core_busy_budget.cpp`
-and `tests/unit/test_core_evidence.cpp`. **Supersedes:** none. **Related:** #1540, #1396, #1367, #157, #1521.
+and `tests/unit/test_core_evidence.cpp`. **Related:** #1540, #1396, #1367, #157, #1521.
