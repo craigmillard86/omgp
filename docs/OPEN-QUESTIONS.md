@@ -10770,5 +10770,9 @@ statements of what is built change, and no rule, bound or accepted risk. The tru
 shortened form of the one proposed on 2026-12-23. **Still open:** the wording of the staleness bound
 itself (the 2026-12-23 and 2026-12-26 entries on #1127), which the new sentence points to.
 
+**Added to the threat model's list:** two host-side controls it cites and `core/` does not have, found by the
+reviews of this change: the 16-slot cap with its per-backplane node-ID quota (§4.2), and the retired
+event-rate budget (§4.5; #1551, finding B). They are disclosed there, not decided.
+
 **Amends:** `docs/trunk-link-layer.md` §6 (last sentence), `docs/THREAT-MODEL.md` §6. **Supersedes:** the
 pending status of the entry named above. **Related:** #1551, #1127, #157, #158, #160, #161.
