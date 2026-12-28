@@ -749,16 +749,22 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
     // By construction: open_superframe() gives the lead to whichever did NOT have it last, and only
     // an item that was ISSUED counts as having had it. So a lead the budget refused, or one spent
     // wholly on an event or a chunk, is still owed, and while both have something to send neither
-    // leads twice running. Work-conserving: with nothing to send, the leader leaves the slot to the
-    // other. A read in progress is in the chunk ring and holds the parameter ring as it always did,
-    // so what the backlog waits for is one module's whole descriptor: 37 superframes for the
-    // largest, MEASURED by `#1511/R-07: a queued backlog waits for one new module's descriptor at a
-    // time ...`.
+    // leads twice running. Work-conserving: a leader with nothing to send, or with nothing
+    // that fits in what is left of the budget, leaves the slot to the other. Until 2026-12-28 a
+    // refused leader ended the call, so a channel switch in every superframe beside a module too
+    // dear to follow it stopped every parameter operation: `#1511: a turn the budget refuses ...`.
+    // A read in progress is in the chunk ring and holds the parameter ring as it always did, so
+    // what the backlog waits for is one module's whole descriptor: 37 superframes for the largest,
+    // MEASURED by `#1511/R-07: a queued backlog waits for one new module's descriptor at a time
+    // ...`.
     bool discovery = discovery_leads_;
     Resume outcome = discovery ? issue_discovery(now_us) : drain_params(now_us);
-    if (outcome == Resume::Nothing) {
-        discovery = !discovery;
-        outcome = discovery ? issue_discovery(now_us) : drain_params(now_us);
+    if (outcome != Resume::Issued) {
+        const Resume other = discovery ? drain_params(now_us) : issue_discovery(now_us);
+        if (other != Resume::Nothing) {
+            discovery = !discovery;
+            outcome = other;
+        }
     }
     if (outcome == Resume::Issued && !lead_taken_) {
         lead_taken_ = true;

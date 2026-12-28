@@ -1,0 +1,42 @@
+# Scenario: channel switches in every superframe, a parameter backlog, and a module that never
+# identifies itself (#1511; maintainer ruling 2026-12-28, docs/OPEN-QUESTIONS.md "#1511: a turn the
+# budget refuses goes to the other side for that superframe"; spec-003 FR-020; research.md R-07).
+#
+# NOT EVIDENCE YET: pipeline.sh's stage_scenarios checks this file for SHAPE only until F4 delivers
+# build/native/scenario_runner. What pins the outcome now is `#1511: a turn the budget refuses goes to
+# the other side for that superframe, and is still owed` in tests/unit/test_core_scheduler.cpp.
+# (`switch_burst:`, `param_burst:` and `expect_param_queue:` name runner capabilities F4 does not have
+# yet, as in f3-param-backlog-discovery.yaml.)
+#
+# Verifies (once the runner exists): the backlog is sent WHILE the switches go on. Before the fix the
+# turn of the unidentified module, whose estimated cost does not fit behind a switch, ended every
+# superframe's demand phase, and no parameter operation went out until the switches stopped.
+name: f3-switches-refused-turn
+requirement: "spec-003 FR-020 (research.md R-07; #1511)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - {backplane: bp1, slot: 0, module: virtual-modules/ts808.json}
+    - {backplane: bp1, slot: 1, module: virtual-modules/dual-drive.json}
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - expect: {node: bp1/slot1, state: READY}
+  # A module that never answers IDENTIFY: it stays owed one, and its cost is never measured.
+  - insert: {backplane: bp2, slot: 0, module: virtual-modules/ts808.json}
+  - inject: {source: bp2/slot0, answer: silence, count: 1000}
+  - advance_ms: 20
+  - param_burst: {targets: [bp1/slot0], count: 20}
+  - switch_burst: {target: bp1/slot1, every_superframes: 1, for_ms: 200}
+  # Twenty operations at one to a superframe take 40 ms; the switches go on for 200.
+  - advance_ms: 100
+  - expect_param_queue: {equals: 0}

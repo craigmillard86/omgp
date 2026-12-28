@@ -10823,3 +10823,31 @@ event-rate budget (§4.5; #1551, finding B). They are disclosed there, not decid
 
 **Amends:** `docs/trunk-link-layer.md` §6 (last sentence), `docs/THREAT-MODEL.md` §6. **Supersedes:** the
 pending status of the entry named above. **Related:** #1551, #1127, #157, #158, #160, #161.
+
+---
+
+## 2026-12-28 — #1511: a turn the budget refuses goes to the other side for that superframe
+
+**Context:** discovery and the parameter ring take turns at the first demand slot the descriptor chunks
+leave (the 2026-12-27 and 2026-12-28 "#1511: the turns between discovery and the parameter ring ..." entries). As
+built, a leader whose item did not fit in the superframe's budget ended the demand phase, and the turn
+stayed owed. The first item of a superframe is never refused, so this needs something ahead of the pair
+in every superframe. A channel switch is that.
+
+**Measured** over 40 superframes with a switch, queued parameter operations and one module that was
+never identified, and so is costed at the unmeasured estimate: 0 operations sent, against 40 on the code
+before #1511. The review of that PR had suspected it, without a reproducer. Nothing is lost: the
+operations go once the switches stop.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): when the side whose turn
+it is cannot be fitted in, the other side may go instead. The turn stays owed, as before.
+**Demonstrated by** `#1511: a turn the budget refuses goes to the other side for that superframe, and is
+still owed`, in both directions.
+
+**Not covered.** While a switch takes the first item of every superframe, a side that never fits behind
+it still gets nothing. For a new module that was so before #1511 too (0 IDENTIFYs in the same 40
+superframes, **measured**). The maintainer was told and left it: it ends when the switches do.
+
+**Amends:** the 2026-12-27 "#1511 ... as built" entry, for the refused turn; `spec.md` FR-020, with the
+wording the maintainer approved in session on the same day; `research.md` R-07 and `data-model.md` §6. All
+in this entry's PR. **Supersedes:** none. **Related:** #1511, #1548, FR-020, R-07.
