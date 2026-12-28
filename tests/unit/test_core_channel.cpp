@@ -123,6 +123,25 @@ struct CoreEngineTestSeam {
     static void set_l3_seq(CoreEngine& engine, uint8_t seq) {
         engine.l3_seq_ = seq;
     }
+    // #1367: whether a SELECT_CHANNEL is outstanding at link::Master, and that transaction
+    // concluded with `msg` as its answer: the call link::Master's own terminal event makes, stamped
+    // with the src it would report. For the answers MockL3Node cannot build, whose flags always
+    // conform. The answer the double does send then finds nothing outstanding and is dropped
+    // (complete_request()'s first line).
+    static bool select_channel_outstanding(const CoreEngine& engine) {
+        return engine.tx_kind_ == CoreEngine::TxKind::SelectChannel;
+    }
+    static void answer_outstanding(CoreEngine& engine, const uint8_t* msg, size_t len,
+                                   uint64_t now_us) {
+        omgp::link::MasterEvent ev{};
+        ev.kind = omgp::link::MasterEvent::Answered;
+        ev.response.src = engine.tx_addr_;
+        ev.response.dst = omgp::ADDR_host;
+        ev.response.response = true;
+        ev.response.payload = msg;
+        ev.response.len = static_cast<uint8_t>(len);
+        engine.complete_request(ev, now_us);
+    }
 };
 } // namespace omgp::core
 
@@ -1664,4 +1683,118 @@ TEST_CASE("CLAUDE.md rule 5: the refusal path allocates nothing") {
     });
     // Non-vacuous: the guarded span ran the refusal path itself.
     REQUIRE(Bk::lifecycle_pending(rig.engine(), LifecycleKind::ChannelSwitchRefused) == 1u);
+}
+
+// --- Issue #1367: protocol-l3 §3.1's response/error-flag rules on a SELECT_CHANNEL answer ------
+//
+// "A message with bit1 set and bit0 clear is not a response and is not read as an answer", so an
+// ERROR without the response flag refuses nothing; and a SELECT_CHANNEL carrying bit1 is malformed,
+// so it accepts nothing. Either way the switch is left where an unreadable answer leaves it: still
+// outstanding, reported by FR-013's deadline.
+
+namespace {
+
+constexpr uint8_t kFlagsBoth = static_cast<uint8_t>(omgp::FLAG_response | omgp::FLAG_error);
+
+struct SwitchAnswer {
+    const char* what;
+    uint8_t opcode;
+    uint8_t flags;
+    std::vector<uint8_t> payload;
+};
+
+// Issues a switch and hands the engine `a` as THE answer to it, while the request is outstanding
+// at link::Master. Returns the module's node id.
+uint8_t switch_answered_with(Rig& rig, const SwitchAnswer& a) {
+    const uint8_t id = rig.bring_up(kBp, kNeverSettles);
+    REQUIRE(rig.engine().select_channel(id, kWanted) == CoreStatus::Ok);
+    rig.run_until([&] { return Bk::select_channel_outstanding(rig.engine()); }, 20u);
+    // protocol-l3 §3's header by hand: encode_header() refuses to emit a reserved flag bit.
+    std::vector<uint8_t> msg = {a.opcode, id, 0x00u, a.flags,
+                                static_cast<uint8_t>(a.payload.size())};
+    msg.insert(msg.end(), a.payload.begin(), a.payload.end());
+    Bk::answer_outstanding(rig.engine(), msg.data(), msg.size(), rig.now_us());
+    rig.engine().drain_callbacks();
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): a SELECT_CHANNEL answer that is not a "
+          "response refuses nothing — the switch stays outstanding and FR-013's deadline reports "
+          "it") {
+    const std::vector<uint8_t> refusal = {omgp::ERR_UNKNOWN_TARGET};
+    const SwitchAnswer answers[] = {
+        {"an ERROR with bit1 only", omgp::OP_ERROR, omgp::FLAG_error, refusal},
+        {"an ERROR with neither bit", omgp::OP_ERROR, 0x00u, refusal},
+        {"an ERROR with every bit but bit0", omgp::OP_ERROR, 0xFEu, refusal},
+        // These three already left the switch alone before #1367: controls, not evidence for it.
+        {"CONTROL: an acceptance with bit1 only", omgp::OP_SELECT_CHANNEL, omgp::FLAG_error, {}},
+        {"CONTROL: MALFORMED, an acceptance with bit0 and bit1",
+         omgp::OP_SELECT_CHANNEL,
+         kFlagsBoth,
+         {}},
+        {"CONTROL: an unknown opcode with bit0", 0xFEu, omgp::FLAG_response, {}},
+    };
+    for (const SwitchAnswer& a : answers) {
+        CAPTURE(a.what);
+        Rig rig(kRefusalSettleMs);
+        const uint8_t id = switch_answered_with(rig, a);
+        CHECK(Bk::node(rig.engine(), id).switch_outstanding);
+        CHECK(rig.recorder().count(LifecycleKind::ChannelSwitchRefused) == 0u);
+        CHECK(rig.recorder().count(LifecycleKind::ChannelSwitchTimedOut) == 0u);
+        const uint64_t deadline = rig.deadline_for(rig.issued_at(id));
+        REQUIRE(rig.now_us() < deadline);
+
+        rig.run_for(deadline - rig.now_us() + timeout_slack_us());
+        REQUIRE(rig.recorder().count_for(LifecycleKind::ChannelSwitchTimedOut, id) == 1u);
+        CHECK(rig.recorder().first(LifecycleKind::ChannelSwitchTimedOut).at_us >= deadline);
+        CHECK(rig.recorder().count(LifecycleKind::ChannelSwitchRefused) == 0u);
+        CHECK_FALSE(Bk::node(rig.engine(), id).switch_outstanding);
+    }
+}
+
+TEST_CASE("#1367 CONTROL (protocol-l3 §3.1/§3): an ERROR answer to SELECT_CHANNEL that IS a "
+          "response still refuses the switch at once, with or without bit1 and whatever the "
+          "reserved bits") {
+    // Bit1 is the ENCODER's duty on an ERROR; an ERROR without it is still read, or the module's
+    // stated reason would be lost.
+    for (const uint8_t flags : {omgp::FLAG_response, kFlagsBoth, uint8_t{0xFDu}, uint8_t{0xFFu}}) {
+        CAPTURE(static_cast<unsigned>(flags));
+        Rig rig(kRefusalSettleMs);
+        const uint8_t id = switch_answered_with(
+            rig, {"an ERROR", omgp::OP_ERROR, flags, {omgp::ERR_UNKNOWN_TARGET}});
+        CHECK_FALSE(Bk::node(rig.engine(), id).switch_outstanding);
+        REQUIRE(rig.recorder().count(LifecycleKind::ChannelSwitchRefused) == 1u);
+        const Delivery d = rig.recorder().first(LifecycleKind::ChannelSwitchRefused);
+        CHECK(d.ev.node_id == id);
+        CHECK(d.ev.refused_channel == kWanted);
+        CHECK(d.ev.refused_error == omgp::ERR_UNKNOWN_TARGET);
+    }
+}
+
+TEST_CASE("#1367 CONTROL (protocol-l3 §3.1): an ERROR whose code is unallocated or whose detail is "
+          "over-long leaves the switch to the deadline, and the empty acceptance reports nothing") {
+    uint8_t unallocated = 0;
+    for (unsigned c = 0xFFu; c > 0u && unallocated == 0u; --c) {
+        bool known = false;
+        for (const uint8_t k : omgp::ERROR_CODES) {
+            known = known || k == static_cast<uint8_t>(c);
+        }
+        unallocated = known ? uint8_t{0} : static_cast<uint8_t>(c);
+    }
+    REQUIRE(unallocated != 0u);
+    const SwitchAnswer answers[] = {
+        {"the empty acceptance payload", omgp::OP_SELECT_CHANNEL, omgp::FLAG_response, {}},
+        {"an unallocated code", omgp::OP_ERROR, kFlagsBoth, {unallocated}},
+        {"an over-long detail", omgp::OP_ERROR, kFlagsBoth,
+         std::vector<uint8_t>(omgp::LIMIT_error_detail_max + 2u, omgp::ERR_INTERNAL)},
+    };
+    for (const SwitchAnswer& a : answers) {
+        CAPTURE(a.what);
+        Rig rig(kRefusalSettleMs);
+        const uint8_t id = switch_answered_with(rig, a);
+        CHECK(Bk::node(rig.engine(), id).switch_outstanding);
+        CHECK(rig.recorder().count(LifecycleKind::ChannelSwitchRefused) == 0u);
+    }
 }
