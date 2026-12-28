@@ -1964,6 +1964,13 @@ def test_report_changed_source_that_was_not_compiled_fails_closed(tmp_path):
     assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
 
 
+def test_report_objects_naming_no_mutant_at_all_fail_closed(tmp_path):
+    """A Mull release that stores its mutants another way must not read as "nothing planted"."""
+    root, reports = _two_changed_files(tmp_path, INCLUDE, [])
+    rc, out, _ = _report(tmp_path, root, reports, *_object(tmp_path, root, "l3/x.cpp"))
+    assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
+
+
 def test_mutate_hands_the_instrumented_objects_to_the_reporter():
     """Both calls: the early-stop probe and the verdict."""
     assert MUTATE.read_text().count('--objects "$BUILD"') == 2
