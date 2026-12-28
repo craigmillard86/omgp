@@ -10697,3 +10697,63 @@ answered them in session on 2026-12-28, each as recommended.
 **Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent). **Amends:** `spec.md`
 FR-020. **Supersedes:** the PENDING status of questions 1 to 3 in the 2026-12-27 entry named above.
 **Related:** #1511, #693, FR-020, R-07.
+
+---
+
+## 2026-12-28 — #1521: a module's run of answers that no answer can be read from, as built
+
+**Context.** The 2026-12-26 "#1240: a node that answers nothing but undecodable frames is bounded ..."
+entry says under "Not covered" that a *module* which sends nothing else behind a healthy bridge is
+still unbounded. This entry records how that was closed. It makes no ruling.
+
+**The rulings applied.** Item 1 of the 2026-12-27 "Maintainer rulings on five design choices" entry:
+
+> a module's completed run of undecodable answers is one failed transaction of that module's own. It
+> is scored as an exhausted `ERR_BUSY` budget is (`ModuleEvidence::Unreachable`) [...] It is never
+> charged to the backplane. Accepted cost: a noisy connection could get a good module reported as
+> failing.
+
+And the 2026-12-27 "#1367: what bounds a node that sends only messages that are not answers" entry,
+whose ruling says: "A module's completed run, of either class, is #1521's." The maintainer repeated on
+#1521 that the rule should cover both verdicts.
+
+**What was built.** One condition in `CoreEngine::complete_request()`: for a discovered module, the
+answer that completes a run (`UndecodableRun` or `NotAnAnswerRun`) is `ModuleEvidence::Unreachable`.
+Everything else was there already: the count (#1240, #1367), the thresholds and the dwell (R-03). No
+field, constant or event was added.
+
+**What restarts the run**, since the rulings leave it to trunk §7 and to item 2 of the 2026-12-22
+"Maintainer rulings on the f3-core backlog" entry:
+
+- Proof of life (that item's allowlist, or any answer that is not an `ERROR`) restarts the run and
+  clears the module's failures.
+- A neutral readable answer restarts the run and leaves the failures and SUSPECT as they were.
+- A timeout or a CRC failure does neither. It is attributed by the bridged-silence rule (item 3 of the
+  same 2026-12-22 entry), so the two charges are for different transactions.
+
+**One of #1521's criteria is not met as written.** It says that a neutral readable answer leaves the
+busy count, the interval and the exhausted flag unchanged, and names `ERR_INTERNAL`. Under the
+2026-12-21 ruling on #157 any valid answer other than `ERR_BUSY` resets all of them, and an `ERR_BUSY`
+adds to the count. That ruling is older, is out of #1521's scope, and was left alone. What holds, and
+is tested, is that the *unreadable* answers leave all of them unchanged.
+
+**Not covered.** An unreadable bridged answer for an id with no record of its own is still credited to
+the backplane as an answer (`BusyVerdict::Untracked`; reading 6 of the #1367 entry calls it the
+weakness "#1521 records"). #1521's text does not cover it: with no record there is no module to charge.
+No current call site can produce it, which is a control on the contents of `core/` and not a guarantee.
+
+**Claim labels (CLAUDE.md rule 11).** Healthy after the 8th and SUSPECT on the 9th, one failure per
+completed run, OFFLINE at the dwell and not one microsecond earlier, both classes and their
+alternation, what restarts the run, the backplane neither charged nor credited, and the unchanged
+cascade are each **demonstrated by** a `#1521` case in `tests/unit/test_core_evidence.cpp`; one drives
+the real scheduler and `link::Master`. That one unreadable answer is counted for one party only is **by
+construction**: `account_busy()` advances the run of the id the request named and no other. That no
+file under `link/` changed is **by construction** of the diff. The rig-level outcome in
+`tests/scenarios/f01h-module-undecodable-forever.yaml` is **not demonstrated**: that file is lint-only
+until F4's runner exists.
+
+**Ruling:** human, 2026-12-27, in the two entries named above. **Amends:** none by itself; the
+`research.md` R-03 and `data-model.md` §3 amendments ride with this entry's PR. **Supersedes:** the
+"Not covered" paragraph of the #1240 entry as far as it says such a module is still unbounded, and
+"Not built yet" in item 1 of the "five design choices" entry. **Related:** #1521, #1240, #1367, #1074,
+#1350, #157, #1534, `docs/trunk-link-layer.md` §5, §7 and §8, `docs/protocol-l3.md` §3.1, spec FR-022.

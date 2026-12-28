@@ -1,0 +1,56 @@
+# Scenario: a healthy backplane garbles every answer it bridges for one of its modules, for ever
+# (#1521; maintainer ruling 2026-12-27, docs/OPEN-QUESTIONS.md "Maintainer rulings on five design
+# choices", item 1; trunk §7 "Undecodable answers").
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f01b-busy-forever.yaml and
+# f01f-undecodable-forever.yaml say of themselves: tests/scenarios/ has no runner on main —
+# pipeline.sh's stage_scenarios falls back to tools/scenario_lint.py until F4 delivers
+# build/native/scenario_runner — so this file is checked for SHAPE only. The same outcomes are pinned
+# today by the "#1521" cases in tests/unit/test_core_evidence.cpp, the last of which drives this very
+# rig through the real scheduler and link::Master. The `override:` keys name virtual-backplane
+# behaviours F4 does not have yet.
+#
+# Verifies (once the runner exists): bp1 answers its own polls normally, and answers everything for
+# slot 1 with a frame L2 accepts from which no L3 message can be read (an OP_ERROR with no error
+# body). link_trunk.suspect_after_failures (3) such answers in a row are ONE failed transaction of
+# the MODULE's own, so the module is SUSPECT on its 9th and OFFLINE offline_after_suspect_ms (1 s)
+# later, and bp1 stays ENROLLED: nothing is charged to it. Before #1521 nothing was charged to anyone
+# and the module was reported healthy for ever. bp2's module is unaffected.
+#
+# `event_pending: 1` is what keeps the host addressing the slot at all (spec FR-015), as
+# f3-bridged-error-not-alive.yaml explains.
+name: f01h-module-undecodable-forever
+requirement: "#1521 (maintainer ruling 2026-12-27 item 1; trunk §7 Undecodable answers; research.md R-03; spec-003 FR-022)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 1
+      module: virtual-modules/dual-drive.json
+    - backplane: bp2
+      slot: 1
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 2000                                  # enrolment + discovery settle
+  - expect: {node: bp1/slot1, state: READY}
+  - expect: {node: bp2/slot1, state: READY}
+  - override: {source: bp1/slot1, answer: undecodable, event_pending: 1} # every answer, for ever
+  - advance_ms: 200                                   # > 9 module-addressed transactions
+  - expect: {node: bp1/slot1, state: SUSPECT}
+  - expect_event_count: {source: bp1/slot1, type: NODE_SUSPECT, count: 1}
+  - expect_event_count: {source: bp1/slot1, type: NODE_BUSY_BACKOFF, count: 0}
+  - expect: {node: bp1, state: ENROLLED}
+  - advance_ms: 1200                                  # past offline_after_suspect_ms
+  - expect: {node: bp1/slot1, state: OFFLINE}
+  - expect_event_count: {source: bp1/slot1, type: NODE_OFFLINE, count: 1}
+  - expect: {node: bp1, state: ENROLLED}
+  - expect: {node: bp2/slot1, state: READY}

@@ -178,6 +178,19 @@ until a ruling lists it. `ERR_BUSY` stays neutral and `ERR_UNKNOWN_TARGET` keeps
 reading, both unchanged. A neutral answer neither advances nor clears the module's trunk §7 run.
 Pinned by `tests/unit/test_core_evidence.cpp` (its own binary; the file header says why).
 
+**A module's run of answers that no answer can be read from** *(Amended 2026-12-28, #1521:
+maintainer rulings 2026-12-27, `docs/OPEN-QUESTIONS.md` "Maintainer rulings on five design choices",
+item 1, and the #1367 entry)*: "failed or absent" above includes such a run. The run is the one trunk
+§7 "Undecodable answers" defines, counted per node id (data-model.md §3): `TRUNK_suspect_after_failures`
+undecodable answers, or messages protocol-l3 §3.1 does not allow to be read as an answer, in a row and
+in any mix. A completed run is **one** failed transaction of the **module's** own, as an exhausted
+`ERR_BUSY` budget is, and is never charged to the backplane. So a module that sends nothing else is
+`NodeSuspect` on its 9th such message and `NodeOffline` `TRUNK_offline_after_suspect_ms` later. An
+unfinished run is no evidence. Any readable answer, a neutral one included, restarts **this** run; only
+proof of life also clears the failures already counted. A timeout or a CRC failure does not restart it,
+and is attributed as before. Accepted cost: the host cannot tell a garbling module from a garbling connection, so a good
+module can be reported as failing. Pinned by the `#1521` cases in `tests/unit/test_core_evidence.cpp`.
+
 **Alternatives considered**: (a) give `core/` its own address-keyed health table but reuse
 `HealthTracker`'s exact state machine as a library over the module ID space too — rejected:
 `HealthTracker` is hard-sized to `kAddrCount` (16) and is L2's own type, tied to `next_probe()`
