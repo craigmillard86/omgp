@@ -95,7 +95,7 @@ class CoreEngine {
     uint32_t discarded_responses_unattributed() const;
 
     // protocol-l3 §3 addressee rule (Amended 2026-12-22, #1356): answers to a GET_PARAM,
-    // SET_PARAM, IDENTIFY or BP_SLOT_MAP refused because their node_id (the response's source) is
+    // SET_PARAM, IDENTIFY, BP_SLOT_MAP or GET_EVENT (#1530) refused because their node_id (the response's source) is
     // not the node the request was addressed to, keyed by the answering src as above. Applied
     // after the receiver rule, so no answer is in both counters. A refused answer is a failed
     // transaction for the health tracker, and nothing in it is read.

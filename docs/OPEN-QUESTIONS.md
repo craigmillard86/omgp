@@ -11050,3 +11050,23 @@ slots ...`. **Supersedes:** none. **Related:** #1551, #110 F12, #154.
 what choice 4 leaves: three slots that report occupied and never answer IDENTIFY can still have a
 backplane that answers its own polls reported SUSPECT.
 **Amends:** the pending status of that entry. **Supersedes:** none. **Related:** #1351, #1561.
+
+---
+
+## 2026-12-28 — #1530: a GET_EVENT answer is accepted only from the module that was asked
+
+A backplane could answer one module's `GET_EVENT` under another slot's `node_id`, or under its own. The
+receiver rule (#158) accepts both ids. The event was then delivered as the asked module's, and a
+`CHANNEL_SETTLED` could complete a switch that module had not finished.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): refuse such an answer, as
+#1356 does for the other four kinds. It is a failed transaction of the backplane's, is counted in
+`misaddressed_answers()`, and nothing in it is read.
+
+**Cost, told to the maintainer:** a refused event is lost, because reading an event removes it from the
+module (protocol-l3 §3.1).
+
+**Amends:** item 13 of the 2026-12-22 "Maintainer rulings on the f3-core backlog" entry, which named
+GET/SET, `IDENTIFY` and `BP_SLOT_MAP`. `GET_STATUS`, `READ_DESC` and `SELECT_CHANNEL` stay unchecked.
+**Demonstrated by** `#1530: a GET_EVENT answer under another id than the module asked is refused ...`.
+**Supersedes:** none. **Related:** #1356, #1534, #158.

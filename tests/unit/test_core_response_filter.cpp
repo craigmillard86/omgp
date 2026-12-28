@@ -95,6 +95,23 @@ struct CoreEngineTestSeam {
         engine.tx_node_ = node;
         return engine.screen_addressee(static_cast<CoreEngine::TxKind>(kind), f);
     }
+    // #1530: one GET_EVENT to (addr, node) concluded with `msg` as its answer, the way
+    // link::Master's terminal event concludes it.
+    static void answer_get_event(CoreEngine& engine, uint8_t addr, uint8_t node,
+                                 const std::vector<uint8_t>& msg) {
+        engine.tx_kind_ = CoreEngine::TxKind::EventDrain;
+        engine.tx_addr_ = addr;
+        engine.tx_node_ = node;
+        engine.note_request_signature(OP_GET_EVENT, nullptr, 0);
+        omgp::link::MasterEvent ev{};
+        ev.kind = omgp::link::MasterEvent::Answered;
+        ev.response.src = addr;
+        ev.response.dst = omgp::ADDR_host;
+        ev.response.response = true;
+        ev.response.payload = msg.data();
+        ev.response.len = static_cast<uint8_t>(msg.size());
+        engine.complete_request(ev, engine.tx_issued_us_);
+    }
 };
 } // namespace omgp::core
 
@@ -263,10 +280,10 @@ class Rig {
 
     // A backplane with `occupied` as its slot bitmap over one slot, answering IDENTIFY and
     // READ_DESC for whatever that bitmap says is there.
-    void install_live(uint8_t addr, uint32_t occupied) {
+    void install_live(uint8_t addr, uint32_t occupied, uint8_t slots = 1) {
         std::vector<L3Step>& steps = scripts_[addr];
         steps.clear();
-        steps.push_back(L3Step::of(SlotMapStep{1, occupied, 0x01u}));
+        steps.push_back(L3Step::of(SlotMapStep{slots, occupied, occupied}));
         steps.push_back(L3Step::of(StatusStep{ready_status()}));
         steps.push_back(L3Step::of(IdentifyStep{identify_for(descriptor_)}));
         steps.push_back(L3Step::of(DescChunkStep{descriptor_.bytes.data(),
@@ -937,8 +954,8 @@ TEST_CASE("#1356: an answer #158 discards is counted by #158 alone") {
 }
 
 TEST_CASE(
-    "#1356: the check is an equality with the addressee for GET/SET, IDENTIFY and BP_SLOT_MAP, "
-    "over every node_id, and judges no other transaction kind") {
+    "#1356/#1530: the check is an equality with the addressee for GET/SET, IDENTIFY, BP_SLOT_MAP "
+    "and GET_EVENT, over every node_id, and judges no other transaction kind") {
     Rig rig;
     CoreEngine& engine = rig.engine();
     constexpr uint8_t kAsked = 0x11;
@@ -952,7 +969,7 @@ TEST_CASE(
     msg[4] = GENERATE(uint8_t{0}, uint8_t{0xFF});
     uint32_t refused = 0;
     for (int kind = 1; kind <= 9; ++kind) {
-        const bool policed = kind == 2 || kind == 4 || kind == 7 || kind == 8;
+        const bool policed = kind == 2 || kind == 4 || kind == 6 || kind == 7 || kind == 8;
         for (unsigned id = 0; id <= 0xFFu; ++id) {
             INFO("kind " << kind << " node_id " << id);
             msg[1] = static_cast<uint8_t>(id);
@@ -963,6 +980,54 @@ TEST_CASE(
     }
     CHECK(engine.misaddressed_answers(kBp1) == refused);
     CHECK(total_misaddressed(engine) == refused);
+}
+
+TEST_CASE(
+    "#1530: a GET_EVENT answer under another id than the module asked is refused — no event is "
+    "delivered as that module's and its channel switch is not completed") {
+    // Two modules behind one backplane, so #158 accepts either id, and the backplane's own.
+    Rig rig;
+    rig.install_live(kBp1, 0x03u, 2);
+    rig.run_until([&] { return rig.discovered_ids().size() == 2u; }, 200u);
+    const uint8_t asked = rig.discovered_ids()[0];
+    const uint8_t sibling = rig.discovered_ids()[1];
+    constexpr uint8_t kChannel = 1;
+    constexpr uint8_t kSeq = 0x5A;
+    omgp::core::NodeRecord& node = Bk::node(rig.engine(), asked);
+    auto answer = [&](uint8_t from, uint8_t event_type) {
+        node.switch_outstanding = true;
+        node.switch_issued = true;
+        node.switch_channel = kChannel;
+        node.switch_seq = kSeq;
+        node.event_drain_pending = true;
+        rig.recorder().clear();
+        Bk::answer_get_event(
+            rig.engine(), kBp1, asked,
+            {omgp::OP_GET_EVENT, from, 0, omgp::FLAG_response, 4, event_type, 0, kChannel, kSeq});
+        rig.engine().drain_callbacks();
+    };
+    uint32_t refused = 0;
+    for (const uint8_t from : {sibling, kBp1}) {
+        for (const uint8_t type : {omgp::EVT_CHANNEL_SETTLED, omgp::EVT_USER_DEFINED_MIN}) {
+            INFO("from " << static_cast<unsigned>(from) << " event "
+                         << static_cast<unsigned>(type));
+            answer(from, type);
+            CHECK(rig.recorder().count(LifecycleKind::ChannelSettled) == 0u);
+            CHECK(rig.recorder().count(LifecycleKind::ModuleEvent) == 0u);
+            CHECK(node.switch_outstanding);
+            CHECK_FALSE(node.event_drain_pending); // the next poll may ask again (FR-015)
+            CHECK(rig.engine().misaddressed_answers(kBp1) == ++refused);
+        }
+    }
+    CHECK(total_discards(rig.engine()) == 0u);
+
+    // CONTROL: the same bytes from the module that was asked.
+    answer(asked, omgp::EVT_CHANNEL_SETTLED);
+    CHECK(rig.recorder().count_for(LifecycleKind::ChannelSettled, asked) == 1u);
+    CHECK_FALSE(node.switch_outstanding);
+    answer(asked, omgp::EVT_USER_DEFINED_MIN);
+    CHECK(rig.recorder().count_for(LifecycleKind::ModuleEvent, asked) == 1u);
+    CHECK(rig.engine().misaddressed_answers(kBp1) == refused);
 }
 
 TEST_CASE("#1356: an answer too short to hold a header names no node and is left to the decoders") {
