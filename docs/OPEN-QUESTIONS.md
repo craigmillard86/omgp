@@ -10757,3 +10757,18 @@ until F4's runner exists.
 "Not covered" paragraph of the #1240 entry as far as it says such a module is still unbounded, and
 "Not built yet" in item 1 of the "five design choices" entry. **Related:** #1521, #1240, #1367, #1074,
 #1350, #157, #1534, `docs/trunk-link-layer.md` §5, §7 and §8, `docs/protocol-l3.md` §3.1, spec FR-022.
+
+## 2026-12-28 — the "not yet implemented" notes of trunk §6 and THREAT-MODEL §6 are brought up to date
+
+**Context:** the 2026-12-23 entry "#1127: the round-robin regime has landed, so two implementation-status
+notes now read backwards" proposed both edits. Since then #157, #158, #160 and #161 have turned out to be
+in the same position: the threat model listed them as document text, and `core/` implements them. The
+2026-12-28 converge audit (#1551, finding A) found this.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): correct the notes. Only the
+statements of what is built change, and no rule, bound or accepted risk. The trunk §6 sentence is a
+shortened form of the one proposed on 2026-12-23. **Still open:** the wording of the staleness bound
+itself (the 2026-12-23 and 2026-12-26 entries on #1127), which the new sentence points to.
+
+**Amends:** `docs/trunk-link-layer.md` §6 (last sentence), `docs/THREAT-MODEL.md` §6. **Supersedes:** the
+pending status of the entry named above. **Related:** #1551, #1127, #157, #158, #160, #161.

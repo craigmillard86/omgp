@@ -103,13 +103,11 @@ Spec §21's start-up sequence verifies heater current and B+ current, and Spec �
 
 ## 6. Controls cited here that are not yet implemented
 
-A control this document cites is a statement in an authoritative document. Whether code enforces it is a separate fact, and at the time of writing several are document text only (a fact about the repository's current contents, not a property):
+A control this document cites is a statement in an authoritative document. Whether code enforces it is a separate fact, and at the time of writing one group is document text only (a fact about the repository's current contents, not a property):
 
-- the F5 receiver rule (§4.1) — host story #158;
-- the round-robin status-poll regime of trunk §6 (§4.4) — #1127;
-- the `ERR_BUSY` budget of trunk §7 — host story #157;
-- the descriptor referential-integrity pass and read budget of Protocol Draft §4 — host stories #160 and #161;
 - every backplane-side rule (slot recovery, per-slot IRQ#, babble containment, the eFuse): no backplane firmware or hardware exists yet.
+
+Four host-side controls that this section used to list are now code in host-core (as of 2026-12-28): the F5 receiver rule (§4.1, #158), the round-robin status-poll regime of trunk §6 (§4.4, #1127), the `ERR_BUSY` budget of trunk §7 (#157), and the descriptor referential-integrity pass and read budget of Protocol Draft §4 (#160, #161).
 
 ## 7. What this document is not
 
