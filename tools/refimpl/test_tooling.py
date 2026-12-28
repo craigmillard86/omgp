@@ -1230,6 +1230,33 @@ def test_mutate_a_gating_run_executes_every_shard_before_it_can_pass(tmp_path):
     assert rc == 1 and "mutation: FAIL" in out, (rc, out)
 
 
+# The first binary reports a killed header mutant alone; every later one reaches the changed .cpp.
+_MULL_SHIM_HEADER_FIRST = r"""#!/usr/bin/env bash
+while [ $# -gt 0 ]; do case "$1" in --report-name) name="$2" ;; --report-dir) dir="$2" ;; esac; shift; done
+root=$(cd ../.. && pwd -P)
+file=link/zz_probe.cpp; [ -n "$(ls "$dir")" ] || file=link/crc16.hpp
+printf '{"files": {"%s/%s": {"mutants": [{"id": "m", "mutatorName": "cxx_ge_to_gt", "status": "Killed", "location": {"start": {"line": 2, "column": 9}, "end": {"line": 2, "column": 10}}}]}}}' \
+  "$root" "$file" > "$dir/$name.json"
+echo "Surviving mutants: 0"
+exit 1
+"""
+
+
+def test_mutate_does_not_stop_before_the_changed_source_ran_a_mutant(tmp_path):
+    """#1536, end to end: the early stop waits for the binary that reaches the changed source."""
+    clone = shared_clone(tmp_path, "link/zz_probe.cpp", ZZ_PROBE_SRC)
+    _commit(clone, "link/zz_probe.cpp", ZZ_PROBE_SRC.replace("a >= 4", "a >= 5"))
+    header = (clone / "link" / "crc16.hpp").read_text()
+    _commit(clone, "link/crc16.hpp", header.replace("\n", "\n#define ZZ_PROBE 1\n", 1))
+    env = _mull_shim_env(tmp_path, _MULL_SHIM_HEADER_FIRST)
+    rc, out, _ = run(clone / "tools" / "mutate.sh", "--diff", "HEAD~2", "--require",
+                     env_overrides=env, timeout=300)
+    assert rc == 0, out
+    ran = [l for l in out.splitlines() if re.match(r"mutation: test_link_\w+: Surviving", l)]
+    assert len(ran) == 2, out
+    assert "gate already satisfied by" in out, out
+
+
 def _budget_run(tmp_path, statuses, **env_extra):
     """An attestation of link/ and l3/ whose time runs out inside the first binary."""
     clone = shared_clone(tmp_path, "tests/unit/test_link_master.cpp", TEST_EDIT)
@@ -1844,6 +1871,54 @@ def test_mutate_ranges_does_not_read_an_added_line_as_a_file_header(tmp_path):
     assert r.returncode == 1, out
     assert "UNLABELLED survivor: l3/x.cpp:6" in out, out
     assert "survived=1" in out, out
+
+
+def _two_changed_files(tmp_path, cpp_lines, cpp_mutants):
+    """A header whose one mutant is killed and a changed .cpp beside it, in one report (#1536)."""
+    root, reports = _setup(tmp_path, cpp_lines, cpp_mutants,
+                           {"l3/x.hpp": [[1, 1]], "l3/x.cpp": [[1, len(cpp_lines)]]})
+    (root / "l3" / "x.hpp").write_text("inline int g(int a) { return a >= 4; }\n")
+    (reports / "test_types.json").write_text(json.dumps(
+        {"files": {str(root / "l3" / "x.hpp"): {"mutants": [_mutant(1, 32, "cxx_ge_to_gt", "Killed")]}}}))
+    return root, reports
+
+
+CPP = ["int f(int a) {", "    return a >= 4;", "}"]
+
+
+@pytest.mark.parametrize("mutants", [[], [_mutant(2, 14, "cxx_ge_to_gt", "NoCoverage")]],
+                         ids=["absent", "never-run"])
+def test_report_diff_mode_fails_by_name_when_a_changed_source_ran_no_mutant(tmp_path, mutants):
+    """#1536: PR #1527's run stopped after test_core_types, which links no engine code, with 14
+    header mutants killed and none of the changed core_engine.cpp's in any report."""
+    root, reports = _two_changed_files(tmp_path, CPP, mutants)
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main")
+    assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
+    assert "l3/x.hpp" not in out, out
+
+
+def test_report_diff_mode_passes_when_the_changed_source_ran_a_mutant(tmp_path):
+    root, reports = _two_changed_files(tmp_path, CPP, [_mutant(2, 14, "cxx_ge_to_gt", "Killed")])
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main")
+    assert rc == 0, out
+
+
+@pytest.mark.parametrize("lines", [["// only a comment"],
+                                   ["// mutation-exempt(no-body): a table of constants", "int t[2] = {1, 2};"]],
+                         ids=["comment-only", "exempt"])
+def test_report_changed_source_that_can_carry_no_mutant_is_let_through(tmp_path, lines):
+    root, reports = _two_changed_files(tmp_path, lines, [])
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main")
+    assert rc == 0, out
+
+
+def test_report_changed_header_with_no_mutant_is_not_a_blind_spot(tmp_path):
+    """The rule is for sources only: a header that gains a declaration has nothing to mutate."""
+    root, reports = _setup(tmp_path, CPP, [_mutant(2, 14, "cxx_ge_to_gt", "Killed")],
+                           {"l3/x.hpp": [[1, 1]], "l3/x.cpp": [[1, 3]]})
+    (root / "l3" / "x.hpp").write_text("int f(int a);\n")
+    rc, out, _ = _report(tmp_path, root, reports, "--ref", "origin/main")
+    assert rc == 0, out
 
 
 def test_report_diff_mode_fails_when_a_changed_dir_has_no_executed_mutants(tmp_path):
