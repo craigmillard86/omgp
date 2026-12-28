@@ -468,8 +468,9 @@ IDENTIFY scan) came after the parameter ring, so a newly occupied slot waited fo
 **measured**, 65 superframes to `Discovered` behind a full ring, against 1 with none queued. While
 both have something to send they now take turns at the first demand slot the descriptor chunks leave,
 one superframe each, and the one that leads stays first for the rest of that superframe. A turn counts
-only once an item is issued, so one the budget refused is still owed; a side with nothing to send
-gives its turn to the other. With events pending the pair divides the FR-020 floor's share, so each
+only once an item is issued, so one the budget refused is still owed; a side with nothing to send, or
+(amended 2026-12-28) with nothing that fits in what is left of the budget, gives the slot to the
+other. With events pending the pair divides the FR-020 floor's share, so each
 leads every fourth superframe. The channel-switch ring, the floor, the event ring and the
 descriptor-chunk ring keep the order above. The fallback pass and the turn for an unreachable module
 (#1352) use the same order between the two.
