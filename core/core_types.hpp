@@ -573,6 +573,15 @@ struct BackplaneRecord {
 // rather than cached — graceful degradation, not a crash.
 struct DescriptorCacheEntry {
     bool in_use = false;
+    // The node id of the ONE module whose READ_DESC answers fill this entry; 0, which is no
+    // module's id (trunk §5), for none. Maintainer ruling 2026-12-26 (docs/OPEN-QUESTIONS.md
+    // "Maintainer rulings on eight open design choices", item 2; #1362): one module fills an entry
+    // at a time, and every other node whose key matches waits and contributes no chunk. Set where
+    // the entry is claimed for a read (CoreEngine::on_identify()), cleared when that read completes
+    // or the entry is freed.
+    // A RECORD of who claimed, not a comparison: the key is the module's own claim (docs/
+    // THREAT-MODEL.md §3), so any number of nodes can match it, and one node id matches this.
+    uint8_t filler_node = 0;
     uint16_t model_vendor = 0, model_hw_rev = 0, model_fw_rev = 0, desc_crc = 0;
     // The other two thirds of the lookup key T021 can actually form from an IdentifyResp
     // (see NodeRecord's note above): §5's own key is the MODEL_ID triple plus the CRC, and
@@ -580,7 +589,7 @@ struct DescriptorCacheEntry {
     uint8_t module_type = 0;
     // false while this entry is being FILLED by a chunked READ_DESC (R-09): claimed, keyed,
     // `len` set from IdentifyResp::desc_len, `received` climbing towards it. A lookup only ever
-    // hits a complete entry; an incomplete one is the leader's reassembly buffer, which is why
+    // hits a complete entry; an incomplete one is filler_node's reassembly buffer, which is why
     // core/ needs no separate per-node staging area (128 x LIMIT_max_descriptor_bytes of it).
     bool complete = false;
     uint16_t received = 0;                      // bytes reassembled so far; <= len

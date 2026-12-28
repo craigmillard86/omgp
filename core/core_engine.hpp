@@ -480,9 +480,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Counts a superframe towards the next turn. A saturating count of its own, not a difference
     // of superframe_ values, so a wrap of that counter cannot reach it (by construction).
     void tick_unreachable_turn();
-    // Resumes `node`'s read at the bytes its cache entry already holds. Shared by issue_demand()'s
-    // two resumption passes — the recovery sweep and the stalled-node retry — so that a node
-    // resumed by either is resumed identically; the passes differ only in WHICH nodes they offer.
+    // Resumes `node`'s read at the bytes its cache entry already holds, if it is the entry's
+    // filler; a node that waits on another's read issues nothing here (#1362). Shared by
+    // issue_demand()'s two resumption passes — the recovery sweep and the stalled-node retry — so
+    // that a node resumed by either is resumed identically; the passes differ only in WHICH nodes
+    // they offer.
     Resume resume_desc_read(uint8_t node_id, NodeRecord& node, uint64_t now_us);
     // issue_discovery()'s two discovery passes, which ALTERNATE because each can have work for ever
     // and so would starve the other if either were permanently first (see issue_discovery()). Same
@@ -495,8 +497,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // protocol-l3 §4 (#161): true, having moved the node to DescriptorUnreadable and reported it,
     // when its READ_DESC budget for this attach is spent; false (no change) otherwise.
     bool desc_budget_spent(uint8_t node_id, NodeRecord& node);
-    // Enters DescriptorUnreadable and reports `why` once. Frees an incomplete cache entry this
-    // node keyed, as every other abandoned read does.
+    // Enters DescriptorUnreadable and reports `why` once. Frees the entry this node is filling, if
+    // any, as every other abandoned read does.
     void enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, LifecycleKind why);
     // protocol-l3 §4 "Host admission rules": `entry` holds every byte its node advertised, so the
     // read is over. Runs l3::validate_descriptor and then the #160 referential pass over it, and
@@ -505,9 +507,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // paths (on_desc_chunk()'s last chunk, on_identify()'s desc_len == 0 arm) call this.
     void finish_descriptor(DescriptorCacheEntry& entry);
     // protocol-l3 §4 "Referential integrity" (#160): the just-completed `entry` failed the
-    // integrity pass with `verdict`. Every node reading it enters DescriptorRejected and is
-    // reported once; the entry is freed, never cached. `detail` is the validator's report on the
-    // FailsValidation arm and a default-constructed one ("no detail") on every other (#1331).
+    // integrity pass with `verdict`. The module that filled it, and no other (#1362), enters
+    // DescriptorRejected and is reported once; the entry is freed, never cached, and a node that
+    // was waiting on it reads for itself. `detail` is the validator's report on the FailsValidation
+    // arm and a default-constructed one ("no detail") on every other (#1331).
     void reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
                            const l3::DescriptorReport& detail);
     // Records the outstanding request's identity for the ERR_BUSY budget (#157), and its opcode for
@@ -867,6 +870,18 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // claim's bookkeeping lives, so both of claim_descriptor()'s passes key an entry identically.
     DescriptorCacheEntry* key_descriptor(DescriptorCacheEntry& entry, uint8_t module_type,
                                          uint16_t desc_len, uint16_t crc);
+    // Frees an entry whose read did not end in an admitted descriptor. Every such path comes
+    // through here; what becomes of the filler is the caller's business. A node waiting on it finds
+    // no entry for its key and starts again from IDENTIFY (resume_desc_read()).
+    void discard_descriptor(DescriptorCacheEntry& entry);
+    // Discards the entry `node_id` is filling, if it is filling one.
+    void abandon_fill(uint8_t node_id);
+    // True when `entry`'s filler may be sent nothing however long a waiter waits, so that
+    // protocol-l3 §4's budget does not bound the wait: its backplane is SUSPECT or OFFLINE (#1352
+    // holds its demand). Also true of an entry with no filler, which this engine does not leave
+    // behind (every path that ends a fill completes the entry or discards it; a control on the
+    // current contents of core/, not a guarantee), so that no waiter would wait on one for ever.
+    bool filler_unreachable(const DescriptorCacheEntry& entry) const;
     // Attaches `entry` to every node still waiting on it, each reaching Discovered and
     // enqueueing its own NodeDiscovered / NodeRediscovered (spec FR-017, data-model.md §7).
     void attach_descriptor(DescriptorCacheEntry& entry);
