@@ -3823,6 +3823,16 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
         slot_count = static_cast<uint8_t>(LIMIT_bp_slot_map_max_slots);
     }
     bp.slot_count = slot_count;
+    // #1558 (docs/THREAT-MODEL.md §4.2; ruling 2026-12-28, docs/OPEN-QUESTIONS.md): one backplane
+    // holds at most LIMIT_max_slots_per_backplane node ids, so what it claims cannot spend the pool
+    // the others need. This starts at the slots that KEEP theirs in this response, so a slot that
+    // is emptying makes room for one filling whichever of the two comes first.
+    uint32_t ids_held = 0;
+    for (uint8_t slot = 0; slot < slot_count; ++slot) {
+        if (bp.node_id_by_slot[slot] != 0 && slot_bit(resp.occupied, slot)) {
+            ++ids_held;
+        }
+    }
     for (uint8_t slot = 0; slot < slot_count; ++slot) {
         // Ruled 2026-09-22 (docs/OPEN-QUESTIONS.md): `occupied` is absolute state and always
         // re-converges; `changed` is a drain-on-send delta a lost response can silently drop.
@@ -3838,15 +3848,18 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             // R-06: first fit from the one shared pool, in this response's own ascending slot
             // order — the canonical order that makes a scripted rig reproducible (FR-019).
             uint8_t chosen = 0;
-            for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+            const bool may_hold_more = ids_held < LIMIT_max_slots_per_backplane;
+            for (uint8_t id = ADDR_module_min; may_hold_more && id <= ADDR_module_max; ++id) {
                 if (!nodes_[node_index(id)].in_use) {
                     chosen = id;
                     break;
                 }
             }
             if (chosen == 0) {
-                // Never a wraparound onto a live id (R-06). The slot keeps no assignment and is
-                // reconsidered on the next BP_SLOT_MAP, when an id may have been freed.
+                // Never a wraparound onto a live id (R-06), and never more than this backplane's
+                // share (#1558). The slot keeps no assignment and is reconsidered on the next
+                // BP_SLOT_MAP, when an id may have been freed. The application is told the same for
+                // both: this slot has no id.
                 //
                 // Reported EDGE-triggered — once per transition into the shortage for this slot,
                 // not once per sweep that re-observes it (BackplaneRecord::exhaustion_reported).
@@ -3892,6 +3905,7 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             node.discovery = DiscoveryState::Undiscovered;
             take_event_hold(bp, slot, node); // FR-026: the slot's hold, if one is still running
             bp.node_id_by_slot[slot] = chosen;
+            ++ids_held;
         } else if (!occupied && assigned != 0) {
             // spec FR-010: the id goes back to the pool the moment the slot reports empty.
             const size_t idx = node_index(assigned);

@@ -11013,3 +11013,40 @@ order (SUSPECT, then REMOVED) by `#1075/US5 AS4: ...`.
 **Ruling:** pending — human, on 1 to 4. The recommendation is what is built. **Amends:** `research.md` R-03
 and `quickstart.md` §7, as the 2026-12-22 entry names. **Supersedes:** none. **Related:** #1074, #1075,
 #1114, #1240, #1367, #1521.
+
+---
+
+## 2026-12-28 — #1558: one backplane is given at most 16 node ids
+
+**Context:** a backplane reports its own slot occupancy, so it can report modules that are not there
+(`docs/THREAT-MODEL.md` §4.2). host-core gave an id to every slot claimed, up to the 232 the wire format
+carries, from one pool of 112. One faulty or hostile backplane could take them all, and no module on
+another backplane could then be used.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): the host gives node ids to
+at most `limits.max_slots_per_backplane` (16) slots of one backplane. Not taken: a fixed share for each
+backplane (112 ids over 15 backplanes is 7 each, too few for a full 16-slot one), and accepting the risk.
+
+**Built:** the bound counts ids held, not slot numbers. An occupied slot past it is reported as
+`NodeIdPoolExhausted`, once, like a slot the pool had no id for, and gets an id when one of the 16 empties.
+
+**Costs, told to the maintainer:** a future backplane with more than 16 filled slots has the rest unused
+until this is raised, and seven backplanes that each claim 16 still spend the pool.
+
+**Amends:** the 2026-09-22 ruling on item 2 of the `BP_SLOT_MAP` entry, which made 16 guidance only. A
+backplane may still **report** up to 232 slots; the wire format does not change. It is **given ids** for 16.
+Also `research.md` R-06, and `spec.md` FR-009 and `docs/THREAT-MODEL.md` §4.2 and §6 in wording the
+maintainer approved in session on the same day. **Settles** the 2026-09-28 "R-06's shared node-id pool versus F12's adopted
+per-backplane quota" entry: ids stay in one shared pool, with this bound as the quota.
+**Demonstrated by** `#1558: one backplane is given node ids for at most LIMIT_max_slots_per_backplane
+slots ...`. **Supersedes:** none. **Related:** #1551, #110 F12, #154.
+
+---
+
+## 2026-12-28 — #1351: the four choices in "one bridged silence, one party, as built", RATIFIED
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): choices 1 to 4 of the
+2026-12-28 "#1351: one bridged silence, one party, as built" entry are accepted as built. That includes
+what choice 4 leaves: three slots that report occupied and never answer IDENTIFY can still have a
+backplane that answers its own polls reported SUSPECT.
+**Amends:** the pending status of that entry. **Supersedes:** none. **Related:** #1351, #1561.

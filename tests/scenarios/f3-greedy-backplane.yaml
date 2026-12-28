@@ -1,0 +1,30 @@
+# Scenario: one backplane claims every slot the wire format can carry, and another's modules are still
+# discovered (#1558; docs/THREAT-MODEL.md §4.2; maintainer ruling 2026-12-28, docs/OPEN-QUESTIONS.md
+# "#1558: one backplane is given at most 16 node ids"; research.md R-06).
+#
+# NOT EVIDENCE YET: pipeline.sh's stage_scenarios checks this file for SHAPE only until F4 delivers
+# build/native/scenario_runner. What pins the outcome now is `#1558: one backplane is given node ids
+# for at most LIMIT_max_slots_per_backplane slots ...` in tests/unit/test_core_discovery.cpp.
+# (`claim_slots:` names a virtual-backplane behaviour F4 does not have yet.)
+#
+# Verifies (once the runner exists): bp1's false claim leaves ids for bp2. Before the fix it took all
+# 112, because it is reconciled first, and bp2's module got none.
+name: f3-greedy-backplane
+requirement: "#1558 (THREAT-MODEL §4.2; research.md R-06; spec-003 FR-009)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - {backplane: bp2, slot: 0, module: virtual-modules/ts808.json}
+
+script:
+  - claim_slots: {source: bp1, slot_count: 232, occupied: all}
+  - boot: {}
+  - advance_ms: 5000                                  # enrolment + discovery settle
+  - expect: {node: bp2/slot0, state: READY}

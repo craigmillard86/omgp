@@ -876,11 +876,12 @@ constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
 // (CLAUDE.md rule 1), and it is a fraction of LIMIT_max_nodes so it tracks the ring it divides.
 //
 // A sixteenth (8 of 128) rather than the eighth #1348 suggested: R-06's exhaustion notices are not
-// reserved, one sweep can owe LIMIT_bp_slot_map_max_slots less the 112-id pool = 120 of them, and
-// two cases in tests/unit/test_core_discovery.cpp (`R-06: a standing node-id shortage ...` is one)
-// require all 120 to be delivered. 8 is the deepest reserve that leaves room for them. The value
-// was ratified on 2026-12-27; docs/OPEN-QUESTIONS.md 2026-12-26 (#1348) records that, and
-// what no depth can buy: a burst of reserved notices still overflows the ring.
+// reserved, one sweep could owe LIMIT_bp_slot_map_max_slots less the 112-id pool = 120 of them, and
+// 8 is the deepest reserve that left room for them all. Since #1558 (one backplane is given at most
+// 16 ids) one sweep can owe 216, so no reserve leaves room; the ones refused are offered again by
+// the next sweep (BackplaneRecord::exhaustion_reported). The value was ratified on 2026-12-27;
+// docs/OPEN-QUESTIONS.md 2026-12-26 (#1348) records that, and what no depth can buy: a burst of
+// reserved notices still overflows the ring.
 constexpr size_t kLifecycleReserveSlots =
     static_cast<size_t>(LIMIT_max_nodes) / 16u; // literal-ok: a fraction, not a protocol value
 static_assert(kLifecycleReserveSlots > 0,

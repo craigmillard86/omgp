@@ -3410,15 +3410,20 @@ TEST_CASE("FR-026/#1347: the hold is keyed to (backplane, slot) — it is inheri
         slot_map(b, kBp, 1, {0});
         fault_at(b, kBp, 0, kFaultAt);
         slot_map(b, kBp, 1, {});
+        // Every module id there is: full backplanes at the most ids one of them is given (#1558).
+        constexpr uint8_t kSlots = static_cast<uint8_t>(omgp::LIMIT_max_slots_per_backplane);
+        static_assert((kMax - kMin + 1) % kSlots == 0, "whole backplanes spend the pool");
         std::vector<uint8_t> all;
-        for (uint8_t slot = 0; slot < kMax - kMin + 1; ++slot) {
+        for (uint8_t slot = 0; slot < kSlots; ++slot) {
             all.push_back(slot);
         }
-        slot_map(b, kLastBp, kMaxSlots, all); // every module id there is
+        for (uint8_t n = 0; n < (kMax - kMin + 1) / kSlots; ++n) {
+            slot_map(b, static_cast<uint8_t>(kLastBp - n), kSlots, all);
+        }
         slot_map(b, kBp, 1, {0});
         REQUIRE(id_at(b, kBp, 0) == 0u);
         all.pop_back();
-        slot_map(b, kLastBp, kMaxSlots, all);
+        slot_map(b, kLastBp, kSlots, all);
         slot_map(b, kBp, 1, {0});
         CHECK(held(b, kBp, 0));
     }

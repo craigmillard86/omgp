@@ -1308,9 +1308,10 @@ TEST_CASE("rule 7: a slot map over LIMIT_bp_slot_map_max_slots, or with bits set
         const omgp::l3::BpSlotMapResp hostile = raw_slot_map(0xFF, bits, bits, sizeof bits);
         rig.engine().reconcile_slot_map(0x02, hostile, rig.now_us());
         // Address 0x02 is not a backplane this rig has, but it is a legal backplane address, so
-        // the response is reconciled: the first 32 slots the bitmaps DO cover get ids, and the
-        // 223 slots they do not are read as unoccupied rather than overrun.
-        REQUIRE(rig.in_use_ids().size() == before.size() + 32u);
+        // the response is reconciled: of the 32 slots the bitmaps DO cover, as many get ids as one
+        // backplane may have (#1558), and the 223 slots they do not are read as unoccupied rather
+        // than overrun.
+        REQUIRE(rig.in_use_ids().size() == before.size() + omgp::LIMIT_max_slots_per_backplane);
     }
 
     SECTION("bits set at or past slot_count are ignored") {
@@ -1379,13 +1380,15 @@ TEST_CASE("a descriptor read whose reader's slot empties mid-read is taken over 
 TEST_CASE("R-06: the node-id pool is never wrapped onto a live id — exhaustion is reported for "
           "the slot instead [discovery][us1][robustness]") {
     Rig rig;
-    // Four backplanes' worth of 32-slot maps is 128 occupied slots against a pool of
-    // ADDR_module_max - ADDR_module_min + 1 = 112 ids, so the last sixteen find none.
-    uint8_t bits[4];
+    // Eight backplanes of 16 slots, the most one of them is given ids for (#1558), is 128 occupied
+    // slots against a pool of ADDR_module_max - ADDR_module_min + 1 = 112 ids, so the last sixteen
+    // find none.
+    constexpr uint8_t kSlots = static_cast<uint8_t>(omgp::LIMIT_max_slots_per_backplane);
+    uint8_t bits[(kSlots + 7) / 8];
     for (uint8_t& b : bits)
         b = 0xFF;
-    const omgp::l3::BpSlotMapResp full = raw_slot_map(32, bits, bits, sizeof bits);
-    for (uint8_t addr = 0x01; addr <= 0x04; ++addr) {
+    const omgp::l3::BpSlotMapResp full = raw_slot_map(kSlots, bits, bits, sizeof bits);
+    for (uint8_t addr = 0x01; addr <= 0x08; ++addr) {
         rig.engine().reconcile_slot_map(addr, full, 0);
     }
     const size_t pool = static_cast<size_t>(omgp::ADDR_module_max) -
@@ -1397,7 +1400,7 @@ TEST_CASE("R-06: the node-id pool is never wrapped onto a live id — exhaustion
     }
     REQUIRE(rig.recorder().calls == 0u);
     rig.engine().drain_callbacks();
-    REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == 4u * 32u - pool);
+    REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == 8u * kSlots - pool);
 }
 
 // --- AS3, the case the highest-id rig cannot show: the unanswering module holds the LOWEST id ---
@@ -1443,8 +1446,10 @@ TEST_CASE("R-06: a standing node-id shortage is reported once per slot, and the 
     // would fill it with repeats of one unchanged condition and then refuse the NodeRemoved /
     // NodeDiscovered behind them (spec FR-017's presence reporting would stop for good).
     //
-    // Two backplanes at the protocol's own slot cap, reconciled directly (the wire path cannot
-    // carry a 232-slot map — see raw_slot_map's note): 464 occupied slots, a 112-id pool.
+    // Two backplanes with more occupied slots than one of them is given ids for (#1558),
+    // reconciled directly (the wire path cannot carry a 232-slot map — see raw_slot_map's note).
+    // The first is over by exactly what §8a's ring takes of a kind that is not reserved, so one
+    // sweep's notices all fit; the second claims the protocol's own slot cap.
     Rig rig;
     uint8_t all_occupied[(omgp::LIMIT_bp_slot_map_max_slots + 7) / 8];
     for (uint8_t& b : all_occupied)
@@ -1452,29 +1457,31 @@ TEST_CASE("R-06: a standing node-id shortage is reported once per slot, and the 
     const omgp::l3::BpSlotMapResp full =
         raw_slot_map(static_cast<uint8_t>(omgp::LIMIT_bp_slot_map_max_slots), all_occupied,
                      all_occupied, static_cast<uint8_t>(sizeof all_occupied));
-    const size_t pool = static_cast<size_t>(omgp::ADDR_module_max) -
-                        static_cast<size_t>(omgp::ADDR_module_min) + 1u;
-    const size_t unassignable = omgp::LIMIT_bp_slot_map_max_slots - pool;
+    const size_t cap = omgp::LIMIT_max_slots_per_backplane;
+    const size_t unassignable = omgp::LIMIT_max_nodes - omgp::core::kLifecycleReserveSlots;
+    const uint8_t first_slots = static_cast<uint8_t>(cap + unassignable);
+    const omgp::l3::BpSlotMapResp first_map = raw_slot_map(
+        first_slots, all_occupied, all_occupied, static_cast<uint8_t>(sizeof all_occupied));
 
-    // Sweep 1: the pool is spent on the first `pool` slots; every slot after that transitions
-    // into the shortage, and each is reported exactly once.
-    rig.engine().reconcile_slot_map(0x01, full, 0);
+    // Sweep 1: ids go to the first `cap` slots; every slot after that transitions into the
+    // shortage, and each is reported exactly once.
+    rig.engine().reconcile_slot_map(0x01, first_map, 0);
     rig.engine().drain_callbacks();
-    REQUIRE(rig.in_use_ids().size() == pool);
+    REQUIRE(rig.in_use_ids().size() == cap);
     REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == unassignable);
     REQUIRE(rig.engine().dropped_deliveries() == 0u);
 
     // Sweeps 2 and 3: the SAME occupancy, nothing changed. Not one further notice — and with the
     // ring no longer re-flooded, nothing is dropped.
     for (uint64_t now = 1; now <= 2; ++now) {
-        rig.engine().reconcile_slot_map(0x01, full, now);
+        rig.engine().reconcile_slot_map(0x01, first_map, now);
     }
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == unassignable);
     REQUIRE(rig.engine().dropped_deliveries() == 0u);
 
-    // A second over-full backplane: 232 more slots, all unassignable, each its own first
-    // transition. 232 is MORE than §8a's ring holds (LIMIT_max_nodes == 128), so this one sweep
+    // A second over-full backplane: 232 more slots, 216 of them unassignable, each its own first
+    // transition. 216 is MORE than §8a's ring holds (LIMIT_max_nodes == 128), so this one sweep
     // cannot deliver them all — the drop-newest ring refuses the tail of them.
     //
     // What must NOT happen then: a slot whose notice the ring REFUSED counting as reported. The
@@ -1486,11 +1493,11 @@ TEST_CASE("R-06: a standing node-id shortage is reported once per slot, and the 
     rig.engine().drain_callbacks();
     const size_t reported_after_second = rig.recorder().count(LifecycleKind::NodeIdPoolExhausted);
     REQUIRE(reported_after_second > unassignable);
-    REQUIRE(reported_after_second < unassignable + omgp::LIMIT_bp_slot_map_max_slots);
+    REQUIRE(reported_after_second < unassignable + omgp::LIMIT_bp_slot_map_max_slots - cap);
     REQUIRE(rig.engine().dropped_deliveries() > 0u); // the ring turned the rest away
 
     // Repeat sweeps of the SAME map, each followed by a drain, re-offer exactly the refused
-    // slots — so an application that keeps draining learns about every one of the 232 — and then
+    // slots — so an application that keeps draining learns about every one of the 216 — and then
     // go quiet: once every slot has actually been reported, no later sweep of the unchanged map
     // adds anything. Both halves matter; the second is the one that keeps a standing shortage
     // from re-flooding the ring sweep after sweep.
@@ -1499,7 +1506,7 @@ TEST_CASE("R-06: a standing node-id shortage is reported once per slot, and the 
         rig.engine().drain_callbacks();
     }
     const size_t all_reported = rig.recorder().count(LifecycleKind::NodeIdPoolExhausted);
-    REQUIRE(all_reported == unassignable + omgp::LIMIT_bp_slot_map_max_slots);
+    REQUIRE(all_reported == unassignable + omgp::LIMIT_bp_slot_map_max_slots - cap);
     rig.engine().reconcile_slot_map(0x02, full, 9);
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == all_reported);
@@ -1511,21 +1518,20 @@ TEST_CASE("R-06: a standing node-id shortage is reported once per slot, and the 
     for (size_t i = 0; i < sizeof minus_slot0; ++i)
         minus_slot0[i] = 0xFF;
     minus_slot0[0] = 0xFE; // slot 0 leaves; every other slot unchanged
-    const omgp::l3::BpSlotMapResp gone =
-        raw_slot_map(static_cast<uint8_t>(omgp::LIMIT_bp_slot_map_max_slots), minus_slot0,
-                     minus_slot0, static_cast<uint8_t>(sizeof minus_slot0));
+    const omgp::l3::BpSlotMapResp gone = raw_slot_map(first_slots, minus_slot0, minus_slot0,
+                                                      static_cast<uint8_t>(sizeof minus_slot0));
     rig.engine().reconcile_slot_map(0x01, gone, 10);
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeRemoved) == 1u);
     REQUIRE(rig.engine().dropped_deliveries() == dropped_before);
-    // The freed id went to the lowest still-unassigned occupied slot (R-06 first fit), so the
-    // pool stays fully spent and no id was wrapped onto a live one.
-    REQUIRE(rig.in_use_ids().size() == pool);
+    // The freed id went to the lowest still-unassigned occupied slot (R-06 first fit), so both
+    // backplanes stay at their cap and no id was wrapped onto a live one.
+    REQUIRE(rig.in_use_ids().size() == 2u * cap);
 
     // Edge-triggered, not one-shot: slot 0 is re-occupied while the rig is still over-full, which
     // is a NEW transition into the shortage and is reported again.
     const size_t before_reoccupy = rig.recorder().count(LifecycleKind::NodeIdPoolExhausted);
-    rig.engine().reconcile_slot_map(0x01, full, 11);
+    rig.engine().reconcile_slot_map(0x01, first_map, 11);
     rig.engine().drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == before_reoccupy + 1u);
 }
@@ -2204,6 +2210,88 @@ TEST_CASE("reconcile_slot_map: a backplane that shrinks drops every slot past it
     REQUIRE(rig.recorder().events[1].slot == 3u);
 }
 
+TEST_CASE("#1558: one backplane is given node ids for at most LIMIT_max_slots_per_backplane slots, "
+          "whatever it claims, so it cannot spend the pool [discovery][us1][robustness]") {
+    // docs/THREAT-MODEL.md §4.2: a backplane reports its own occupancy, so it can report modules
+    // that are not there. Ruling 2026-12-28 (docs/OPEN-QUESTIONS.md "#1558: ...").
+    constexpr uint8_t kCap = static_cast<uint8_t>(omgp::LIMIT_max_slots_per_backplane);
+    constexpr uint8_t kWire = static_cast<uint8_t>(omgp::LIMIT_bp_slot_map_max_slots);
+    Rig rig;
+    CoreEngine& engine = rig.engine();
+    uint8_t all[(omgp::LIMIT_bp_slot_map_max_slots + 7) / 8];
+    for (uint8_t& b : all)
+        b = 0xFF;
+    const omgp::l3::BpSlotMapResp greedy = raw_slot_map(kWire, all, all, sizeof all);
+    BackplaneRecord& bp = Bk::backplane(engine, 0x01);
+    const auto holders = [](const BackplaneRecord& r) {
+        std::vector<unsigned> slots;
+        for (unsigned s = 0; s < omgp::LIMIT_bp_slot_map_max_slots; ++s) {
+            if (r.node_id_by_slot[s] != 0u) {
+                slots.push_back(s);
+            }
+        }
+        return slots;
+    };
+
+    SECTION("the pool is left for the others, and the slots over the cap are reported") {
+        engine.reconcile_slot_map(0x01, greedy, 0);
+        CHECK(rig.in_use_ids().size() == kCap);
+        CHECK(holders(bp).size() == kCap);
+        CHECK(holders(bp).back() == kCap - 1u); // the lowest ones, in the response's own order
+        engine.drain_callbacks();
+        REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) >= 1u);
+        CHECK(rig.recorder().events[0].kind == LifecycleKind::NodeIdPoolExhausted);
+        CHECK(rig.recorder().events[0].node_id == 0x01u);
+        CHECK(rig.recorder().events[0].slot == kCap);
+
+        // The same claim again takes nothing more.
+        engine.reconcile_slot_map(0x01, greedy, 1);
+        CHECK(rig.in_use_ids().size() == kCap);
+
+        // An honest full-size backplane still gets an id for every slot.
+        engine.reconcile_slot_map(0x02, raw_slot_map(kCap, all, all, (kCap + 7) / 8), 2);
+        CHECK(holders(Bk::backplane(engine, 0x02)).size() == kCap);
+    }
+
+    SECTION(
+        "the cap counts modules, not slot numbers: the last slot of a big backplane is usable") {
+        uint8_t last[sizeof all] = {};
+        last[(kWire - 1u) / 8u] = static_cast<uint8_t>(1u << ((kWire - 1u) % 8u));
+        engine.reconcile_slot_map(0x01, raw_slot_map(kWire, last, last, sizeof last), 0);
+        CHECK(holders(bp) == std::vector<unsigned>{kWire - 1u});
+        engine.drain_callbacks();
+        CHECK(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == 0u);
+    }
+
+    SECTION("a slot past the response's own slot_count is not counted as keeping its id") {
+        // Slots 1..16 hold the ids. The backplane shrinks to 16 slots, so slot 16 is gone although
+        // its bit is still set (a bit at or past slot_count is ignored), and slot 0 fills.
+        const uint8_t first[3] = {0xFE, 0xFF, 0x01};
+        engine.reconcile_slot_map(0x01, raw_slot_map(24, first, first, 3), 0);
+        REQUIRE(holders(bp).back() == kCap);
+        const uint8_t shrunk[3] = {0xFF, 0xFF, 0x01};
+        engine.reconcile_slot_map(0x01, raw_slot_map(kCap, shrunk, shrunk, 3), 1);
+        CHECK(holders(bp).size() == kCap);
+        CHECK(holders(bp).front() == 0u);
+        CHECK(holders(bp).back() == kCap - 1u);
+    }
+
+    SECTION("a slot that empties makes room in the same response, wherever the two slots are") {
+        // Slots 1..16 hold the ids. Slot 16 empties while slot 0 fills: the slot that fills comes
+        // first in the response's order, and must not be refused for the one that is leaving.
+        const uint8_t first[3] = {0xFE, 0xFF, 0x01};
+        engine.reconcile_slot_map(0x01, raw_slot_map(24, first, first, 3), 0);
+        REQUIRE(holders(bp).size() == kCap);
+        REQUIRE(holders(bp).front() == 1u);
+        const uint8_t moved[3] = {0xFF, 0xFF, 0x00};
+        engine.reconcile_slot_map(0x01, raw_slot_map(24, moved, moved, 3), 1);
+        CHECK(holders(bp).size() == kCap);
+        CHECK(holders(bp).front() == 0u);
+        engine.drain_callbacks();
+        CHECK(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == 0u);
+    }
+}
+
 TEST_CASE("reconcile_slot_map: a hostile slot_count is clamped to LIMIT_bp_slot_map_max_slots "
           "and the starved slots are reported with the backplane and slot [discovery][mutation]") {
     Rig rig;
@@ -2215,8 +2303,12 @@ TEST_CASE("reconcile_slot_map: a hostile slot_count is clamped to LIMIT_bp_slot_
 
     BackplaneRecord& bp = Bk::backplane(engine, 0x01);
     REQUIRE(bp.slot_count == omgp::LIMIT_bp_slot_map_max_slots);
-    const unsigned pool = omgp::ADDR_module_max - omgp::ADDR_module_min + 1u;
-    const unsigned starved = omgp::LIMIT_bp_slot_map_max_slots - pool;
+    // #1558: ids for the first LIMIT_max_slots_per_backplane slots only. More slots than §8a's ring
+    // takes in one sweep are left, so this sweep reports as many as fit, lowest slot first, and
+    // marks exactly those as reported.
+    const unsigned pool = omgp::LIMIT_max_slots_per_backplane;
+    const unsigned starved = omgp::LIMIT_max_nodes - omgp::core::kLifecycleReserveSlots;
+    REQUIRE(pool + starved < omgp::LIMIT_bp_slot_map_max_slots);
     engine.drain_callbacks();
     REQUIRE(rig.recorder().count(LifecycleKind::NodeIdPoolExhausted) == starved);
     for (unsigned k = 0; k < starved; ++k) {
@@ -2227,6 +2319,7 @@ TEST_CASE("reconcile_slot_map: a hostile slot_count is clamped to LIMIT_bp_slot_
         REQUIRE(exhaustion_bit(bp, pool + k));
     }
     REQUIRE_FALSE(exhaustion_bit(bp, 0));
+    REQUIRE_FALSE(exhaustion_bit(bp, pool + starved));
 }
 
 TEST_CASE("reconcile_slot_map: a standing exhaustion bit is cleared the moment its slot is "

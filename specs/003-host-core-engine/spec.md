@@ -355,7 +355,10 @@ confirm the application is told it has become unreachable and later told when it
   and CRC match an existing cache entry.
 - **FR-009**: The engine MUST assign each occupied backplane slot a module node ID,
   derived from the backplane's identity and the slot number, that is stable for as long
-  as that slot remains occupied by the same enrolment.
+  as that slot remains occupied by the same enrolment. The engine gives node IDs to at most
+  `limits.max_slots_per_backplane` (16) slots of one backplane. An occupied slot beyond that
+  gets none, and the application is told (amended 2026-12-28, ratified by the maintainer;
+  `docs/OPEN-QUESTIONS.md` "#1558: one backplane is given at most 16 node ids").
 - **FR-010**: The engine MUST release a slot's node-ID assignment when the backplane
   reports that slot no longer occupied, and MUST assign a new node ID when a slot is
   subsequently reported occupied again.

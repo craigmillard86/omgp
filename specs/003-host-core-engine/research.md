@@ -323,6 +323,12 @@ fixes. Pool exhaustion (more concurrently occupied slots than free ids — the t
 worst case above) is reported through the lifecycle callback as a discovery failure for that
 slot, not a crash or a wraparound reuse of a live id.
 
+**At most `LIMIT_max_slots_per_backplane` (16) ids for one backplane** *(Amended 2026-12-28, #1558:
+maintainer ruling, `docs/OPEN-QUESTIONS.md` "#1558: one backplane is given at most 16 node ids")*: a
+backplane reports its own occupancy, so without a bound one of them could claim every id. An occupied
+slot past the bound gets no id and is reported like one the pool had none for. The bound counts ids
+held, not slot numbers, so slot 20 of a large backplane is usable while fewer than 16 are filled.
+
 **Alternatives considered**: (a) the original fixed-block formula — rejected, shown above not
 to fit the protocol's own stated slot-count range. (b) size blocks per backplane *class*
 (FX vs. preamp) from Spec §5's numbers — rejected: nothing in the wire protocol (not even the
