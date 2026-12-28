@@ -10593,20 +10593,18 @@ an unreadable config falls back to, 30. **Accepted cost:** a stuck review can ru
 
 ---
 
-## 2026-12-28 — #1362: one filler per descriptor cache entry, as built, and a filler whose backplane is down
+## 2026-12-28 — #1362: one filler per descriptor cache entry, as built, and a filler that may be sent nothing
 
 **Context:** item 2 of the 2026-12-26 "Maintainer rulings on eight open design choices" entry rules
 that one module fills a descriptor cache entry at a time. It left two things to settle: what the
 existing tests of the old behaviour may become, and what a waiter does when the module it waits on
 can be sent nothing.
 
-**Ruling on the tests:** human, 2026-12-27, on #1362 (given in session, recorded by the agent there):
-"yes to both questions. 1. The `#1343 ... CRC-16 DIFFERS` test may be edited, limited to the lines
-listed in the stop comment above. Every other assertion in it is kept. 2. The inverted `#1343
-CONFIRMED` case covers both orders, with the outcomes proposed there." Those outcomes: with the honest
-module first both modules are `Discovered` on the honest bytes, the forger having been sent no
-`READ_DESC` (the inheritance accepted as #110 F3); with the forger first it alone is
-`DescriptorRejected` and the honest module is `Discovered`.
+**On the tests:** answered by the maintainer on #1362 itself, in its "Amended 2026-12-27
+(maintainer)" section, which carries the wording. Cited here, not restated: recording a decision is
+the maintainer's act and not an agent's (`docs/GOVERNANCE.md` §1), so this entry asks only the
+question below. *(Restated here when first written in #1550; moved back to the issue in review-fix 1
+of that PR, which found the transcription was a ruling recorded by an agent.)*
 
 **What was built:** a cache entry records the node that claimed it (`DescriptorCacheEntry::
 filler_node`). Only that node is sent `READ_DESC` for it and only its answers are written to it. A
@@ -10626,26 +10624,31 @@ budget does not move, and the wait would have no bound.
 **Options:** (a) treat that read as abandoned: the waiter reads the descriptor itself. (b) Keep
 waiting. (c) Give the wait a time limit of its own.
 
-**Default taken: (a)**, and only when the waiter's own backplane is up. If both are down, neither can
-read, and freeing the entry would lose the bytes read so far. In the test rig the waiter is
-`Discovered` 3 superframes after the backplane goes silent, against 127 with (b), where the module it
-waits on is still being retried. (b) is the ruling read to the letter, at the cost above. (c) needs a
-number no document gives. **Cost of (a):** a read that a short outage would only have paused is made
-again by another module.
+**Default taken: (b)** — the safe default, because it is the ruling read to the letter: it ends a
+wait on a read that is *rejected or abandoned*, and an outage is neither. `core/` therefore does
+nothing about an unreachable filler, and the waiter goes on waiting. In the test rig that costs 127
+superframes, against 3 under (a), where the entry is handed over as soon as the filler's backplane
+goes SUSPECT. **Recommended answer: (a)**, and only when the waiter's own backplane is up — if both
+are down neither can read, and freeing the entry would only lose the bytes read so far; its cost is
+that a read a short outage would merely have paused is made again by another module. (c) needs a
+number no document gives. *(The first head of #1550 implemented (a); review-fix 1 dropped it for (b),
+because a recommendation in this file is not a ruling and `core/` may not run ahead of one.)*
 
 **Claim labels (CLAUDE.md rule 11).** That only the filler is sent `READ_DESC` for an entry and that
 only its answers are written is **by construction** of `resume_desc_read()`, the chunk ring's check and
 `on_desc_chunk()`, given that they are the only places `core/` does either (true of its current
 contents, not a guarantee). Each outcome in the table is **demonstrated by** a `#1362` or `#1343` case
 in `tests/unit/test_core_descriptor_admission.cpp` or `test_core_discovery.cpp`, except a full chunk
-ring with a waiter present, which is by construction of the same path. The two figures for (a) and (b)
-were measured in the rig of `#1362: a waiter does not wait out the outage of its filler's backplane`,
-the second with the rule switched off. That (b) has no bound under endless reachable work is
-**argued** from #1352's hold, not demonstrated.
+ring with a waiter present, which is by construction of the same path. That the waiter waits through
+its filler's outage and reads only once the filler's budget is spent is **demonstrated by** `#1362: a
+waiter waits out the outage of its filler's backplane ...` and, at the seam, `#1362: a waiter goes on
+waiting while its filler's backplane is down ...`. Of the two figures above, 127 was measured in that
+first rig and 3 on the earlier head of #1550 that carried (a), which this tree does not. That (b) has
+no bound under endless reachable work is **argued** from #1352's hold, not demonstrated.
 `tests/scenarios/f7-descriptor-cokeyed-forger.yaml` is lint-only until F4's runner exists and
 demonstrates nothing yet.
 
-**Ruling:** PENDING — human, on (a), (b) or (c). The ruling on the tests is recorded above.
+**Ruling:** PENDING — human, on (a), (b) or (c). The question about the tests was answered on #1362.
 **Amends:** none. **Supersedes:** the PENDING status that item 5 of the 2026-12-23 "Maintainer rulings
 on the review follow-ups" entry left on the 2026-12-22 "#1343 CONFIRMED" entry, which the 2026-12-26
 ruling answered. **Related:** #1362, #1361, #1171, #1343, #1352, #160, #161, #110 F3,

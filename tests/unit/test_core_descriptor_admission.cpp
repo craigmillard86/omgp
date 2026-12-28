@@ -2192,10 +2192,14 @@ TEST_CASE(
     }
 }
 
-TEST_CASE("#1362: a waiter does not wait out the outage of its filler's backplane") {
-    // #1352 holds demand for a module behind a backplane that is SUSPECT or OFFLINE, so a filler
-    // there may be sent nothing, and protocol-l3 §4's budget would then not move. Its read counts
-    // as abandoned while another module could make it.
+TEST_CASE("#1362: a waiter waits out the outage of its filler's backplane, and reads for itself "
+          "only once protocol-l3 §4's budget has ended the filler's read") {
+    // The 2026-12-26 ruling (item 2) ends a wait when the filler's read is REJECTED OR ABANDONED.
+    // A backplane that is SUSPECT or OFFLINE is neither, so the waiter goes on waiting. #1352 holds
+    // demand for a module behind such a backplane while anything reachable has work, so §4's budget
+    // may not move and the wait may then have no bound: whether that should end the wait is
+    // recorded PENDING in docs/OPEN-QUESTIONS.md (2026-12-28, #1362) and is NOT decided here. This
+    // case pins the ruling read to the letter, so any later answer shows up as a change to it.
     const Served d = served(poison_honest_blob());
     Rig rig;
     rig.install(kBp, stalling_slot_script(d));
@@ -2207,10 +2211,17 @@ TEST_CASE("#1362: a waiter does not wait out the outage of its filler's backplan
 
     rig.install(kBp, {L3Step::of(SilenceStep{})}); // the backplane goes silent
     const uint32_t silent = Bk::superframe(rig.engine());
+    // trunk §7: SUSPECT after three failures. The outage alone does not hand the entry over.
+    constexpr uint32_t kHold = 40u;
+    rig.run_superframes(kHold);
+    CHECK(reads(rig, waiter) == 0u);
+    CHECK(Bk::node(rig.engine(), waiter).desc_requests == 0u);
+    CHECK(reading(rig, waiter));
+
     rig.run_until([&] { return terminal_state(rig.engine().discovery_state(waiter)); }, 400u);
-    // trunk §7: SUSPECT after three failures, then the waiter's own read: 3 superframes measured.
-    // Waiting for the filler to spend its budget into the silence instead takes 127.
-    CHECK(Bk::superframe(rig.engine()) - silent <= 12u);
+    // The wait ends with the filler's budget spent into the silence, not with the outage: 127
+    // superframes measured, against 3 were an unreachable filler to end it (option (a), PENDING).
+    CHECK(Bk::superframe(rig.engine()) - silent > kHold);
     CHECK(rig.engine().discovery_state(waiter) == DiscoveryState::Discovered);
     CHECK(same_bytes(Bk::node(rig.engine(), waiter).descriptor, d.bytes));
     CHECK(reads(rig, waiter) == chunks_for(d));

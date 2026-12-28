@@ -3838,10 +3838,14 @@ TEST_CASE("#1362: resume_desc_read() issues nothing for a waiter, charges it not
     CHECK(Bk::node(engine, kFiller).desc_requests == 1u);
 }
 
-TEST_CASE(
-    "#1362: a waiter abandons the read of a filler whose backplane is down, unless its own is "
-    "down too [discovery]") {
-    // #1352 may send such a filler nothing, so protocol-l3 §4's budget would not bound the wait.
+TEST_CASE("#1362: a waiter goes on waiting while its filler's backplane is down, whatever its own "
+          "backplane is [discovery]") {
+    // The 2026-12-26 ruling (item 2) ends a wait when the filler's read is REJECTED OR ABANDONED,
+    // and a down backplane is neither: the waiter keeps waiting, bounded by the filler's own
+    // protocol-l3 §4 budget. #1352 may send such a filler nothing, so that bound may not move;
+    // whether that should end the wait is recorded PENDING in docs/OPEN-QUESTIONS.md (2026-12-28,
+    // #1362) and is NOT decided here. This case pins the ruling read to the letter, so that any
+    // later answer to that question shows up as a change to it.
     Seam4 rig;
     CoreEngine& engine = rig.engine;
     DescriptorCacheEntry& entry = filled_and_waited_on(engine);
@@ -3852,18 +3856,17 @@ TEST_CASE(
     REQUIRE(Bk::health(engine).state(0x01) == HealthState::SUSPECT);
     REQUIRE(Bk::health(engine).state(0x02) == HealthState::ENROLLED);
 
-    SECTION("the waiter can read: the entry is freed and it starts from IDENTIFY") {
+    SECTION("the waiter's own backplane is up") {
         Bk::node(engine, kWaiter).backplane_addr = 0x02;
-        CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
-        CHECK_FALSE(entry.in_use);
-        CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::Identifying);
     }
-    SECTION("the waiter is behind the same backplane: the bytes read so far are kept") {
-        CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
-        CHECK(entry.in_use);
-        CHECK(entry.received == 17u);
-        CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+    SECTION("the waiter is behind the same backplane") {
+        REQUIRE(Bk::node(engine, kWaiter).backplane_addr == 0x01);
     }
+    CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
+    CHECK(entry.in_use);
+    CHECK(entry.received == 17u); // the bytes read so far are kept, whoever may read next
+    CHECK(Bk::node(engine, kWaiter).desc_requests == 0u);
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
     CHECK(rig.wire.sent.empty());
 }
 
@@ -4055,15 +4058,21 @@ TEST_CASE("#1362: an entry names the node that claimed it from the claim until t
     }
 }
 
-TEST_CASE("#1362: a waiter does not wait on an incomplete entry that names no filler [discovery]") {
-    // No path of the engine leaves one; the wait must still end if one ever did.
+TEST_CASE("#1362: an incomplete entry that names no filler would hold its waiters [discovery]") {
+    // Why no path of the engine may leave one: 0 is no module's id, so no node matches it and
+    // every waiter waits on. None does leave one — finish_descriptor() clears filler_node only
+    // with `complete` set, which the branch above this one answers, and discard_descriptor()
+    // clears it with `in_use`, after which find_descriptor() returns nothing. A control on the
+    // current contents of core/, not a language guarantee (CLAUDE.md rule 11); this case states
+    // the cost of breaking it rather than papering over it inside resume_desc_read().
     Seam4 rig;
     CoreEngine& engine = rig.engine;
     DescriptorCacheEntry& entry = filled_and_waited_on(engine);
     entry.filler_node = 0;
     CHECK(Bk::resume_desc_read(engine, kWaiter, kT0) == 0);
-    CHECK_FALSE(entry.in_use);
-    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::Identifying);
+    CHECK(entry.in_use);
+    CHECK(Bk::node(engine, kWaiter).discovery == DiscoveryState::ReadingDescriptor);
+    CHECK(rig.wire.sent.empty());
 }
 
 // =================================================================================================

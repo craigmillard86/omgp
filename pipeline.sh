@@ -489,10 +489,12 @@ unit_sources_plain() {
 # check count (19808497) below floor (19808498)".
 # Raised again 2026-12-28 by #1362 (one filler per descriptor cache entry: cases in
 # test_core_descriptor_admission and test_core_discovery), on the tree rebased on main at 062a50f:
-# total 21216460 over 36 binaries (main: 20038686), floor total-5 = 21216455. Falsifier, demonstrated
-# there: at 21216461, one above the total, `./pipeline.sh unit` printed "executed check count
-# (21216460) below floor (21216461)".
-UNIT_TEST_FLOOR=21216455
+# total 21288346 over 36 binaries (main: 20038686), floor total-5 = 21288341. Re-measured in
+# review-fix 1 of #1550, which dropped the unruled "a waiter abandons an unreachable filler's read"
+# arm and restated the two cases that pinned it (21216460 before that). Falsifier, demonstrated
+# there: at 21288347, one above the total, `./pipeline.sh unit` printed "executed check count
+# (21288346) below floor (21288347)".
+UNIT_TEST_FLOOR=21288341
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
