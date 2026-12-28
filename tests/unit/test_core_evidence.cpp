@@ -135,10 +135,9 @@ struct CoreEngineTestSeam {
     // l3::encode_error_resp() refuses to emit one, by design) and for a request kind the mock
     // cannot aim at an already-OFFLINE module. `request_opcode` is the opcode of the request the
     // answer is judged against (#1367, #1396).
-    static const char* classify(CoreEngine& engine, TxKind kind, uint8_t request_opcode,
+    static const char* classify(const CoreEngine& engine, TxKind kind, uint8_t request_opcode,
                                 const uint8_t* resp, size_t len) {
-        engine.note_request_signature(request_opcode, nullptr, 0);
-        switch (engine.classify_module_answer(kind, resp, len)) {
+        switch (engine.classify_module_answer(kind, request_opcode, resp, len)) {
         case CoreEngine::ModuleEvidence::Alive:
             return "Alive";
         case CoreEngine::ModuleEvidence::Unreachable:

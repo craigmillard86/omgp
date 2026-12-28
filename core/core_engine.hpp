@@ -775,9 +775,11 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     void settle_bridged_silence(uint8_t backplane_addr, BackplaneRecord& backplane, bool answered,
                                 uint64_t now_us);
     // What an ANSWERED module-addressed transaction's response proves about the module, judged
-    // against the REQUEST it answers (`kind`) as well as its own bytes. The three outcomes and
-    // their reasons are at the definition; the two that matter to a reader here are:
+    // against the REQUEST it answers (`kind`, `request_opcode`) as well as its own bytes. The three
+    // outcomes and their reasons are at the definition; those that matter to a reader here are:
     //
+    //   * An answer under any opcode but the request's own or ERROR is evidence of nothing
+    //     (protocol-l3 §3/§3.1, #1396).
     //   * ERR_BUSY is never a failure AND never proof of life. trunk §8 makes it the answer a
     //     backplane returns instead of reaching the module, so it is the BRIDGE's answer about
     //     itself. Counting it would report a healthy-but-loaded rig's modules unreachable
@@ -793,12 +795,10 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // count wherever it stood — is docs/OPEN-QUESTIONS.md's unbounded-busy question (2026-09-06
     // "#110 F1b", trunk §10.5, #157) and is not decided here.
     //
-    // Reads tx_opcode_ for reads_as_answer() (#1367), so it is called only while the transaction it
-    // judges is the one complete_request() is concluding.
-    //
     // TOTAL for any bytes (CLAUDE.md rule 7): nothing here indexes a payload by hand, so an
     // arbitrary message decodes to Inconclusive rather than over-reading.
-    ModuleEvidence classify_module_answer(TxKind kind, const uint8_t* resp, size_t len) const;
+    ModuleEvidence classify_module_answer(TxKind kind, uint8_t request_opcode, const uint8_t* resp,
+                                          size_t len) const;
     // One lifecycle event naming one node and nothing else — the shape every presence and liveness
     // report in this engine takes. Collapses the five-line LifecycleEvent{} + kind + node_id +
     // enqueue sequence the forwarding and cascade paths would otherwise repeat eleven times.

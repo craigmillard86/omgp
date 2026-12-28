@@ -10697,3 +10697,45 @@ answered them in session on 2026-12-28, each as recommended.
 **Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent). **Amends:** `spec.md`
 FR-020. **Supersedes:** the PENDING status of questions 1 to 3 in the 2026-12-27 entry named above.
 **Related:** #1511, #693, FR-020, R-07.
+
+---
+
+## 2026-12-28 — #1396: an answer under another request's opcode is not proof that a module is alive
+
+**Context.** The 2026-12-19 entry "T043 (#714), review round 1: `ERR_UNKNOWN_TARGET` is 'unknown
+param/channel' ..." lists as `Alive` "any non-`ERROR` answer (only the module can produce an
+`IdentifyResp`, a descriptor chunk or a parameter value)", and `research.md` R-03 repeated it. The
+reason given holds only for the answer the request asked for. Nothing compared the two opcodes, so an
+`IDENTIFY` answer to a `GET_EVENT` revived a delivered `NodeOffline`. The 2026-12-22 ruling (item 2,
+#1350) is about `ERROR` codes and does not speak of this case; item 1, which the 2026-12-19 entry's
+ruling line points to, speaks of the `Discovered` gate.
+
+**Question.** What does a module-addressed answer prove when its opcode is neither the request's own
+nor `ERROR`?
+
+**Options:** (a) nothing: it advances no failure run and clears none. (b) The module is alive, as
+before. (c) It counts as a failed transaction of the module's.
+
+**Recommendation and default taken: (a)**, which is what #1396's acceptance criteria state.
+protocol-l3 §3.1 defines each response for its own opcode, so this is no conforming answer to the
+request, and CLAUDE.md rule 7 ignores what is not understood. (c) would charge a module for a frame
+that names neither party.
+
+**What (a) leaves as it was.** `account_busy()` still takes such an answer as trunk §7's valid
+response: it resets the node's `ERR_BUSY` budget and credits the backplane. Existing `#157` cases pin
+that, and #1540 holds the neighbouring question for the error-flagged shape. A module that sends
+nothing but such answers is therefore bounded by nothing: it is never reported SUSPECT. Before this
+change it was reported live, so no bound is lost. This is conformance and no control on a hostile
+backplane, which can forge the right opcode (`docs/THREAT-MODEL.md` §4.1).
+
+**Claim labels (CLAUDE.md rule 11).** That only the request's own opcode and `ERROR` are evidence,
+over all 256 opcode values and all six module-addressed requests, and that a foreign opcode leaves a
+delivered `NodeOffline`, the failure run and a held silence as they were, is **demonstrated by** the
+two `#1396` cases in `tests/unit/test_core_evidence.cpp`.
+`tests/scenarios/f3-bridged-opcode-not-alive.yaml` is lint-only until F4's runner exists and
+demonstrates nothing yet.
+
+**Ruling:** PENDING — human, on (a). **Amends:** `specs/003-host-core-engine/research.md` R-03, in the
+same PR. **Supersedes:** the quoted `Alive` clause of the 2026-12-19 entry named above, and nothing
+else in it. **Related:** #1396, #1350, #1367, #1403, #1452, #1521, #1540, PR #1377,
+`docs/protocol-l3.md` §3/§3.1, `docs/trunk-link-layer.md` §7/§8.

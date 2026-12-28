@@ -2541,8 +2541,9 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
         // module's own. Every other busy stays Inconclusive (classify_module_answer()).
         const ModuleEvidence evidence =
             busy == BusyVerdict::Exhausted ? ModuleEvidence::Unreachable
-            : answered ? classify_module_answer(kind, ev.response.payload, ev.response.len)
-                       : ModuleEvidence::Inconclusive;
+            : answered
+                ? classify_module_answer(kind, tx_opcode_, ev.response.payload, ev.response.len)
+                : ModuleEvidence::Inconclusive;
         note_module_outcome(tx_node_, nodes_[node_idx], evidence, now_us);
         if (!answered && !misaddressed && bp_idx != kNoNodeIndex &&
             backplanes_[bp_idx].own_transaction_answered) {
@@ -4878,7 +4879,8 @@ void CoreEngine::tick_node_liveness(uint64_t now_us) {
     }
 }
 
-CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const uint8_t* resp,
+CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, uint8_t request_opcode,
+                                                              const uint8_t* resp,
                                                               size_t len) const {
     l3::Header hdr{};
     l3::Bytes payload{};
@@ -4888,16 +4890,22 @@ CoreEngine::ModuleEvidence CoreEngine::classify_module_answer(TxKind kind, const
         // module behind it this host learns neither that it answered nor that it did not.
         return ModuleEvidence::Inconclusive;
     }
-    if (!reads_as_answer(hdr, tx_opcode_)) {
+    if (!reads_as_answer(hdr, request_opcode)) {
         // protocol-l3 §3.1 (ruling item 11, #1367): not a response, or a malformed one, so evidence
         // of nothing either. It must not clear a failure run or revive a delivered NodeOffline.
         return ModuleEvidence::Inconclusive;
     }
-    if (hdr.opcode != OP_ERROR) {
-        // protocol-l3 §3.1: anything that is not an ERROR is the answer the request asked for, and
-        // only the module can produce it — a backplane bridges, it does not invent an
-        // IdentifyResp, a descriptor chunk, a status block or a parameter value.
+    if (hdr.opcode == request_opcode) {
+        // protocol-l3 §3/§3.1: the conforming answer to THIS request, which trunk §8 has the
+        // backplane bridge from the module, not author. That a backplane keeps to §8 is ASSUMED:
+        // one that forges the right opcode is believed (docs/THREAT-MODEL.md §4.1, accepted).
         return ModuleEvidence::Alive;
+    }
+    if (hdr.opcode != OP_ERROR) {
+        // #1396: §3.1 defines each response for its own opcode, so this answers some other request,
+        // or none this build knows (rule 7). It says nothing about the module: neither alive nor
+        // absent. Demonstrated by the `#1396 ...` cases in tests/unit/test_core_evidence.cpp.
+        return ModuleEvidence::Inconclusive;
     }
     l3::ErrorResp err{};
     if (l3::decode_error_resp(payload.data, payload.len, err) != l3::Status::Ok) {
