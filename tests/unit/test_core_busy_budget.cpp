@@ -1010,8 +1010,10 @@ TEST_CASE("#157 (trunk §7, ruling 2026-12-20 #1132): a node that interleaves an
     CHECK(bp_health(b.rig) == omgp::link::HealthState::OFFLINE);
 }
 
-TEST_CASE("#157 (CLAUDE.md rule 7): an answer carrying an UNKNOWN opcode still decodes, so it is a "
-          "valid non-busy answer and does reset the budget") {
+TEST_CASE("#1566 (ruling 2026-12-28): a response under an opcode the host did not ask for is no "
+          "answer, so it does not reset the budget, known opcode or not") {
+    const uint8_t opcode = GENERATE(uint8_t{0xFEu}, omgp::OP_IDENTIFY, omgp::OP_GET_EVENT);
+    CAPTURE(static_cast<unsigned>(opcode));
     BusyRig b;
     const Msg busy = busy_from(kBp);
     uint64_t t = b.t0;
@@ -1019,11 +1021,17 @@ TEST_CASE("#157 (CLAUDE.md rule 7): an answer carrying an UNKNOWN opcode still d
         poll(b.rig, busy, t++);
     }
     REQUIRE(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
-    // 0xFE is no opcode this build knows; decode_message() is opcode-agnostic by design, so a
-    // future response type is a valid answer here and not a reason to keep a node backed off.
-    const Msg future = response(kBp, 0xFEu, nullptr, 0);
-    poll(b.rig, future, t++);
-    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == 0u);
+    // Until 2026-12-28 any opcode reset it (ruling 2026-12-21, #1148), so one stray response per
+    // budget window hid a node that is always busy.
+    poll(b.rig, response(kBp, opcode, nullptr, 0), t++);
+    CHECK(count_for(bp_busy(b.rig), omgp::OP_GET_STATUS) == kBudget - 1u);
+    poll(b.rig, busy, t++);
+    CHECK(bp_busy(b.rig).backoff);
+    poll(b.rig, response(kBp, opcode, nullptr, 0), t++);
+    CHECK(bp_busy(b.rig).backoff);
+    CHECK(b.reports(LifecycleKind::NodeBusyBackoffCleared) == 0u);
+    // CONTROL: the answer the host did ask for.
+    poll(b.rig, status_from(kBp), t++);
     CHECK_FALSE(bp_busy(b.rig).backoff);
 }
 
@@ -1541,7 +1549,6 @@ TEST_CASE("#1240 (trunk §7, amended 2026-12-22): any readable answer, ERR_BUSY 
     };
     const Readable readable[] = {
         {"a status block", status_from(kBp)},
-        {"an unknown opcode", response(kBp, 0xFEu, nullptr, 0)},
         {"an allocated error code", internal_error_from(kBp)},
         {"an unallocated error code", future_error_code_from(kBp)},
         {"an ERR_BUSY", busy_from(kBp)},
@@ -1842,7 +1849,7 @@ Msg with_flags(Msg m, uint8_t flags) {
 struct NonAnswer {
     const char* what;
     Msg msg;     // not an answer
-    Msg control; // the same bytes, conforming flags
+    Msg control; // conforming: the same bytes with other flags, or the status block asked for
 };
 // To a GET_STATUS from `node`.
 std::vector<NonAnswer> non_answers(uint8_t node) {
@@ -1858,17 +1865,21 @@ std::vector<NonAnswer> non_answers(uint8_t node) {
         {"a status block with neither bit", with_flags(status, 0u), status},
         {"a status block with every bit but bit0", with_flags(status, 0xFEu),
          with_flags(status, 0xFDu)},
-        {"an unknown opcode with bit1 only", with_flags(unknown, kErr), unknown},
+        {"an unknown opcode with bit1 only", with_flags(unknown, kErr), status},
         {"MALFORMED: the request's own opcode with bit0 and bit1", with_flags(status, kBoth),
          status},
         {"MALFORMED: that with every reserved bit too", with_flags(status, 0xFFu),
          with_flags(status, 0xFDu)},
         // #1540: neither ERROR nor the request's own opcode, malformed in the same way.
-        {"MALFORMED: another opcode with bit0 and bit1", with_flags(unknown, kBoth), unknown},
+        {"MALFORMED: another opcode with bit0 and bit1", with_flags(unknown, kBoth), status},
         {"MALFORMED: another opcode with bit0, bit1 and every reserved bit",
-         with_flags(unknown, 0xFFu), with_flags(unknown, 0xFDu)},
+         with_flags(unknown, 0xFFu), status},
         {"MALFORMED: another opcode, an allocated one, with bit0 and bit1",
-         with_flags(identify, kBoth), identify},
+         with_flags(identify, kBoth), status},
+        // #1566: the same opcodes with conforming flags. The host did not ask for them.
+        {"another opcode with bit0", unknown, status},
+        {"another opcode with bit0 and every reserved bit", with_flags(unknown, 0xFDu), status},
+        {"another opcode, an allocated one, with bit0", identify, status},
     };
 }
 
@@ -2069,6 +2080,7 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): one BRIDGED for a module c
         {"MALFORMED: an event with bit0 and bit1", with_flags(event, kBoth), event},
         {"MALFORMED: another opcode with bit0 and bit1 (#1540)", with_flags(identify, kBoth),
          event},
+        {"another opcode with bit0 (#1566)", identify, event},
     };
     for (const NonAnswer& n : shapes) {
         CAPTURE(n.what);
@@ -2100,7 +2112,7 @@ TEST_CASE(
     for (const NonAnswer& n : non_answers(module)) {
         shapes.push_back(n.msg); // a malformed GET_STATUS is another opcode's here (#1540)
     }
-    REQUIRE(shapes.size() == 12u);
+    REQUIRE(shapes.size() == 15u);
     // bridged() asks GET_EVENT: the malformed shape under the request's own opcode.
     shapes.push_back(with_flags(response(module, omgp::OP_GET_EVENT, nullptr, 0), kBoth));
     for (size_t shape = 0; shape < shapes.size(); ++shape) {
@@ -2247,8 +2259,6 @@ TEST_CASE("#1367 CONTROL (protocol-l3 §3.1/§3): every CONFORMING answer still 
         {"an ERROR with bit0 only", Kind::StatusPoll, omgp::OP_GET_STATUS, error},
         {"an ERROR with bit0 and bit1", Kind::StatusPoll, omgp::OP_GET_STATUS,
          with_flags(error, kBoth)},
-        {"an unknown opcode with bit0", Kind::StatusPoll, omgp::OP_GET_STATUS,
-         response(kBp, 0xFEu, nullptr, 0)},
         {"an ERROR with an unallocated code", Kind::StatusPoll, omgp::OP_GET_STATUS,
          with_flags(future, kBoth)},
         {"an ERROR with an over-long detail", Kind::StatusPoll, omgp::OP_GET_STATUS,

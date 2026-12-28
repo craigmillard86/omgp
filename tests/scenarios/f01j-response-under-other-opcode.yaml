@@ -1,0 +1,39 @@
+# Scenario: a node slips one well-formed reply to a question nobody asked between its ERR_BUSY
+# answers (#1566; protocol-l3 §3.1 "Response and error flags").
+#
+# NOT EVIDENCE YET, and deliberately committed anyway, exactly as f01i-error-flag-under-other-opcode
+# says of itself: this file is checked for SHAPE only until F4 delivers build/native/scenario_runner.
+# The same outcomes are pinned today by the "#1566" case in tests/unit/test_core_busy_budget.cpp. The
+# `override:` keys name virtual-backplane behaviours F4 does not have yet.
+#
+# Verifies (once the runner exists): f01i's evasion with the error flag clear. bp1 answers ERR_BUSY to
+# everything except every 8th answer, which is an IDENTIFY response the host did not ask for. It is
+# not read as an answer, so the busy counts, the back-off and the exhausted flag survive it, and bp1 is
+# backed off, reported once, SUSPECT at its third exhaustion and OFFLINE 1 s later. Before #1566 each
+# such message wiped the whole budget.
+name: f01j-response-under-other-opcode
+requirement: "#1566 (protocol-l3 §3.1 response and error flags; trunk §7 ERR_BUSY budget)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+      override: {answer: busy, response_under_other_opcode_every: 8} # OP_IDENTIFY, flags = 0x01
+    - id: bp2
+      type: fx
+      slots: 4
+
+script:
+  - boot: {}
+  - advance_ms: 200
+  - expect_event: {source: bp1, type: NODE_BUSY_BACKOFF}
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF, count: 1}
+  - advance_ms: 15000
+  - expect: {node: bp1, state: SUSPECT}
+  - advance_ms: 1000
+  - expect: {node: bp1, state: OFFLINE}
+  # Nothing in the whole run was a valid answer, so no Cleared was ever reported.
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF, count: 1}
+  - expect_event_count: {source: bp1, type: NODE_BUSY_BACKOFF_CLEARED, count: 0}
+  - expect: {node: bp2, state: ENROLLED}
