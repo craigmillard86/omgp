@@ -162,6 +162,22 @@ def in_scope(rel: str, line, scope_dirs: list[str], ranges: dict) -> bool:
     return any(a <= (line or -1) <= b for a, b in ranges.get(rel, []))
 
 
+PLANTED = re.compile(rb"[a-z_]+:([^\0:]+):(\d+):\d+:\d+:\d+\0")
+
+
+def planted_lines(build: str, source: str, rel) -> set[int]:
+    """The lines of `source` that carry a planted mutant, read from that source's OWN instrumented
+    object (CMake: <build>/<dir>/CMakeFiles/<target>.dir/<path below dir>.o) and from no other.
+    Mull keeps each mutant's identifier there as text, `mutator:absolute path:line:column:end
+    line:end column` (observed on 0.34.0, assumed for any other). Empty means nothing was seen:
+    no object, not instrumented, another path or another format. That is no evidence that the
+    file has nothing to mutate."""
+    top, _, rest = source.partition("/")
+    return {int(line) for obj in pathlib.Path(build, top, "CMakeFiles").glob(f"*.dir/{rest}.o")
+            for path, line in PLANTED.findall(obj.read_bytes())
+            if rel(path.decode(errors="replace")) == source}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--reports", required=True, help="directory of Mull Elements JSON reports")
@@ -197,6 +213,8 @@ def main(argv=None) -> int:
     ap.add_argument("--attest-dirs", default="", help="space-separated dirs attested")
     ap.add_argument("--attest-unreached", default="",
                     help="attested dirs whose own oracle the attestation's time budget left unfinished")
+    ap.add_argument("--objects", default="",
+                    help="instrumented build dir, for the per-changed-source rule (#1536)")
     ap.add_argument("--out", required=True, help="report.json path")
     ap.add_argument("--max-unlabelled", type=int, default=0)
     ap.add_argument("--categories", default="equivalent accepted")
@@ -578,6 +596,36 @@ def main(argv=None) -> int:
             print("mutation: the runner executed no mutants under " + ", ".join(f"{d}/" for d in silent)
                   + " although the diff changes sources there — failing (blind spot: the run-time path "
                   "filter or instrumentation is not reaching that directory)")
+            return 1
+        # Per changed SOURCE (#1536): the rule above is satisfied by any file of the directory, so
+        # on PR #1527 test_core_types, which links no engine code, met it with header mutants alone
+        # and mutate.sh stopped there: the changed core_engine.cpp had no mutant in any report.
+        # mutate.sh's early-stop probe is this same script, so this also keeps it running until a
+        # binary executes a changed-line mutant of each changed source.
+        # Only where there was one to execute: phase 1 instruments every line of every TU, so the
+        # objects say which changed lines carry a planted mutant. An added #include or a deletion
+        # leaves none (red team on PR #1563). Believed only when the file's own object names a
+        # mutant of that file on some OTHER line. A file with no such object (not compiled, not
+        # instrumented, another prefix, no --objects) fails closed, and one that truly holds no
+        # mutable code has `mutation-exempt(no-body)`.
+        # Not for headers: the issue is a skipped source, and a header's code runs in many TUs.
+        # NOT established: that every changed LINE was reached. One executed mutant satisfies this;
+        # those of a function that binary does not call are not in its report.
+        ran = {key[0] for key, (rank, _) in best.items() if rank >= EXECUTED}
+        unrun = []
+        for rel in sorted(ranges):
+            if (pathlib.PurePosixPath(rel).suffix.lower().startswith(".h") or rel in ran
+                    or not ranges[rel] or no_mutant_reason(rel) is not None):
+                continue
+            planted = planted_lines(args.objects, rel, _rel) if args.objects else set()
+            if planted and not any(_in_scope(rel, line) for line in planted):
+                print(f"mutation: {rel}: Mull planted no mutant on a changed line — nothing there to run")
+                continue
+            unrun.append(rel)
+        if unrun:
+            print("mutation: the runner executed no mutant in " + ", ".join(unrun)
+                  + " although the diff changes code there — failing (blind spot: no oracle binary "
+                  "run so far reaches the changed lines, or its own instrumented object names no mutant of it)")
             return 1
     if attest:
         # The same rule, per ATTESTED dir, and the one place it is reachable on this path: an
