@@ -3366,6 +3366,62 @@ TEST_CASE("#1511: discovery work that can send nothing costs the parameter ring 
     CHECK(repeats(free, "IP"));
 }
 
+TEST_CASE("#1511: a turn the budget refuses goes to the other side for that superframe, and is "
+          "still owed [scheduler][us2]") {
+    // A channel switch in every superframe takes its first demand item, the one the budget never
+    // refuses. What leads behind it has to fit in what is left, and one side here never does.
+    Rig rig;
+    bring_up_two_spare_slots(rig);
+    const uint8_t target = rig.discovered_ids()[0];
+    const uint8_t switched = rig.discovered_ids()[1];
+    const uint8_t unidentified = plug_in_unidentified(rig);
+    constexpr uint64_t kCheapUs = 200;
+    bool switching = true;
+    uint8_t dear = 0;
+    const auto hold = [&] {
+        // A module that never answered has no measured cost, and the estimate for one does not fit.
+        Bk::node(rig.engine(), unidentified).last_measured_duration_us = kCheapUs;
+        Bk::node(rig.engine(), dear).last_measured_duration_us = omgp::TRUNK_T_poll_us;
+        if (switching) {
+            (void)rig.engine().select_channel(switched, 1); // refused while one is pending
+        }
+    };
+    constexpr uint32_t kSpan = 20u;
+    // How many of the `kSpan` superframes from the next one carried `opcode`.
+    const auto superframes_with = [&](uint8_t opcode) {
+        const std::string first = first_demands(rig, kSpan, hold);
+        INFO(first);
+        CHECK(repeats(first, "C")); // the premise
+        const uint32_t end = rig.transcript().last_superframe();
+        uint32_t with = 0;
+        for (uint32_t sf = end - kSpan; sf < end; ++sf) {
+            const std::vector<uint8_t> ops = rig.transcript().opcodes_in(sf);
+            with += std::count(ops.begin(), ops.end(), opcode) != 0 ? 1u : 0u;
+        }
+        return with;
+    };
+
+    SECTION("discovery does not fit: the operations go") {
+        dear = unidentified;
+        CHECK(superframes_with(omgp::OP_SET_PARAM) == kSpan);
+        CHECK(superframes_with(omgp::OP_IDENTIFY) == 0u);
+        // Every one of those turns was discovery's, so the first free slot is too.
+        switching = false;
+        const std::string after = first_demands(rig, 8u, hold);
+        INFO(after);
+        CHECK(after.substr(after.find_first_not_of('C'), 2) == "IP");
+    }
+    SECTION("the operations do not fit: discovery goes") {
+        dear = target;
+        CHECK(superframes_with(omgp::OP_IDENTIFY) == kSpan);
+        CHECK(superframes_with(omgp::OP_SET_PARAM) == 0u);
+        switching = false;
+        const std::string after = first_demands(rig, 8u, hold);
+        INFO(after);
+        CHECK(after.substr(after.find_first_not_of('C'), 2) == "PI");
+    }
+}
+
 // --- T031: all three demand kinds pay into ONE budget, on the same terms ------------------------
 //
 // tasks.md T031 wires the descriptor-chunk and event-drain items through the same drain loop's
