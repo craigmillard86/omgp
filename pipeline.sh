@@ -495,7 +495,11 @@ unit_sources_plain() {
 # main at e16ae15: total 21243544 over 36 binaries, floor total-5 = 21243539. Falsifier,
 # demonstrated there: at 21243545, one above the total, `./pipeline.sh unit` printed "executed
 # check count (21243544) below floor (21243545)".
-UNIT_TEST_FLOOR=21243539
+# Raised again 2026-12-28 by #1362 (one filler per descriptor), on the tree that merges
+# main at 96d84e1: total 22421402 over 36 binaries, floor total-5 = 22421397. Falsifier,
+# demonstrated there: at 22421403, one above the total, `./pipeline.sh unit` printed "executed
+# check count (22421402) below floor (22421403)".
+UNIT_TEST_FLOOR=22421397
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
