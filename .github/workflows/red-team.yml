@@ -116,7 +116,11 @@ jobs:
           echo "start=$(date -u +%H:%M)Z" >> "$GITHUB_OUTPUT"
           echo "deadline=$(date -u -d "+${{ needs.budgets.outputs.red_team_deadline_minutes }} min" +%H:%M)Z" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
-        with: {ref: '${{ github.event.pull_request.head.sha }}', fetch-depth: 0}
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          # The agent can read any file, and the checkout would store the job's credential in one (#1541).
+          persist-credentials: false
       - id: tier
         uses: ./.github/actions/risk-tier
         with: {pr: '${{ github.event.pull_request.number }}'}
@@ -364,6 +368,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The agent can read any file, and the checkout would store the job's credential in one (#1541).
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with: {python-version: '3.12'}
       - name: Toolchain
