@@ -1978,6 +1978,28 @@ def test_report_object_naming_no_mutant_of_its_own_source_fails_closed(tmp_path,
     assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
 
 
+@pytest.mark.parametrize("compiled", [False, True], ids=["no-object", "silent-object"])
+def test_report_another_object_naming_the_source_does_not_vouch_for_it(tmp_path, compiled):
+    """Only the changed file's own object is evidence about it (red team round 3 on PR #1563)."""
+    root, reports = _two_changed_files(tmp_path, INCLUDE, [])
+    (tmp_path / "ranges.json").write_text(json.dumps({"l3/x.hpp": [[1, 1]], "l3/x.cpp": [[1, 1]]}))
+    if compiled:
+        _object(tmp_path, root, "l3/x.cpp")
+    rc, out, _ = _report(tmp_path, root, reports,
+                         *_object(tmp_path, root, "l3/y.cpp", ("l3/y.cpp", 2), ("l3/x.cpp", 3)))
+    assert rc == 1 and "executed no mutant in l3/x.cpp" in out, out
+
+
+def test_report_reads_the_object_of_a_source_in_a_subdirectory(tmp_path):
+    root, reports = _two_changed_files(tmp_path, CPP, [])
+    (root / "l3" / "sub").mkdir()
+    (root / "l3" / "sub" / "z.cpp").write_text("\n".join(INCLUDE) + "\n")
+    (tmp_path / "ranges.json").write_text(json.dumps({"l3/x.hpp": [[1, 1]], "l3/sub/z.cpp": [[1, 1]]}))
+    rc, out, _ = _report(tmp_path, root, reports,
+                         *_object(tmp_path, root, "l3/sub/z.cpp", ("l3/sub/z.cpp", 3)))
+    assert rc == 0 and "l3/sub/z.cpp: Mull planted no mutant on a changed line" in out, out
+
+
 def test_mutate_hands_the_instrumented_objects_to_the_reporter():
     """Both calls: the early-stop probe and the verdict."""
     assert MUTATE.read_text().count('--objects "$BUILD"') == 2
