@@ -316,12 +316,14 @@ jobs:
             excluded".
             After NOT EXAMINED, end with ONE final line, alone and exactly
             in this machine-readable form (the auto-approval gate parses it):
-            `VERDICT(red-team): clean @ <head sha>` if and only if you have
+            VERDICT(red-team): clean @ <head sha>
+            as plain text, with no backticks, bold, quote or list marker
+            around it (the job cannot read it otherwise), if and only if you have
             no CONFIRMED BLOCKING finding (every attack held, or the only
             confirmed findings are FOLLOW-UPs outside the acceptance
             criteria; speculation never counts); otherwise
-            `VERDICT(red-team): findings @ <head sha>`. <head sha>
-            is the full 40-char head commit:
+            VERDICT(red-team): findings @ <head sha>
+            in the same plain form. <head sha> is the full 40-char head commit:
             ${{ github.event.pull_request.head.sha }}.
           # ./build/native/* and ctest: run one binary or filter instead of the whole
           # pipeline; date -u: the BUDGET check; gh pr checks / gh run view: read the
