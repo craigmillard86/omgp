@@ -1096,6 +1096,13 @@ struct ModuleRig {
         const Message m = error_from(kBp, omgp::ERR_INTERNAL);
         Bk::conclude(rig.engine(), Bk::TxKind::StatusPoll, omgp::OP_GET_STATUS, kBp, kBp, &m);
     }
+    // Its own status poll answered with something no answer can be read from (trunk §7).
+    void bridge_unreadable(unsigned times = 1u) {
+        const Message m = undecodable_from(kBp);
+        for (unsigned i = 0; i < times; ++i) {
+            Bk::conclude(rig.engine(), Bk::TxKind::StatusPoll, omgp::OP_GET_STATUS, kBp, kBp, &m);
+        }
+    }
     void bridge_times_out(unsigned times = 1u) {
         for (unsigned i = 0; i < times; ++i) {
             Bk::conclude(rig.engine(), Bk::TxKind::StatusPoll, omgp::OP_GET_STATUS, kBp, kBp,
@@ -1306,6 +1313,124 @@ TEST_CASE("#1521 (trunk §7): a module's timeout does not restart its run, and i
     CHECK(m.record().silence_unattributed); // the run's charge does not settle the silence
     m.bridge_answers();
     CHECK(m.failures() == 2u);
+}
+
+// #1351 (maintainer ruling 2026-12-22, item 3): a module's silence is charged to the module when
+// its backplane's own answers stand on both sides of it, otherwise to the backplane, never to both.
+TEST_CASE(
+    "#1351: a silence between two answers of the backplane's own is the module's, and never the "
+    "backplane's") {
+    ModuleRig m;
+    m.bridge_answers();
+    for (unsigned i = 0; i < 2u * omgp::TRUNK_suspect_after_failures; ++i) {
+        m.times_out();
+        CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+        CHECK(m.failures() == 0u); // not decided yet
+    }
+    m.bridge_answers();
+    CHECK(m.failures() == 1u); // one per bracket, however many silences it held
+    // Nothing of them is left in the backplane's run either.
+    m.bridge_times_out(omgp::TRUNK_suspect_after_failures - 1u);
+    CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+    m.bridge_times_out();
+    CHECK(m.bridge() == omgp::link::HealthState::SUSPECT);
+    CHECK(m.failures() == 1u);
+}
+
+TEST_CASE(
+    "#1351: a silence the backplane's own failure follows is the backplane's, and counts in its "
+    "run as it did when it was charged at once") {
+    SECTION("each one held is one failed transaction") {
+        for (unsigned held = 0; held <= omgp::TRUNK_suspect_after_failures + 1u; ++held) {
+            CAPTURE(held);
+            ModuleRig m;
+            m.bridge_answers();
+            for (unsigned i = 0; i < held; ++i) {
+                m.times_out();
+            }
+            CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+            m.bridge_times_out();
+            CHECK((m.bridge() == omgp::link::HealthState::SUSPECT) ==
+                  (held + 1u >= omgp::TRUNK_suspect_after_failures));
+            CHECK(m.failures() == 0u);
+        }
+    }
+    SECTION(
+        "an answer bridged from the slot after them clears them, as it clears any run (trunk §7)") {
+        ModuleRig m;
+        m.bridge_answers();
+        m.times_out();
+        m.times_out();
+        m.answers(event_from(m.module, kRsp));
+        m.bridge_times_out(omgp::TRUNK_suspect_after_failures - 1u);
+        CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+        m.bridge_times_out();
+        CHECK(m.bridge() == omgp::link::HealthState::SUSPECT);
+        CHECK(m.failures() == 0u);
+    }
+    SECTION("they are charged once, not again at the next failure") {
+        ModuleRig m;
+        m.bridge_answers();
+        m.times_out();
+        m.bridge_times_out(); // the silence and the poll: two
+        m.bridge_answers();   // clears the run
+        m.bridge_times_out(omgp::TRUNK_suspect_after_failures - 1u);
+        CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+    }
+    SECTION("and one that starts after the backplane's own failure is charged to it at once") {
+        ModuleRig m;
+        m.bridge_answers();
+        m.bridge_times_out();
+        m.times_out();
+        CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+        m.times_out();
+        CHECK(m.bridge() == omgp::link::HealthState::SUSPECT);
+        CHECK(m.failures() == 0u);
+        CHECK_FALSE(m.record().silence_unattributed);
+    }
+}
+
+TEST_CASE(
+    "#1351: the backplane's own outcome decides a held silence only when trunk §7 calls it an "
+    "answer or a failure") {
+    SECTION("an unreadable answer is neither: the silence waits for the next one") {
+        ModuleRig m;
+        m.bridge_answers();
+        m.times_out();
+        m.bridge_unreadable();
+        CHECK(m.failures() == 0u);
+        CHECK(m.record().silence_unattributed);
+        m.bridge_answers();
+        CHECK(m.failures() == 1u);
+        CHECK_FALSE(m.record().silence_unattributed);
+    }
+    SECTION(
+        "a bridge that alternates readable and unreadable answers does not hide a dead module") {
+        ModuleRig m;
+        for (unsigned i = 0; i < omgp::TRUNK_suspect_after_failures; ++i) {
+            m.bridge_answers();
+            m.times_out();
+            m.bridge_unreadable();
+            m.times_out();
+        }
+        m.bridge_answers();
+        CHECK(m.failures() == omgp::TRUNK_suspect_after_failures);
+        CHECK(m.reports(LifecycleKind::NodeSuspect) == 1u);
+        CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+    }
+    SECTION(
+        "the unreadable answer that completes a run is a failure: the silence is the bridge's") {
+        ModuleRig m;
+        m.bridge_answers();
+        m.times_out();
+        m.bridge_unreadable(kRun);
+        CHECK(m.failures() == 0u);
+        CHECK_FALSE(m.record().silence_unattributed);
+        CHECK(m.bridge() == omgp::link::HealthState::ENROLLED); // the run and the silence: two
+        m.times_out();
+        CHECK(m.bridge() == omgp::link::HealthState::SUSPECT);
+        CHECK(m.failures() == 0u);
+    }
 }
 
 TEST_CASE("#1521 (ruling 2026-12-27): a module's runs charge its backplane nothing and credit it "
