@@ -1391,6 +1391,25 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "#1351/#158: an answer the receiver rule discards is the backplane's failure, at once, and no "
+    "silence of the module's") {
+    // The backplane did send something for its slot, under an id that is not its own (protocol-l3
+    // §2).
+    ModuleRig m;
+    const Message foreign = event_from(omgp::ADDR_module_max, kRsp);
+    REQUIRE(m.module != omgp::ADDR_module_max);
+    m.bridge_answers();
+    m.answers(foreign, omgp::TRUNK_suspect_after_failures - 1u);
+    CHECK(m.bridge() == omgp::link::HealthState::ENROLLED);
+    CHECK_FALSE(m.record().silence_unattributed);
+    m.answers(foreign);
+    CHECK(m.rig.engine().discarded_responses(kBp) == omgp::TRUNK_suspect_after_failures);
+    CHECK(m.bridge() == omgp::link::HealthState::SUSPECT);
+    m.bridge_answers();
+    CHECK(m.failures() == 0u);
+}
+
+TEST_CASE(
     "#1351: the backplane's own outcome decides a held silence only when trunk §7 calls it an "
     "answer or a failure") {
     SECTION("an unreadable answer is neither: the silence waits for the next one") {
