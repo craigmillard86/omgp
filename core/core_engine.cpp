@@ -722,6 +722,16 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
             continue;
         }
         NodeRecord& node = nodes_[idx];
+        const DescriptorCacheEntry* entry =
+            find_descriptor(node.module_type, node.desc_len, node.desc_crc);
+        if (entry != nullptr && !entry->complete && entry->filler_node != desc_hold_.node_id) {
+            // Left over from a read of this node's that was abandoned, and the node now waits on
+            // another's (ruling 2026-12-26, item 2, #1362): it issues no READ_DESC. Dropped like
+            // any other stale item, and ahead of the budget check, which is the filler's to meet.
+            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
+            desc_held_ = false;
+            continue;
+        }
         if (desc_budget_spent(desc_hold_.node_id, node)) {
             // protocol-l3 §4: no READ_DESC past the budget. The node has left ReadingDescriptor,
             // so the item names nothing to read and is dropped like any other stale one.
@@ -776,16 +786,17 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
 CoreEngine::Resume CoreEngine::issue_discovery(uint64_t now_us) {
     // Recovery sweep, reached only with NOTHING in the chunk ring servable this superframe. A node
     // in ReadingDescriptor with nothing queued for it is one whose read was interrupted: the entry
-    // it was waiting on was abandoned, or the node that was filling it had its own slot emptied
-    // (FR-010) and its chunk item was dropped with it. Without this, every node waiting on that
+    // it was waiting on was rejected or abandoned, or the node that was filling it had its own slot
+    // emptied (FR-010) and the entry went with it. Without this, every node waiting on that
     // entry — a like-for-like backplane's whole complement — would sit in ReadingDescriptor for
-    // ever. It cannot interfere with a healthy read: a reachable item in the ring is brought to the
-    // head by rotate_past_deferred() and served by the loop above, which returns rather than
-    // reaching here (and while a healthy read is in progress the ring IS non-empty — each answered
-    // chunk queues the next). Ascending node id, with no cursor of its own: every node it can serve
-    // is one whose LAST chunk made progress (a stalled one is skipped here and retried by
-    // retry_stalled_desc()), so no node can hold this sweep's head against the others the way a
-    // permanently-failing one could.
+    // ever. A node whose entry another node is still filling is passed over here (#1362,
+    // resume_desc_read()). It cannot interfere with a healthy read: a reachable item in the ring is
+    // brought to the head by rotate_past_deferred() and served by the loop above, which returns
+    // rather than reaching here (and while a healthy read is in progress the ring IS non-empty —
+    // each answered chunk queues the next). Ascending node id, with no cursor of its own: every
+    // node it can serve is one whose LAST chunk made progress (a stalled one is skipped here and
+    // retried by retry_stalled_desc()), so no node can hold this sweep's head against the others
+    // the way a permanently-failing one could.
     //
     // NOT gated on the ring being empty, deliberately (red team PR #1527, finding 1): the loop
     // above also ends with the ring holding chunks for targets an outage is holding demand for, and
@@ -855,7 +866,8 @@ CoreEngine::Resume CoreEngine::issue_discovery(uint64_t now_us) {
         // !retry_first, so it repeats pass 1's call. That call returned Nothing (anything else
         // returned above) and left nothing a repeat could act on: scan_identify() changes no state
         // when it finds nothing, and retry_stalled_desc() leaves every node it passed over out of
-        // ReadingDescriptor. Argued from the two callees, not measured.
+        // ReadingDescriptor or waiting on another's read (#1362), which it would only pass over
+        // again. Argued from the two callees, not measured.
         // mutant-ok(equivalent, cxx_lt_to_le): a third pass repeats pass 1, which found nothing.
         for (unsigned pass = 0; pass < 2u; ++pass) {
             const bool retry = ((pass == 0u) == retry_first);
@@ -960,8 +972,9 @@ CoreEngine::Resume CoreEngine::retry_stalled_desc(uint64_t now_us) {
     // is: the node keeps its cache entry and its place, for as long as it keeps answering that way.
     const uint16_t id_pool = static_cast<uint16_t>(ADDR_module_max - ADDR_module_min + 1);
     // As in scan_identify(): n == id_pool revisits the n == 0 node. If resume_desc_read() returned
-    // Nothing for it, it has left ReadingDescriptor (Identifying or Discovered), so the revisit
-    // skips it. Argued from resume_desc_read(), not measured.
+    // Nothing for it, it has left ReadingDescriptor (Identifying, Discovered or unreadable), so the
+    // revisit skips it, or it waits on another node's read (#1362), and the revisit gets the same
+    // Nothing. Argued from resume_desc_read(), not measured.
     // mutant-ok(equivalent, cxx_lt_to_le): n == id_pool revisits the n == 0 node, already skipped.
     for (uint16_t n = 0; n < id_pool; ++n) {
         const uint16_t offset = static_cast<uint16_t>((desc_retry_cursor_ + n) % id_pool);
@@ -1020,13 +1033,12 @@ void CoreEngine::enter_descriptor_unreadable(uint8_t node_id, NodeRecord& node, 
     // Reported once per entry by construction: both callers act only on a node in Identifying or
     // ReadingDescriptor, and nothing but a new NodeRecord (attach, R-06) ever moves a node out of
     // this state.
-    DescriptorCacheEntry* entry = find_descriptor(node.module_type, node.desc_len, node.desc_crc);
-    if (entry != nullptr && !entry->complete) {
-        // The read this node was making is abandoned, as on_desc_chunk()'s other aborts abandon
-        // theirs: a node waiting on the same entry falls back to IDENTIFY (resume_desc_read()).
-        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-        entry->in_use = false;
-    }
+    //
+    // The read this node was making is abandoned, as on_desc_chunk()'s other aborts abandon theirs.
+    // ITS read: an entry another node is filling under the same key is left alone (ruling
+    // 2026-12-26, item 2, #1362). Demonstrated by `#1362: a module made unreadable by a changed
+    // desc_crc does not take the entry another module is filling under its old key`.
+    abandon_fill(node_id);
     node.discovery = DiscoveryState::DescriptorUnreadable;
     LifecycleEvent ev{};
     ev.kind = why;
@@ -1045,6 +1057,26 @@ CoreEngine::Resume CoreEngine::resume_desc_read(uint8_t node_id, NodeRecord& nod
     }
     if (entry->complete) {
         mark_discovered(node, node_id, *entry);
+        return Resume::Nothing;
+    }
+    if (entry->filler_node != node_id) {
+        // Ruling 2026-12-26 (docs/OPEN-QUESTIONS.md "Maintainer rulings on eight open design
+        // choices", item 2; #1362): another node is filling this entry, so this one waits. It is
+        // sent nothing and charged nothing (protocol-l3 §4 "Read budget" counts requests, and it
+        // makes none), so a faulty twin cannot spend its budget (#1171): by construction of this
+        // return, which precedes the budget check and begin_desc_chunk().
+        //
+        // WHAT BOUNDS THE WAIT is the filler's own budget: LIMIT_desc_read_attempt_budget requests
+        // per attach, not reset by going back through IDENTIFY, after which it is
+        // DescriptorUnreadable and its entry is free. Demonstrated by `#1362/#1171: while the
+        // filler is refused ERR_BUSY for ever ...`. That bounds nothing while the filler may be
+        // sent nothing at all, so its read then counts as abandoned (ruling 2026-12-28) — unless
+        // this node's backplane is down too, when freeing the entry would only throw away the bytes
+        // read so far.
+        if (filler_unreachable(*entry) && !bridge_unreachable(node)) {
+            discard_descriptor(*entry);
+            node.discovery = DiscoveryState::Identifying;
+        }
         return Resume::Nothing;
     }
     if (desc_budget_spent(node_id, node)) {
@@ -3101,9 +3133,11 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
     // un-stalled, so one refused chunk does not deprioritise it for the rest of its life.
     node.desc_stalled_superframe = 0;
     if (entry != nullptr) {
-        // Another node is already reading this exact descriptor. This one waits for that read
-        // instead of issuing a second copy of it: attach_descriptor() picks up every waiter
-        // when the entry completes.
+        // Another node is already reading what this one's key describes. This one waits for that
+        // read and contributes nothing to it (ruling 2026-12-26, item 2, #1362: the key is only
+        // what the module claims, so its bytes may be anything). attach_descriptor() picks up every
+        // waiter if the read is admitted; if it is not, or is abandoned, resume_desc_read() finds
+        // no entry and the waiter reads for itself.
         return;
     }
     entry = claim_descriptor(resp.module_type, resp.desc_len, resp.desc_crc);
@@ -3118,6 +3152,7 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
         node.discovery = DiscoveryState::Identifying;
         return;
     }
+    entry->filler_node = tx_node_; // #1362: the one node whose chunks this entry takes
     if (resp.desc_len == 0) {
         // A module with an empty descriptor: nothing to read, so the read is finished on arrival.
         // #1257 (maintainer ruling 2026-12-21) makes this an ADMISSION, not a shortcut past one:
@@ -3137,8 +3172,7 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
         // R-07: the ring refused. Nothing is partially queued; the node returns to Identifying
         // and the whole read is re-decided next time, rather than leaving a claimed entry with
         // no reader.
-        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-        entry->in_use = false;
+        discard_descriptor(*entry);
         node.discovery = DiscoveryState::Identifying;
     }
 }
@@ -3153,6 +3187,15 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     DescriptorCacheEntry* entry = find_descriptor(node.module_type, node.desc_len, node.desc_crc);
     if (entry == nullptr || entry->complete) {
         return; // the entry was completed or reclaimed while this chunk was in flight
+    }
+    if (entry->filler_node != tx_node_) {
+        // Ruling 2026-12-26, item 2 (#1362): one module fills an entry at a time. The entry this
+        // node's key finds is another's to fill, so nothing in this answer — a chunk, a fault or an
+        // ERROR — may touch it. Every byte of an entry's blob and every abort below is therefore
+        // the filler's own, by construction of this return, and a splice of two modules' bytes
+        // (#1343) cannot be assembled here. Demonstrated by `#1362: on_desc_chunk() writes nothing,
+        // frees nothing and queues nothing on the answer of a node that is not filling the entry`.
+        return;
     }
     l3::Header hdr{};
     l3::Bytes payload{};
@@ -3188,15 +3231,14 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // read is ABANDONED and the node goes back to IDENTIFY, as for the zero-length and
     // over-long answers below; the requests it spent stay spent against §4's budget.
     if (resp.offset != tx_offset_) {
-        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-        entry->in_use = false;
+        discard_descriptor(*entry);
         node.discovery = DiscoveryState::Identifying;
         return;
     }
-    // The answer DID echo what was asked, but the reassembly has moved on since (a second
-    // reader resumed the same entry: the recovery sweep). Not a module fault, so the old rule
-    // stands: the chunk is DROPPED rather than written somewhere else in the blob, so no answer
-    // can scatter bytes through a cached descriptor (CLAUDE.md rule 7).
+    // The answer DID echo what was asked, but that is not where the reassembly stands: the request
+    // was queued for an earlier read of this node's, since abandoned and begun again. Not a module
+    // fault, so the old rule stands: the chunk is DROPPED rather than written somewhere else in the
+    // blob, so no answer can scatter bytes through a cached descriptor (CLAUDE.md rule 7).
     if (resp.offset != entry->received) {
         node.desc_stalled_superframe = superframe_; // no progress: one attempt per superframe
         DescChunkItem again{};
@@ -3216,8 +3258,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // did not serve (CLAUDE.md rule 7: never over-write on arbitrary bytes). Same disposition as
     // the zero-length and CRC-mismatch answers below, for the same reason.
     if (resp.bytes.len > room) {
-        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-        entry->in_use = false;
+        discard_descriptor(*entry);
         node.discovery = DiscoveryState::Identifying;
         return;
     }
@@ -3243,8 +3284,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
             // would otherwise re-ask for the same offset for ever. The read is abandoned and
             // the node retried from IDENTIFY, which is where a changed descriptor length would
             // be learned anyway.
-            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-            entry->in_use = false;
+            discard_descriptor(*entry);
             node.discovery = DiscoveryState::Identifying;
             return;
         }
@@ -3252,8 +3292,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
         next.node_id = tx_node_;
         next.offset = entry->received;
         if (!desc_queue_.push(next)) {
-            // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-            entry->in_use = false;
+            discard_descriptor(*entry);
             node.discovery = DiscoveryState::Identifying;
         }
         return;
@@ -3262,8 +3301,7 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     // as READ_DESC served it. A mismatch means the bytes are not the descriptor that was
     // advertised — the entry is discarded rather than cached and handed to a node.
     if (l3::descriptor_crc(entry->blob, entry->len) != entry->desc_crc) {
-        // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-        entry->in_use = false;
+        discard_descriptor(*entry);
         node.discovery = DiscoveryState::Identifying;
         return;
     }
@@ -3318,47 +3356,48 @@ void CoreEngine::finish_descriptor(DescriptorCacheEntry& entry) {
         return;
     }
     entry.complete = true;
+    entry.filler_node = 0; // the fill is over (#1362)
     attach_descriptor(entry);
 }
 
 void CoreEngine::reject_descriptor(DescriptorCacheEntry& entry, AdmissionStatus verdict,
                                    const l3::DescriptorReport& detail) {
-    // Every node waiting on this entry (on_identify()'s shared-read path) is served the same bytes
-    // under the same key, so every one of them is rejected — the same set attach_descriptor()
-    // would have marked Discovered. Not a trunk §7 health state (ruling 2026-12-20, #1136): link
-    // health and the backplane's own polling are untouched. The node draws no further trunk
-    // traffic because every module-addressed pass is gated on Discovered (as for
-    // DescriptorUnreadable — see enter_descriptor_unreadable()), and scan_identify() only takes
-    // Undiscovered / Identifying nodes, so no IDENTIFY or READ_DESC follows either.
-    // Reported once per attach by construction: a node is moved here only from ReadingDescriptor,
-    // and only a new NodeRecord (attach, R-06) ever moves it out.
-    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
-        NodeRecord& node = nodes_[node_index(id)];
-        if (!node.in_use || node.discovery != DiscoveryState::ReadingDescriptor) {
-            continue;
-        }
-        if (node.module_type != entry.module_type || node.desc_len != entry.len ||
-            node.desc_crc != entry.desc_crc) {
-            continue;
-        }
-        node.discovery = DiscoveryState::DescriptorRejected;
-        LifecycleEvent ev{};
-        ev.kind = LifecycleKind::NodeDescriptorRejected;
-        ev.node_id = id;
-        ev.rejected_status = verdict;
-        // Every co-keyed waiter is told the same reason (#1331).
-        ev.rejected_l3_status = detail.status;
-        ev.rejected_record_type = detail.type;
-        ev.rejected_offset = detail.offset;
-        // The state is set whether or not the report is accepted (§8a drop-newest), as for
-        // DescriptorUnreadable: the defence must not depend on the application having room.
-        (void)enqueue_lifecycle(ev);
-    }
+    // The verdict is on the bytes the filler served, so it reaches the filler and nobody else
+    // (ruling 2026-12-26, item 2, #1362; it carries #1361). NOT the set attach_descriptor() marks
+    // Discovered: a node is on this entry because its key and the filler's match, and both keys are
+    // only what a module claims (docs/THREAT-MODEL.md §3), so rejecting it for another module's
+    // bytes is the denial #1343 demonstrated. It finds the entry gone (resume_desc_read()) and is
+    // judged on its own read, which for a like-for-like module reaches this same verdict.
+    // Demonstrated by `#1343 CONFIRMED, closed by #1362: ...` and, for the like-for-like module,
+    // `#160: every node reading the SAME rejected descriptor is rejected and reported once each
+    // ...`.
+    //
+    // Not a trunk §7 health state (ruling 2026-12-20, #1136): link health and the backplane's own
+    // polling are untouched. The node draws no further trunk traffic because every module-addressed
+    // pass is gated on Discovered (as for DescriptorUnreadable — see
+    // enter_descriptor_unreadable()), and scan_identify() only takes Undiscovered / Identifying
+    // nodes, so no IDENTIFY or READ_DESC follows either. Reported once per attach by construction:
+    // a node is moved here only from ReadingDescriptor, and only a new NodeRecord (attach, R-06)
+    // ever moves it out.
+    //
+    // A module's id by construction: finish_descriptor()'s two callers reach it only after setting
+    // filler_node to the node just answered (on_identify()) or matching the two (on_desc_chunk()).
+    const uint8_t id = entry.filler_node;
+    nodes_[node_index(id)].discovery = DiscoveryState::DescriptorRejected;
+    LifecycleEvent ev{};
+    ev.kind = LifecycleKind::NodeDescriptorRejected;
+    ev.node_id = id;
+    ev.rejected_status = verdict;
+    ev.rejected_l3_status = detail.status; // #1331
+    ev.rejected_record_type = detail.type;
+    ev.rejected_offset = detail.offset;
+    // The state is set whether or not the report is accepted (§8a drop-newest), as for
+    // DescriptorUnreadable: the defence must not depend on the application having room.
+    (void)enqueue_lifecycle(ev);
     // Freed, never cached: a re-attach of the same module (same key) must read it afresh — §4's
     // "one full read per physical attach" — rather than hit a cached rejection or, worse, a cached
     // descriptor that was never admitted.
-    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
-    entry.in_use = false;
+    discard_descriptor(entry);
 }
 
 // --- parameter reporting (spec FR-023/FR-024, protocol-l3 §3.1) --------------------------------
@@ -3645,7 +3684,31 @@ DescriptorCacheEntry* CoreEngine::key_descriptor(DescriptorCacheEntry& entry, ui
     return &entry;
 }
 
+void CoreEngine::discard_descriptor(DescriptorCacheEntry& entry) {
+    // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
+    entry.in_use = false;
+    entry.filler_node = 0;
+}
+
+void CoreEngine::abandon_fill(uint8_t node_id) {
+    // filler_node is nonzero only on an entry in use and incomplete, and 0 is no module's id, so
+    // equality is the whole test. A node fills at most one entry: it claims one only from
+    // Identifying, and every path back to Identifying has discarded the one it had.
+    for (DescriptorCacheEntry& entry : descriptors_) {
+        if (entry.filler_node == node_id) {
+            discard_descriptor(entry);
+        }
+    }
+}
+
+bool CoreEngine::filler_unreachable(const DescriptorCacheEntry& entry) const {
+    const size_t idx = node_index(entry.filler_node);
+    return idx == kNoNodeIndex || bridge_unreachable(nodes_[idx]);
+}
+
 void CoreEngine::attach_descriptor(DescriptorCacheEntry& entry) {
+    // By KEY, unlike reject_descriptor(): "If the read completes and is admitted, the waiter shares
+    // the entry" (ruling 2026-12-26, item 2, #1362; SC-004).
     for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
         NodeRecord& node = nodes_[node_index(id)];
         if (!node.in_use || node.discovery != DiscoveryState::ReadingDescriptor) {
@@ -3822,6 +3885,7 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
             if (idx != kNoNodeIndex) {
                 NodeRecord& node = nodes_[idx];
                 release_descriptor(node);
+                abandon_fill(assigned); // #1362: a read this module was making ends with it
                 leave_event_hold(bp, slot, node); // FR-026: the hold stays with the slot (#1347)
                 const bool ever = node.ever_discovered;
                 const uint8_t generation = node.enrol_generation;
@@ -3853,6 +3917,7 @@ void CoreEngine::reconcile_slot_map(uint8_t backplane_addr, const l3::BpSlotMapR
         if (idx != kNoNodeIndex) {
             NodeRecord& node = nodes_[idx];
             release_descriptor(node);
+            abandon_fill(assigned);           // #1362, as above
             leave_event_hold(bp, slot, node); // FR-026: the hold stays with the slot (#1347)
             const bool ever = node.ever_discovered;
             const uint8_t generation = node.enrol_generation;
