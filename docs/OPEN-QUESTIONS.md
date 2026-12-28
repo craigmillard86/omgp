@@ -10848,5 +10848,6 @@ still owed`, in both directions.
 it still gets nothing. For a new module that was so before #1511 too (0 IDENTIFYs in the same 40
 superframes, **measured**). The maintainer was told and left it: it ends when the switches do.
 
-**Amends:** the 2026-12-27 "#1511 ... as built" entry, for the refused turn; `research.md` R-07, in this
-entry's PR. **Supersedes:** none. **Related:** #1511, #1548, FR-020, R-07.
+**Amends:** the 2026-12-27 "#1511 ... as built" entry, for the refused turn; `spec.md` FR-020, with the
+wording the maintainer approved in session on the same day; `research.md` R-07 and `data-model.md` §6. All
+in this entry's PR. **Supersedes:** none. **Related:** #1511, #1548, FR-020, R-07.
