@@ -496,6 +496,22 @@ unit_sources_plain() {
 # demonstrated there: at 21243545, one above the total, `./pipeline.sh unit` printed "executed
 # check count (21243544) below floor (21243545)".
 UNIT_TEST_FLOOR=21243539
+# How far the executed count may stand above the floor (ruling 2026-12-28, docs/OPEN-QUESTIONS.md).
+# A loss smaller than the slack is one the floor cannot see, so the slack is held small: past this
+# CI fails until the floor is raised by hand to total-5, and a local run only says so.
+UNIT_TEST_FLOOR_SLACK_MAX=500
+
+# unit_floor_check <executed count>: the COUNT gate, both of its directions.
+unit_floor_check() {
+  if [ "$1" -lt "$UNIT_TEST_FLOOR" ]; then
+    echo "unit: executed check count ($1) below floor ($UNIT_TEST_FLOOR) - test filter may be broken" >&2
+    return 1
+  fi
+  if [ $(($1 - UNIT_TEST_FLOOR)) -gt "$UNIT_TEST_FLOOR_SLACK_MAX" ]; then
+    echo "unit: executed check count ($1) is more than $UNIT_TEST_FLOOR_SLACK_MAX above floor ($UNIT_TEST_FLOOR) - raise UNIT_TEST_FLOOR in pipeline.sh to $(($1 - 5)) (CI fails on this)" >&2
+    [ -z "${GITHUB_ACTIONS:-}${CI:-}" ] || return 1
+  fi
+}
 
 stage_codegen() {
   # Constants + vectors header from the YAML, then prove the human-authored docs tables
@@ -650,10 +666,7 @@ stage_unit() {
     # `ctest --show-only` rewrites LastTest.log (the tool restores it, belt and braces).
     local rc=0
     python3 tools/check_test_set.py --ctest --pre - <<<"$pre" || rc=1
-    if [ "$n" -lt "$UNIT_TEST_FLOOR" ]; then
-      echo "unit: executed check count ($n) below floor ($UNIT_TEST_FLOOR) - test filter may be broken" >&2
-      rc=1
-    fi
+    unit_floor_check "$n" || rc=1
     return "$rc"
   else
     # One binary per SOURCE (the same unit_sources() list stage_build compiles): a source
@@ -731,10 +744,7 @@ stage_unit() {
     fi
     echo "unit: verified $count test binaries (built and executed; bootstrap path)"   # one per source: basenames are unique (checked above)
     echo "unit: executed $total check(s) (bootstrap path)"
-    if [ "$total" -lt "$UNIT_TEST_FLOOR" ]; then
-      echo "unit: executed check count ($total) below floor ($UNIT_TEST_FLOOR) - test filter may be broken" >&2
-      return 1
-    fi
+    unit_floor_check "$total" || return 1
   fi
 }
 

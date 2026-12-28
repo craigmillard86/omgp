@@ -10757,3 +10757,20 @@ until F4's runner exists.
 "Not covered" paragraph of the #1240 entry as far as it says such a module is still unbounded, and
 "Not built yet" in item 1 of the "five design choices" entry. **Related:** #1521, #1240, #1367, #1074,
 #1350, #157, #1534, `docs/trunk-link-layer.md` §5, §7 and §8, `docs/protocol-l3.md` §3.1, spec FR-022.
+
+## 2026-12-28 — `UNIT_TEST_FLOOR` may lag the executed count by at most 500 checks on CI
+
+**Context:** the floor in `pipeline.sh` is raised by hand to the total minus 5, and exists to catch tests
+going missing. Nothing checked that it was raised, so it could not see a loss smaller than its own lag.
+The 2026-12-28 continuous-improvement report (#1552, item A1) counts heads that stood 28,356, 43,424 and
+472,831 checks above their floor.
+
+**Ruling:** human, 2026-12-28 (maintainer, in session; recorded by the agent): the check fails when the
+minimum falls too far behind. **Accepted cost:** a change that adds many tests has to raise the number
+each time. **The figure is the agent's:** 500, from the report's "a few hundred, not 5". On CI a larger
+gap fails the `unit` stage; locally it is reported and the stage passes. The floor is still moved by
+hand only.
+
+**Demonstrated by** `test_a_floor_left_far_below_the_count_fails_on_ci`, on both of the stage's paths.
+**Amends:** the slack rule in `pipeline.sh`'s floor comments, which bounded the slack by habit only.
+**Supersedes:** none. **Related:** #1552, #50, #133.
