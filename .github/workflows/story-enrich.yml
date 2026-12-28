@@ -24,6 +24,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The agent can read any file, and the checkout would store the job's credential in one (#1541).
+          persist-credentials: false
       - name: Claude Code — populate story to Definition of Ready
         uses: anthropics/claude-code-action@v1
         with:
