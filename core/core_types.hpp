@@ -205,6 +205,10 @@ enum class CoreStatus : uint8_t {
 // re-attach. §4 says the host "rejects" the descriptor but names no node state: the NAME is this
 // story's recommendation, recorded for a ruling in docs/OPEN-QUESTIONS.md (2026-12-21, #160), not
 // a spec term. APPENDED.
+// VersionMismatch (#1573; protocol-l3 §4.2, maintainer ruling 2026-12-29): the module's IDENTIFY
+// answer carried a major other than PROTOCOL_MAJOR. Host-side like the two above, but NOT ended
+// only by a re-attach: the module is asked IDENTIFY again every kVersionRecheckUs, and an answer
+// with this host's major takes it on into discovery. The NAME is the agent's. APPENDED.
 enum class DiscoveryState : uint8_t {
     Undiscovered,
     Identifying,
@@ -212,6 +216,7 @@ enum class DiscoveryState : uint8_t {
     Discovered,
     DescriptorUnreadable,
     DescriptorRejected,
+    VersionMismatch,
 };
 
 struct DescriptorCacheEntry; // §5, below — NodeRecord holds a pointer to one
@@ -257,6 +262,12 @@ static_assert(TRUNK_suspect_after_failures > 0 && TRUNK_suspect_after_failures <
               "BusyState::undecodable_run is uint8_t and is compared with "
               "TRUNK_suspect_after_failures: past UINT8_MAX it would wrap and never reach it "
               "(trunk §7, #1240)");
+
+// How often a module in VersionMismatch is asked IDENTIFY again (#1573). Not a protocol value of
+// its own: trunk §7's back-off ceiling, the longest that section lets this host leave a node
+// unasked.
+constexpr uint64_t kVersionRecheckUs =
+    static_cast<uint64_t>(TRUNK_busy_backoff_ceiling_ms) * kUsPerMs;
 
 // --- §3 Node record (module) ---------------------------------------------------------------
 
@@ -830,6 +841,10 @@ enum class LifecycleKind : uint8_t {
     // DiscoveryState::DescriptorRejected, reported once per attach. LifecycleEvent::rejected_status
     // names which reference dangled. A host-side fault in the 2026-12-20 sense (#1136). APPENDED.
     NodeDescriptorRejected,
+    // #1573 (protocol-l3 §4.2, maintainer ruling 2026-12-29): a node entered
+    // DiscoveryState::VersionMismatch, reported once per attach. LifecycleEvent::identified_major
+    // is the major it answered. A host-side fault in the 2026-12-20 sense (#1136). APPENDED.
+    NodeVersionMismatch,
 };
 
 // --- §8a's reserve (#1348; maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer
@@ -874,6 +889,7 @@ constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
     case LifecycleKind::NodeBusyBackoff:
     case LifecycleKind::NodeBusyBackoffCleared:
     case LifecycleKind::NodeDescriptorRejected:
+    case LifecycleKind::NodeVersionMismatch:
         return false;
     }
     return false;
@@ -967,6 +983,10 @@ struct LifecycleEvent {
     l3::Status rejected_l3_status = l3::Status::Ok;
     uint8_t rejected_record_type = 0;
     uint16_t rejected_offset = 0;
+    // NodeVersionMismatch: the major the module's IDENTIFY answer carried, so the application can
+    // tell a module that needs a newer host from one that is older than it. Meaningless for every
+    // other kind.
+    uint8_t identified_major = 0;
 };
 
 // --- §8a Pending-delivery element ----------------------------------------------------------

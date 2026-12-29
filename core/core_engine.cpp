@@ -666,7 +666,7 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // (0 of 4 at three and four flooding backplanes before the floor) and `SC-006/US1 AS3:
     // SEVERAL backplanes' ...` (5 of 32 before). NOT demonstrated: a bound in superframes on any
     // one module's discovery under an arbitrary mix — the cases measure a horizon.
-    const bool floor = event_floor_defers();
+    const bool floor = event_floor_defers(now_us);
     if (!floor) {
         const Resume ev_outcome = drain_events(now_us);
         if (ev_outcome != Resume::Nothing) {
@@ -902,7 +902,8 @@ CoreEngine::Resume CoreEngine::issue_discovery(uint64_t now_us) {
     return Resume::Nothing;
 }
 
-bool CoreEngine::non_event_demand_pending() const {
+bool CoreEngine::non_event_demand_pending(uint64_t now_us) const {
+    (void)now_us;
     if (desc_held_ || !desc_queue_.empty() || !param_queue_.empty()) {
         return true;
     }
@@ -923,9 +924,9 @@ bool CoreEngine::non_event_demand_pending() const {
     return false;
 }
 
-bool CoreEngine::event_floor_defers() const {
+bool CoreEngine::event_floor_defers(uint64_t now_us) const {
     return event_issued_superframe_ != 0u && event_issued_superframe_ + 1u == superframe_ &&
-           non_event_demand_pending();
+           non_event_demand_pending(now_us);
 }
 
 CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
@@ -1642,7 +1643,7 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us, bool* oth
     // event is never held for more than it.
     // A turn (#1352) has no floor: issue_unreachable_turn() offers its module's event next whether
     // or not the superframe is a floor one, and next_event_order() names no other module's.
-    const bool floor = turn_node_ == kBusNodeId && event_floor_defers();
+    const bool floor = turn_node_ == kBusNodeId && event_floor_defers(now_us);
     const uint64_t next_event = floor ? UINT64_MAX : next_event_order(now_us);
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.

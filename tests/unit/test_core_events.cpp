@@ -155,10 +155,10 @@ struct CoreEngineTestSeam {
         return engine.issue_demand(now_us);
     }
     static bool non_event_pending(CoreEngine& engine) {
-        return engine.non_event_demand_pending();
+        return engine.non_event_demand_pending(0); // read by VersionMismatch only
     }
     static bool floor_defers(CoreEngine& engine) {
-        return engine.event_floor_defers();
+        return engine.event_floor_defers(0); // as above
     }
     static void set_floor_anchor(CoreEngine& engine, uint32_t issued_in, uint32_t now_in) {
         engine.event_issued_superframe_ = issued_in;
