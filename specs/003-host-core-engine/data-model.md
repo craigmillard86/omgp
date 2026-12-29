@@ -92,6 +92,14 @@ is asked `IDENTIFY` again every `TRUNK_busy_backoff_ceiling_ms`, answered or not
 the host's `major` takes it into discovery. A due re-check is non-event demand work like any other
 `IDENTIFY` (§6). A different `minor` changes nothing.
 
+*(Amended 2026-12-29, #1575; protocol-l3 §4.2, maintainer ruling 2026-12-29.)* A module whose `IDENTIFY`
+answer carried the host's `major` but whose descriptor's `PROTOCOL` record names another contradicts
+itself. It enters `DescriptorRejected`, not `VersionMismatch`, with the verdict `OtherProtocolMajor`: it is
+reported once and not asked again until it is re-attached. The check runs in
+`CoreEngine::finish_descriptor()` before the two above, so the version is the reported cause even when
+the descriptor also breaks this major's rules. A `PROTOCOL` record that does not decode names no version
+and is `FailsValidation`. A different `minor` changes nothing.
+
 ## 3. Node record (module)
 
 Fixed table, `LIMIT_max_nodes` entries, indexed by `node_id - ADDR_module_min` (R-05):
@@ -521,8 +529,9 @@ struct LifecycleEvent {
                                          // (this true) a backplane whose MODULES were demoted
     AdmissionStatus rejected_status = AdmissionStatus::Ok;  // NodeDescriptorRejected: which
                                          // reference dangled (never Ok on that kind; #160), a
-                                         // label on a non-ENUM param (#1259), or the streaming
-                                         // validator's refusal, FailsValidation (#1257)
+                                         // label on a non-ENUM param (#1259), the streaming
+                                         // validator's refusal, FailsValidation (#1257), or
+                                         // another major, OtherProtocolMajor (#1575)
     l3::Status rejected_l3_status = l3::Status::Ok;  // FailsValidation ONLY: the validator's
     uint8_t rejected_record_type = 0;    // own DescriptorReport (status, offending record type,
     uint16_t rejected_offset = 0;        // its byte offset; for MissingRequired the ABSENT type

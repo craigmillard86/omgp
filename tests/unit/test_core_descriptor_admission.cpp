@@ -2621,6 +2621,7 @@ TEST_CASE("#1575: a PROTOCOL record that does not decode names no version: the v
 TEST_CASE("#1575: after a re-attach the slot is judged afresh: the same module is reported again, "
           "a matching one is discovered") {
     const Served bad = served(serialise(versioned_records({kNewer, 0})));
+    const Served good = served(blob_of(honest_tail()));
     const bool same = GENERATE(true, false);
     CAPTURE(same);
     Rig rig;
@@ -2628,7 +2629,7 @@ TEST_CASE("#1575: after a re-attach the slot is judged afresh: the same module i
     CHECK(ev.rejected_status == AdmissionStatus::OtherProtocolMajor);
     rig.install(kBp, slot_script(0x00u, bad));
     rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
-    rig.install(kBp, slot_script(0x01u, same ? bad : served(blob_of(honest_tail()))));
+    rig.install(kBp, slot_script(0x01u, same ? bad : good));
     rig.run_until([&] { return terminal_state(rig.engine().discovery_state(kNode)); }, 400u);
     CHECK(rejected(rig, kNode) == same);
     CHECK(rejections(rig) == (same ? 2u : 1u));

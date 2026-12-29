@@ -11286,3 +11286,29 @@ alternates on purpose can be reported: at most one pair of reports for every fou
 **Closes the accepted cost** in the 2026-12-27 entries on #1240 and #1356 and the 2026-12-28 entry on #1351, whose text
 otherwise stands. **Supersedes:** none.
 **Related:** #1534, #1240, #1356, #1351, #1530, #1521, trunk §5, §6, §7, protocol-l3 §3.
+
+## 2026-12-29 — #1575: a descriptor that names another major version than the IDENTIFY answer is rejected, RULED
+
+**Ruling (maintainer, 2026-12-29), option 1 of two:** reject it as a bad descriptor. The application is told once,
+with the reason, and the module is not read again until it is plugged in again. Told to the maintainer: if a one-off
+fault in the module caused it, someone must re-plug the module. Not taken: treat it as `VersionMismatch` (#1573),
+which would recover by itself but read the whole descriptor again every second.
+**Answers:** "Not covered" in the 2026-12-29 entry on #1573.
+
+**What was built.** `AdmissionStatus::OtherProtocolMajor`, carried by the existing `NodeDescriptorRejected` report
+(`data-model.md` §2, §7). These details are the agent's choice, not the maintainer's words:
+- The name, and that **any** other major is refused, lower ones too, as for IDENTIFY.
+- The version is looked at before the other descriptor checks. They apply this major's rules, which another major may
+  have changed, so a missing record or a dangling reference would be reported in place of the real cause.
+- The report does not carry the major the descriptor named.
+- A `PROTOCOL` record that does not decode names no version. It stays `FailsValidation`, as before.
+
+**Claim labels (CLAUDE.md rule 11).** That such a module gets no demand traffic and no second read is **by
+construction**, for the reasons at `reject_descriptor()` in `core/core_engine.cpp`, and **demonstrated by** the `#1575:`
+cases in `tests/unit/test_core_descriptor_admission.cpp`. That a later cache hit cannot bring one in is **by
+construction**: the one site that marks an entry complete is behind this check.
+`tests/scenarios/f7-descriptor-other-major.yaml` is lint-only until F4's runner exists.
+**Consequence:** protocol-l3 §4.2 says a module of another major "stays discoverable". This one was asked `IDENTIFY` and
+answered with the host's major; it is not asked again while it stays plugged in.
+**Supersedes:** none.
+**Related:** #1573, #1257, #1331, #160, FR-006, protocol-l3 §4.1 and §4.2.
