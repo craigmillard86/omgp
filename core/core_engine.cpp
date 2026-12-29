@@ -577,7 +577,7 @@ CoreEngine::Resume CoreEngine::issue_unreachable_turn(uint64_t now_us) {
         for (unsigned k = 0; k < kKinds && outcome == Resume::Nothing; ++k) {
             switch ((turn_source_ + at / kPool + k) % kKinds) {
             case 0:
-                outcome = drain_channel_switches(now_us);
+                outcome = drain_channel_switches(now_us, nullptr);
                 break;
             case 1:
                 outcome = drain_events(now_us);
@@ -620,14 +620,25 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // the next switch of a module whose last one was REFUSED is passed over while an event
     // queued before that refusal can be issued, because the application's retries could otherwise
     // refill this ring without end. #1535's is the other: after a switch that was not refused, the
-    // next gives way to one event if none has been drained since. Still called before the floor
+    // next gives way to one event if none has been drained since. #1571's is the third, and is
+    // applied just below: after any switch, refused or not, the next gives way to one item of the
+    // work that is not an event, if none has gone since. Still called before the floor
     // below is consulted, deliberately: the floor arbitrates between the event ring and the
     // non-event work it can starve, and a switch is neither. The yield itself does read the floor
     // (drain_channel_switches()), so a switch gives way only to an event that is going out in THIS
-    // phase and never to the non-event work behind it.
-    const Resume switch_outcome = drain_channel_switches(now_us);
+    // phase.
+    bool other_work_first = false;
+    const Resume switch_outcome = drain_channel_switches(now_us, &other_work_first);
     if (switch_outcome != Resume::Nothing) {
         return switch_outcome; // FR-005 on Refused: the budget is spent; every unsent item carries
+    }
+    if (other_work_first) {
+        // #1571 (ruling 2026-12-29): every switch that could go gives way, one of them to a waiting
+        // item of the work that is not an event. That goes now, ahead of the event ring, which is
+        // not what the switch is waiting for. Work-conserving: if none can be sent, the switch
+        // goes after all.
+        const Resume other = issue_non_event_demand(now_us);
+        return other != Resume::Nothing ? other : drain_channel_switches(now_us, nullptr);
     }
     // R-07's fixed order is event drains, then descriptor chunks, then parameter operations.
     // FR-020 itself only requires events ahead of the other two and is silent on desc-vs-param,
@@ -746,6 +757,7 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
         if (begin_desc_chunk(desc_hold_.node_id, desc_hold_.offset, now_us)) {
             // mutant-ok(equivalent, cxx_assign_const): a bool reads 42's low bit, 0 (assumed).
             desc_held_ = false;
+            ++other_work_turn_; // #1571
             return Resume::Issued;
         }
         return Resume::Refused;
@@ -777,9 +789,12 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
             outcome = other;
         }
     }
-    if (outcome == Resume::Issued && !lead_taken_) {
-        lead_taken_ = true;
-        discovery_leads_next_ = !discovery;
+    if (outcome == Resume::Issued) {
+        ++other_work_turn_; // #1571: every module's next switch has let such an item go
+        if (!lead_taken_) {
+            lead_taken_ = true;
+            discovery_leads_next_ = !discovery;
+        }
     }
     return outcome;
 }
@@ -1596,7 +1611,7 @@ uint64_t CoreEngine::oldest_queued_switch() const {
     return oldest;
 }
 
-CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
+CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us, bool* other_work_first) {
     // mutant-ok(equivalent, cxx_replace_scalar_call): an empty ring returns Nothing either way.
     if (channel_queue_.empty()) {
         return Resume::Nothing;
@@ -1617,9 +1632,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
     // the question, not a separate one: in the superframe after an event drain the floor defers the
     // event ring behind the non-event work (issue_demand()), so yielding there would pass the
     // switch over for an event that is not going out and hand the slot to an IDENTIFY, a descriptor
-    // chunk or a parameter operation instead — work the ruling (2026-12-26, item 5: "pending events
-    // go before that module's next switch") does not put ahead of it and FR-011 puts behind it. In
-    // a floor superframe the switch therefore goes out and the event keeps the place the floor gave
+    // chunk or a parameter operation instead, every time. #1571 (ruling 2026-12-29) puts one such
+    // item ahead of it, by its own test in the loop below, and no more than one. That done, in
+    // a floor superframe the switch goes out and the event keeps the place the floor gave
     // it; the superframe after is not a floor one (event_floor_defers() spans exactly one), so the
     // event is never held for more than it.
     // A turn (#1352) has no floor: issue_unreachable_turn() offers its module's event next whether
@@ -1710,6 +1725,14 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
             ++yielded;
             continue;
         }
+        if (other_work_first != nullptr && node.switch_sent_in_work_turn == other_work_turn_) {
+            // #1571 (ruling 2026-12-29): no IDENTIFY, descriptor chunk or parameter operation has
+            // gone out since this module's last switch did, so one that can goes first. After a
+            // refusal too. Asked last, so a switch that waits for something else asks for nothing.
+            *other_work_first = true;
+            ++yielded;
+            continue;
+        }
         if (!admit_demand(cost_estimate(node.last_measured_duration_us))) {
             return Resume::Refused; // FR-005: carried over at the head, keeping its place
         }
@@ -1758,8 +1781,9 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us) {
                           static_cast<uint8_t>(written), TxKind::SelectChannel, now_us)) {
             forget_queued_switch(item.node_id); // removed only once it is actually on the wire
             node.switch_sent_before = next_switch_order_;
-            node.switch_sent_in_turn = event_turn_; // #1535
-            node.switch_yields_to_before = 0;       // #1431: the yield was this switch's alone
+            node.switch_sent_in_turn = event_turn_;           // #1535
+            node.switch_sent_in_work_turn = other_work_turn_; // #1571
+            node.switch_yields_to_before = 0; // #1431: the yield was this switch's alone
             // Issue #1124 (ruling 2026-12-20, docs/OPEN-QUESTIONS.md item 2): the record now names
             // WHICH request a CHANNEL_SETTLED must echo (protocol-l3 §3.4's `u8 seq`), and that the
             // request has reached the wire at all — settle_matches() refuses a settle for a switch

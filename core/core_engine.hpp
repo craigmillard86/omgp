@@ -939,12 +939,25 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // can (by construction), FR-020 floor superframes apart. A switch that SETTLED never waits for
     // this: its CHANNEL_SETTLED was read by an event drain. One that TIMED OUT may.
     //
+    // AFTER ANY SWITCH, REFUSED OR NOT (#1571, ruling 2026-12-29): the module's next one is passed
+    // over while an IDENTIFY, a descriptor chunk or a parameter operation can go out and none has
+    // since the last one was sent. So between two switches of one module at least one such item
+    // goes, if one can (by construction). Which one is issue_non_event_demand()'s choice. It goes
+    // ahead of the event ring too, because it is what the switch waits for; a switch that waits for
+    // an event, or behind an older switch, does not ask for it. Demonstrated by `#1571: modules
+    // that are asked for another switch the moment one ends ...`, for the arms it lists. Not in a
+    // turn (#1352). NOT claimed: a bound on one module's discovery. With N modules looping it gets
+    // one item for every N switches at worst.
+    //
     // THE BOUND ON A RETRY'S WAIT, from its acceptance and while its module is reachable: at most
     // one demand item for each event queued at the refusal, one for each other module, ONE event
-    // more (#1535, below), and the turns of unreachable modules, at most one in 10 superframes
+    // more (#1535, below), ONE item of other work (#1571, below), and the turns of unreachable
+    // modules, at most one in 10 superframes
     // (#1352). By construction. While it is queued, a demand phase is a turn, or sends another
     // module's switch (once each), or sends the retry, or finds that the oldest reachable switch
-    // gives way and sends the event it gives way to. If this retry is held behind an older RETRY,
+    // gives way and sends the event it gives way to, or sends #1571's one item. One, because it
+    // ends every module's wait for such an item, and a module that sends again after it stays
+    // behind this retry and asks for nothing. If this retry is held behind an older RETRY,
     // its own refusal came after the older one's, so the event was queued at both. If it is held
     // behind an older switch that was not refused (a demoted module's), that one can give way to an
     // event queued after this refusal. That happens once: the drain ends every module's #1535 wait
@@ -971,18 +984,22 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // THE REFILL. A retry that goes ahead of an event is refused with that event queued, so the
     // module's next retry gives way to it. While the event is the next one out and can be sent,
     // each looping module therefore sends at most one switch ahead of it, but for FR-020 floor
-    // superframes, in which no switch gives way (measured without the floor, with 2 and with 111
-    // looping modules).
+    // superframes, in which no switch gives way to an event (measured without the floor, with 2 and
+    // with 111 looping modules). At most one of #1571's items goes ahead of it besides, outside
+    // those superframes: a module that sends after the event is queued gives way to the event
+    // first.
     //
-    // The yield is to the EVENT and to nothing else. A floor superframe defers the event ring
-    // behind the non-event work, so a switch passed over there would be overtaken by a descriptor
-    // chunk, an IDENTIFY or a parameter set — the ruling puts none of those ahead of it. Hence the
+    // #1431's and #1535's yields are to the EVENT. A floor superframe defers the event ring
+    // behind the non-event work, so a switch passed over for it there would be overtaken by a
+    // descriptor chunk, an IDENTIFY or a parameter set, and #1571 allows that once. Hence the
     // floor is part of the yield's own test, and the retry's wait is bounded in superframes as well
     // as in drains (`#1431/FR-020: a retry is not passed over in a floor superframe ...`).
     //
     // The floor's own inputs are untouched: a pending switch is not counted in
     // non_event_demand_pending(), which would defer events for work the floor does not arbitrate.
-    Resume drain_channel_switches(uint64_t now_us);
+    // `other_work_first`, when given, is set if a switch was passed over for #1571's rule; null
+    // switches that rule off (a turn, or no such work that can be sent).
+    Resume drain_channel_switches(uint64_t now_us, bool* other_work_first);
     // The EventDrainItem::order of the item drain_events() would issue in this pass or turn, budget
     // aside, or UINT64_MAX when there is none: the same order and the same tests, read-only.
     // #1431's yield asks this together, outside a turn, with event_floor_defers(), so a switch
@@ -1093,6 +1110,9 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Advanced by every GET_EVENT that goes on the wire (#1535). From 1, so that a module's mark
     // taken from it is never 0, which means "none".
     uint64_t event_turn_ = 1;
+    // The same for every IDENTIFY, READ_DESC and parameter operation (#1571), one sent in an
+    // unreachable module's turn included.
+    uint64_t other_work_turn_ = 1;
 
     // R-10's id pool, one flag per ParamRequestId: in use from get_param() until the result is
     // delivered or its delivery refused. Sized by the ring's capacity, which is also the id space

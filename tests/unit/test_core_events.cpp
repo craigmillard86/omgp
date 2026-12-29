@@ -3870,7 +3870,7 @@ TEST_CASE("#1535: after a switch that ended with no event drained, the module's 
         if (why == 0) {
             gone.switch_outstanding = false;
         } else if (why == 1) {
-            gone.discovery = DiscoveryState::Undiscovered;
+            gone.discovery = DiscoveryState::DescriptorUnreadable;
         } else {
             gone.in_use = false;
         }
@@ -4062,6 +4062,18 @@ TEST_CASE("#1571: a module's next switch gives way to one waiting item of other 
         o.again(Order::kA);
         o.phases(2u);
         CHECK(o.seq == "ApAp");
+    }
+    SECTION("and so were two of them, of different kinds") {
+        o.phases(1u);
+        o.param();
+        o.phases(1u);
+        o.b.module(Order::kNew, kBp, DiscoveryState::ReadingDescriptor);
+        Bk::push_desc(o.b.engine(), Order::kNew);
+        o.phases(1u);
+        o.param();
+        o.again(Order::kA);
+        o.phases(1u);
+        CHECK(o.seq == "ApdA");
     }
     SECTION("none waiting, or none that can be sent: the switch goes out at once") {
         o.phases(1u);
@@ -4958,7 +4970,8 @@ void check_every_retry_is_bounded(EventNode kind) {
                 uint32_t anchor = 0;
                 Bk::set_floor_anchor(e, 0u, sf);
                 arrive();
-                size_t waited[3] = {};
+                size_t waited[3] = {}; // events and switches
+                size_t others[3] = {}; // the non-event work #1571 lets go
                 size_t bound[3] = {};
                 const auto ask_again = [&](size_t i) {
                     const uint8_t id = static_cast<uint8_t>(kRefused + i);
@@ -4966,6 +4979,7 @@ void check_every_retry_is_bounded(EventNode kind) {
                     // The events queued at the refusal, and one switch of each other module.
                     bound[i] = Bk::event_queued(e) + (refusing - 1u) + kOthers;
                     waited[i] = 0;
+                    others[i] = 0;
                     Bk::node(e, id).switch_issued = false;
                     REQUIRE(e.select_channel(id, 0u) == CoreStatus::Ok);
                 };
@@ -4982,7 +4996,7 @@ void check_every_retry_is_bounded(EventNode kind) {
                 // and the mutation run gives one case 20 s in all.
                 bool within = true;
                 bool accepted = true; // every switch the case asked for
-                bool one_sent = true; // one event or switch per phase, nothing behind them
+                bool one_sent = true; // one item per phase
                 bool kept = true;     // a phase with no budget loses nothing
                 for (size_t phase = 0; phase < 40u && within; ++phase) {
                     for (size_t i = 0; i < kOthers; ++i) {
@@ -5007,11 +5021,11 @@ void check_every_retry_is_bounded(EventNode kind) {
                     }
                     const size_t switches = Bk::switches_queued(e);
                     const size_t events = Bk::event_queued(e);
-                    // An event or a switch, never the non-event work behind them.
-                    one_sent =
-                        Bk::issue_demand(e, b.now_us()) &&
-                        Bk::switches_queued(e) + Bk::event_queued(e) + 1u == switches + events &&
-                        one_sent;
+                    one_sent = Bk::issue_demand(e, b.now_us()) && one_sent;
+                    // An event or a switch, or the non-event work behind them (#1571).
+                    const size_t left = Bk::switches_queued(e) + Bk::event_queued(e);
+                    const bool other = left == switches + events;
+                    one_sent = (other ? floor : left + 1u == switches + events) && one_sent;
                     if (floor && Bk::event_queued(e) < events) {
                         anchor = sf;
                     }
@@ -5021,8 +5035,8 @@ void check_every_retry_is_bounded(EventNode kind) {
                             ++retries;
                             ask_again(i);
                         } else {
-                            ++waited[i];
-                            within = within && waited[i] <= bound[i];
+                            ++(other ? others : waited)[i];
+                            within = within && waited[i] <= bound[i] && others[i] <= 1u;
                         }
                     }
                     Bk::set_floor_anchor(e, anchor, ++sf);
@@ -5103,12 +5117,13 @@ TEST_CASE("#1431/FR-005: a waiting retry and the superframe budget — nothing i
     }
 }
 
-TEST_CASE("#1431/FR-020: a retry is not passed over in a floor superframe — non-event work never "
-          "goes ahead of a refused module's switch [events][us4]") {
+TEST_CASE("#1431/FR-020: a retry is not passed over in a floor superframe once other work has had "
+          "its one turn (#1571) [events][us4]") {
     // The yield gives way to an EVENT (ruling 2026-12-26, item 5) and to nothing else. In a
     // superframe where the FR-020 floor defers the event ring, the event is not going out, so
     // passing the switch over would hand the slot to an IDENTIFY, a descriptor chunk or a
-    // parameter operation — work no ruling puts ahead of it and FR-011 puts behind it.
+    // parameter operation. #1571 (ruling 2026-12-29) puts ONE of those ahead of it, and no more.
+    // That one is spent here: refuse() refuses a switch this engine never sent, so none is owed.
     constexpr uint8_t kRefused = 0x20;
     constexpr uint8_t kEvent = 0x21;
     constexpr uint8_t kNeverAnswers = 0x22; // keeps non_event_demand_pending() true for ever

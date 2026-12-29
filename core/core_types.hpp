@@ -413,6 +413,9 @@ struct NodeRecord {
     // yet. While the two are equal no event has been drained since, and this module's next switch
     // gives way to one, unless the last was refused, which has the rule above instead.
     uint64_t switch_sent_in_turn = 0;
+    // #1571: the same for CoreEngine::other_work_turn_, the demand work that is neither an event
+    // nor a switch. After a refusal too.
+    uint64_t switch_sent_in_work_turn = 0;
     // Event-rate / flood defence (spec FR-025/FR-026, research.md R-07 correction):
     // FR-025's K = 1: the superframe in which this node's last GET_EVENT was ISSUED, 0 for
     // never. The same once-per-superframe-per-node marker desc_stalled_superframe above is,

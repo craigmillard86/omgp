@@ -11171,3 +11171,53 @@ because that switch gives way to it. One and not one per module (by construction
 3 of "What it does not bound", the claim label that a settled or timed-out switch earns no yield, and "The
 bound on a retry's wait", which is now one event longer in the case under Cost.
 **Related:** #1431, #1352, #1112, FR-011, FR-020, FR-028.
+
+---
+
+## 2026-12-29 — #1571: a module's next switch also gives way to one item of the work that is not an event
+
+Channel switches go ahead of all other demand work. #1431 and #1535 made a module's next switch give way to an
+event. Nothing made it give way to an `IDENTIFY`, a descriptor chunk or a parameter operation, and the FR-020
+floor protects those from events only.
+
+**Ruling:** human, 2026-12-29 (maintainer, in session; recorded by the agent): after a finished switch, one
+waiting item of other work also goes before that module's next switch. Not taken: discovery only (parameter
+operations could still wait for ever), and leaving it.
+
+**What was found while building it.** The issue names switches that keep timing out. Measured on the full rig
+(2026-12-29, 64 superframes, the application asking again at once):
+
+| looping modules | new module identified | parameter operation sent |
+|---|---|---|
+| 1, 4 (0 ms window) and 8 (5 ms), timing out | never | with 1 only |
+| 8, **settling** | never | never |
+| 1, 4 answering `ERR_BUSY` | yes | at once with 1, after 29 superframes with 4 |
+
+So switches that settle blocked this work as well, which #1535 found them not to do to events.
+
+**What was built.**
+- A module's next switch is passed over while such an item can go out and none has since that module's last
+  switch was sent. One that went out while the switch was outstanding counts.
+- A **refused** switch is a finished one, so a retry gives way too. This is the agent's reading of the ruling.
+- The item goes ahead of the event ring in that demand phase. Which item goes is #1511's order, unchanged.
+- If none can be sent, the switch goes out in the same phase. No other module's first switch gives way.
+- Not in an unreachable module's turn (#1352). A switch that waits for an event, or behind an older switch,
+  does not ask for such an item.
+
+**Claim labels (CLAUDE.md rule 11).** That one item goes between two switches of a module, if one can, is **by
+construction** (argued at `drain_channel_switches()` in `core/core_engine.hpp`) and **demonstrated by** `#1571:
+modules that are asked for another switch the moment one ends ...` for the arms it lists; the details by
+`#1571: a module's next switch gives way to one waiting item ...`, both in `tests/unit/test_core_events.cpp`.
+`tests/scenarios/f3-switch-loop-discovery.yaml` is lint-only until F4's runner exists.
+
+**Cost, measured** (400 superframes, 1, 4 and 8 modules whose switches settle after 0.2, 5 or 20 ms and are asked
+again at once): with nothing else waiting, none. Beside a parameter ring kept full, the mean wait of a switch
+for the wire grew by at most 396 us (from 2649 to 3045 us, 4 modules) and fewer switches went out (347 for 400);
+the longest wait was unchanged at 4 and 8 modules and went from 1950 to 2230 us with 1. A retry's wait and an
+event's wait each grow by at most one such item, FR-020 floor superframes apart (by construction; `#1431: the bound on every retry's wait ...`
+checks the retry's for what it lists).
+**Not bounded:** how long one new module takes. N looping modules leave one item for every N switches at worst.
+**Supersedes:** in the 2026-12-27 "#1431: the yield after a refused channel switch, as applied" entry and in the
+2026-12-28 "#1535" entry, what says that non-event work never goes ahead of a waiting switch, that a FR-020 floor
+superframe always sends the switch, and "The bound on a retry's wait", which is now one item longer.
+**Related:** #1535, #1431, #1511, #1352, FR-004, FR-006, FR-011, FR-020.
