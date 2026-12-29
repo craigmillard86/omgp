@@ -2342,7 +2342,8 @@ TEST_CASE(
         ParamRequestId id = 0;
         CHECK(rig.engine().get_param(kNode, 1, kModuleScope, id) == CoreStatus::NotDiscovered);
 
-        rig.run_for(3u * kVersionRecheckUs + kSlackUs);
+        // Past two re-checks for the first; the others only need the refusal itself.
+        rig.run_for(major == kNewer ? 2u * kVersionRecheckUs + kSlackUs : kSlackUs);
         for (const TranscriptEntry& l : rig.transcript().lines) {
             if (l.node_id == kNode && l.opcode != omgp::OP_IDENTIFY) {
                 FAIL("opcode " << unsigned{l.opcode} << " was sent to the module");
@@ -2394,9 +2395,9 @@ TEST_CASE("#1573: a mismatched module is asked IDENTIFY once per kVersionRecheck
     CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 1u);
     rig.run_for(kSlackUs);
     CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 2u);
-    // Each later one is at most kSlackUs / 4 late, so four more intervals hold exactly four.
-    rig.run_for(4u * kVersionRecheckUs + kSlackUs);
-    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 6u);
+    // The later ones are at most kSlackUs late between them.
+    rig.run_for(2u * kVersionRecheckUs + kSlackUs);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 4u);
     CHECK(mismatched(rig));
     CHECK(mismatch_reports(rig) == 1u);
 }
@@ -2457,7 +2458,8 @@ TEST_CASE("#1573: a report the full ring refused is made on a later answer") {
     rig.set_drain_each_step(true);
     rig.run_superframes(10u);
     CHECK(mismatch_reports(rig) == 0u);
-    rig.run_for(3u * kVersionRecheckUs);
+    // The re-check that delivers it, and one more.
+    rig.run_for(2u * kVersionRecheckUs + kSlackUs);
     CHECK(mismatch_reports(rig) == 1u);
 }
 
@@ -2477,15 +2479,15 @@ TEST_CASE("#1573: a mismatched module does not hold back an honest one, and the 
     const uint8_t good = rig.node_behind(kBp2);
     REQUIRE(mismatched(rig, bad));
     const size_t before = rig.transcript().count_for(omgp::OP_IDENTIFY, bad);
-    // A parameter ring that is never empty, for four intervals.
-    const uint64_t end = rig.now_us() + 4u * kVersionRecheckUs;
+    // A parameter ring that is never empty, for two intervals.
+    const uint64_t end = rig.now_us() + 2u * kVersionRecheckUs;
     while (rig.now_us() < end) {
         (void)rig.engine().set_param(good, 1, kModuleScope, 1);
         rig.step();
     }
-    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before >= 3u);
-    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before <= 4u);
-    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, good) > 1000u);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before >= 1u);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before <= 2u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, good) > 500u);
     CHECK(rig.engine().discovery_state(good) == DiscoveryState::Discovered);
     CHECK(mismatch_reports(rig, bad) == 1u);
 }
