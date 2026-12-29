@@ -464,6 +464,10 @@ confirm the application is told it has become unreachable and later told when it
   long as other demand work, such as a channel switch, comes first in every superframe
   (amended 2026-12-28, ratified by the maintainer; `docs/OPEN-QUESTIONS.md` "#1511: a turn the
   budget refuses goes to the other side for that superframe").
+  **After a channel switch (amended 2026-12-29):** after a module's channel switch has been
+  sent, its next one MUST give way to one waiting item of non-event work, if one can be sent
+  and fits in what is left of the superframe's budget and none has been sent since. That item
+  MAY go ahead of a waiting event. This does not apply in an unreachable module's turn (#1571).
   (Strict priority let a steady source of events — an endless honest backlog from two
   modules, or unjustified attribution probes from several backplanes — take every demand
   slot for ever and stop all discovery.) The latency bound above therefore holds for a

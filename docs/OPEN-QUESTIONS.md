@@ -11200,8 +11200,8 @@ So switches that settle blocked this work as well, which #1535 found them not to
   switch was sent. One that went out while the switch was outstanding counts.
 - A **refused** switch is a finished one, so a retry gives way too. This is the agent's reading of the ruling.
 - The item goes ahead of the event ring in that demand phase: a waiting event goes first only if the switch owes
-  one a turn (#1535). Also the agent's reading; FR-020's text does not state this exception yet, and amending it
-  is the maintainer's. Which item goes is #1511's order, unchanged.
+  one a turn (#1535). The maintainer approved this as text on 2026-12-29: FR-020's "After a channel switch"
+  amendment. Which item goes is #1511's order, unchanged.
 - If none can be sent, or the next one does not fit in what is left of the superframe's budget, the switch goes
   out in the same phase. An item that did not fit is still owed: the next superframe's first item always fits.
   (The first version ended the phase there, and one operation dearer than the rest of the superframe halved a
