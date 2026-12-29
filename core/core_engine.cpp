@@ -794,10 +794,10 @@ CoreEngine::Resume CoreEngine::issue_non_event_demand(uint64_t now_us) {
     }
     if (outcome == Resume::Issued) {
         ++other_work_turn_; // #1571: every module's next switch has let such an item go
-        if (!lead_taken_) {
-            lead_taken_ = true;
-            discovery_leads_next_ = !discovery;
-        }
+    }
+    if (outcome == Resume::Issued && !lead_taken_) {
+        lead_taken_ = true;
+        discovery_leads_next_ = !discovery;
     }
     return outcome;
 }
