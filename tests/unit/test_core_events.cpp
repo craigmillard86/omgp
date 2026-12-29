@@ -1958,6 +1958,51 @@ TEST_CASE(
     CHECK(switches >= kHorizon / 2u); // and the loop itself goes on
 }
 
+TEST_CASE(
+    "#1571: an operation too dear for what is left of the superframe costs a looping module no "
+    "switch [events][us4]") {
+    // Red team, PR #1572 round 2. A standing event source takes the first item of every second
+    // superframe, so the operation then meets the budget test. Only the ESTIMATE of its cost
+    // differs between the arms. Before the fix the dear arm sent 100 switches for the cheap one's
+    // 199 in 200 superframes: each refused operation cost the switch its slot too.
+    constexpr uint32_t kHorizon = 60;
+    size_t switches[2] = {};
+    size_t params[2] = {};
+    for (size_t arm = 0; arm < 2u; ++arm) {
+        const uint64_t estimate = arm == 0u ? 1u : 900000u;
+        constexpr uint8_t kParamBp = omgp::ADDR_backplane_min;
+        constexpr uint8_t kLoopBp = kParamBp + 1u;
+        constexpr uint8_t kSourceBp = kParamBp + 2u;
+        Rig rig;
+        const uint8_t plain = rig.bring_up(kParamBp);
+        (void)rig.bring_up(kSourceBp);
+        rig.install_switchable(kLoopBp, 1u);
+        rig.run_until([&] { return rig.discovered_ids().size() == 3u; }, 400u);
+        const uint8_t looper = rig.id_behind(kLoopBp);
+        rig.arm(kSourceBp, 0xFFu, {event_of(omgp::EVT_FAULT_RAISED, 0xFFu, {0xE1u})});
+        const size_t mark = rig.transcript().lines.size();
+        const uint32_t until = rig.transcript().last_superframe() + kHorizon;
+        rig.run_until(
+            [&] {
+                Bk::node(rig.engine(), plain).last_measured_duration_us = estimate;
+                if (!Bk::node(rig.engine(), looper).switch_outstanding) {
+                    REQUIRE(rig.engine().select_channel(looper, 0u) == CoreStatus::Ok);
+                }
+                (void)rig.engine().set_param(plain, 1u, 0u, 100u); // one is always waiting
+                return rig.transcript().last_superframe() >= until;
+            },
+            2u * kHorizon);
+        for (size_t i = mark; i < rig.transcript().lines.size(); ++i) {
+            const uint8_t opcode = rig.transcript().lines[i].entry.opcode;
+            switches[arm] += opcode == omgp::OP_SELECT_CHANNEL ? 1u : 0u;
+            params[arm] += opcode == omgp::OP_SET_PARAM ? 1u : 0u;
+        }
+    }
+    CAPTURE(switches[0], switches[1], params[0], params[1]);
+    CHECK(switches[1] + 2u >= switches[0]);
+    CHECK(params[1] >= kHorizon / 4u); // the operations are not held back for it
+}
+
 TEST_CASE("#1431/FR-010: a node id released and enrolled again owes no yield for the switch its "
           "previous enrolment was refused [events][us4]") {
     RefusalRig r;
@@ -4122,11 +4167,25 @@ TEST_CASE("#1571: a module's next switch gives way to one waiting item of other 
         o.phases(3u);
         CHECK(o.seq == "ApAe");
     }
-    SECTION("an item the budget refuses keeps its place, and the switch waits with it") {
+    SECTION("an item that does not fit the budget leaves the slot to the switch, and is still owed "
+            "the next one") {
         o.phases(1u);
         o.param();
         o.node(Order::kParam).last_measured_duration_us = 1000u;
         o.node(Order::kA).last_measured_duration_us = 1u;
+        o.again(Order::kA);
+        Bk::spend_budget(o.b.engine(), 999u);
+        o.phases(1u);
+        CHECK(o.seq == "AA");
+        o.again(Order::kA);
+        o.phases(2u); // a superframe's first item always fits
+        CHECK(o.seq == "AApA");
+    }
+    SECTION("neither fits: nothing is sent and nothing is lost") {
+        o.phases(1u);
+        o.param();
+        o.node(Order::kParam).last_measured_duration_us = 1000u;
+        o.node(Order::kA).last_measured_duration_us = 1000u;
         o.again(Order::kA);
         Bk::spend_budget(o.b.engine(), 999u);
         o.phases(3u);
