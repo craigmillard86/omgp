@@ -11252,3 +11252,37 @@ until F4's runner exists.
 **Not covered:** a module whose IDENTIFY carries the host's major but whose descriptor's `PROTOCOL` record carries
 another. It is still admitted. The ruling is about IDENTIFY.
 **Related:** #720, #1136, #160, #161, FR-006, protocol-l3 §3.1 and §4.2.
+
+## 2026-12-29 — #1534: a backplane that counts as working but whose answers cannot be used is reported, RULED
+
+**Ruling (maintainer, 2026-12-29), option 1 of three:** warn the application after three such answers in a row, and
+report once when a good one arrives. Told to the maintainer: a backplane that keeps switching between good and bad can
+cause repeated warnings. Not taken: warn only after a full second; only keep a counter. The rulings of 2026-12-27
+(#1240, #1356) and 2026-12-28 (#1351) had already settled that the application is told and no health state changes.
+
+**What was built.** `BackplaneAnswerFault` and `BackplaneAnswerFaultCleared`, naming the backplane
+(`data-model.md` §4, §7). "Three" is `TRUNK_suspect_after_failures`. These details are the agent's choice, not the
+maintainer's words:
+- "In a row" is counted per request: `GET_STATUS`, `BP_SLOT_MAP`, and each module's. A good status answer says nothing
+  about a slot map nobody can read, nor about the id used for a module, and trunk §6 sends one between almost any two
+  others. With one shared count the cases #1356 and #1351 name would never be reported.
+- The backplane's own two counts add up, so one that garbles both is reported at its third answer, not its fifth. It
+  is over when both requests have been answered usably.
+- A message whose header is right but whose status or slot-map payload does not decode counts as unusable. Trunk §7
+  still takes it for a valid response.
+- An `ERROR` is a usable answer. A backplane that refuses every `BP_SLOT_MAP` is not reported by this.
+- Only an enrolled address is reported, and a request that gets no answer counts neither way.
+- Neither kind may use the ring's reserve (§8a). A report there was no room for is made at that address's next outcome.
+
+**Claim labels (CLAUDE.md rule 11).** That no health state changes with either report is **by construction**
+(`note_answer_fault()` writes only its own counts and the ring); the rest is **demonstrated by** the `#1534:` cases in
+`tests/unit/test_core_busy_budget.cpp`. `tests/scenarios/f09-backplane-own-answers-unusable.yaml` is lint-only until
+F4's runner exists.
+**Consequences:** a backplane that garbles everything is reported by this before its `BackplaneSuspect`. A warning about
+one module's answers stays open while nobody asks that module anything, because nothing has shown it is over.
+**Not covered:** a wrong id on the kinds protocol-l3 §3's check leaves out (`GET_STATUS`, `READ_DESC`,
+`SELECT_CHANNEL`), which the host still reads; such an answer does not end a warning either. How often a backplane that
+alternates on purpose can be reported: at most one pair of reports for every four of its answers.
+**Closes the accepted cost** in the 2026-12-27 entries on #1240 and #1356 and the 2026-12-28 entry on #1351, whose text
+otherwise stands. **Supersedes:** none.
+**Related:** #1534, #1240, #1356, #1351, #1530, #1521, trunk §5, §6, §7, protocol-l3 §3.

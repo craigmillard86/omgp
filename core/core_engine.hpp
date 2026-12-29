@@ -813,6 +813,15 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // report in this engine takes. Collapses the five-line LifecycleEvent{} + kind + node_id +
     // enqueue sequence the forwarding and cascade paths would otherwise repeat eleven times.
     void report(LifecycleKind kind, uint8_t node_id);
+    // #1534 (maintainer ruling 2026-12-29): counts the outstanding transaction's answer towards, or
+    // against, its backplane's answer fault, and reports the fault's start and end. `ev` is
+    // complete_request()'s copy, wiped if the answer was `refused`. Reads and writes no health
+    // state, so it can neither degrade nor recover anyone (by construction).
+    void note_answer_fault(TxKind kind, const link::MasterEvent& ev, bool refused);
+    // Whether the host can use `response` as an answer to the outstanding request: a readable
+    // ERROR, or, for a backplane's own status poll and slot map, a payload that decodes. Total for
+    // any bytes: it reads them only through the l3 codecs (CLAUDE.md rule 7).
+    bool answer_usable(TxKind kind, const link::FrameFields& response, uint8_t& node_id) const;
 
     // --- parameter reporting (spec FR-023/FR-024, protocol-l3 §3.1) -------------------------
 
