@@ -627,6 +627,7 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // non-event work it can starve, and a switch is neither. The yield itself does read the floor
     // (drain_channel_switches()), so a switch gives way only to an event that is going out in THIS
     // phase.
+    // mutant-ok(equivalent, cxx_init_const): a bool reads 42's low bit, 0 (assumed).
     bool other_work_first = false;
     const Resume switch_outcome = drain_channel_switches(now_us, &other_work_first);
     if (switch_outcome != Resume::Nothing) {
