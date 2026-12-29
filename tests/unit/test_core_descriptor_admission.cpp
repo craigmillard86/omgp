@@ -64,6 +64,12 @@ using omgp_test::StatusStep;
 
 namespace omgp::core {
 struct CoreEngineTestSeam {
+    static bool enqueue_lifecycle(CoreEngine& engine, const LifecycleEvent& ev) {
+        return engine.enqueue_lifecycle(ev);
+    }
+    static bool non_event_demand_pending(const CoreEngine& engine, uint64_t now_us) {
+        return engine.non_event_demand_pending(now_us);
+    }
     static void set_transcript(CoreEngine& engine, TranscriptFn fn, void* ctx) {
         engine.transcript_ = fn;
         engine.transcript_ctx_ = ctx;
@@ -2277,4 +2283,226 @@ TEST_CASE("#1362 rule 5: waiting on another module's read, its rejection and the
     CHECK(rejections(rig) == 1u);
     CHECK(rejected(rig, kNode));
     CHECK(rig.engine().discovery_state(kNode + 1u) == DiscoveryState::Discovered);
+}
+
+// =================================================================================================
+// #1573: a module that speaks another major protocol version (protocol-l3 §4.2)
+// =================================================================================================
+
+namespace {
+
+// slot_script(), with the version the IDENTIFY answer carries.
+std::vector<L3Step> versioned_script(const Served& d, uint8_t major, uint8_t minor) {
+    std::vector<L3Step> s = slot_script(0x01u, d);
+    omgp::l3::IdentifyResp r{};
+    r.major = major;
+    r.minor = minor;
+    r.module_type = omgp::MODULE_TYPE_CODES[0];
+    r.desc_len = static_cast<uint16_t>(d.bytes.size());
+    r.desc_crc = d.crc;
+    s[2] = L3Step::of(IdentifyStep{r});
+    return s;
+}
+
+constexpr uint8_t kNewer = omgp::PROTOCOL_MAJOR + 1u;
+using omgp::core::kVersionRecheckUs;
+// Intervals are run in simulated time, not in superframes: a superframe is not exactly T_poll long
+// in this rig. kSlackUs is room for the ones around an instant.
+constexpr uint64_t kSlackUs = 10u * omgp::TRUNK_T_poll_us;
+
+bool mismatched(Rig& rig, uint8_t node = kNode) {
+    return rig.engine().discovery_state(node) == DiscoveryState::VersionMismatch;
+}
+
+size_t mismatch_reports(Rig& rig, uint8_t node = kNode) {
+    return rig.recorder().count_for(LifecycleKind::NodeVersionMismatch, node);
+}
+
+void run_to_first_identify(Rig& rig, uint8_t node = kNode) {
+    rig.run_until([&] { return rig.transcript().count_for(omgp::OP_IDENTIFY, node) >= 1u; }, 100u);
+    rig.run_superframes(10u);
+}
+
+} // namespace
+
+TEST_CASE(
+    "#1573: a module answering another major is not discovered, is sent nothing but IDENTIFY, "
+    "and is reported once with its major") {
+    // Every other value of the byte, not only a newer one: §4.2 says "mismatch".
+    for (const unsigned major : {unsigned{kNewer}, 0u, 0x81u, 0xFFu}) {
+        CAPTURE(major);
+        const Served d = served(blob_of(honest_tail()));
+        Rig rig;
+        rig.install(kBp, versioned_script(d, static_cast<uint8_t>(major), 0));
+        run_to_first_identify(rig);
+        CHECK(mismatched(rig));
+
+        CHECK(rig.engine().set_param(kNode, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+        CHECK(rig.engine().select_channel(kNode, 1) == CoreStatus::NotDiscovered);
+        ParamRequestId id = 0;
+        CHECK(rig.engine().get_param(kNode, 1, kModuleScope, id) == CoreStatus::NotDiscovered);
+
+        // Past two re-checks for the first; the others only need the refusal itself.
+        rig.run_for(major == kNewer ? 2u * kVersionRecheckUs + kSlackUs : kSlackUs);
+        for (const TranscriptEntry& l : rig.transcript().lines) {
+            if (l.node_id == kNode && l.opcode != omgp::OP_IDENTIFY) {
+                FAIL("opcode " << unsigned{l.opcode} << " was sent to the module");
+            }
+        }
+        CHECK(mismatched(rig));
+        CHECK(mismatch_reports(rig) == 1u);
+        CHECK(rig.recorder().first(LifecycleKind::NodeVersionMismatch, kNode).identified_major ==
+              major);
+        CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+        CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+    }
+}
+
+TEST_CASE("#1573: a minor other than the host's changes nothing") {
+    for (const unsigned minor : {unsigned{omgp::PROTOCOL_MINOR} + 1u, 0xFFu}) {
+        CAPTURE(minor);
+        const Served d = served(blob_of(honest_tail()));
+        Rig rig;
+        rig.install(kBp, versioned_script(d, omgp::PROTOCOL_MAJOR, static_cast<uint8_t>(minor)));
+        rig.run_until(
+            [&] { return rig.engine().discovery_state(kNode) == DiscoveryState::Discovered; },
+            400u);
+        CHECK(mismatch_reports(rig) == 0u);
+        CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+    }
+}
+
+TEST_CASE("#1573: a mismatched module is asked IDENTIFY once per kVersionRecheckUs, answered or "
+          "not") {
+    const Served d = served(blob_of(honest_tail()));
+    const bool silent = GENERATE(false, true);
+    CAPTURE(silent);
+    Rig rig;
+    rig.install(kBp, versioned_script(d, kNewer, 0));
+    run_to_first_identify(rig);
+    REQUIRE(mismatched(rig));
+    REQUIRE(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 1u);
+    if (silent) {
+        // The backplane stays; only the module's IDENTIFY goes unanswered.
+        std::vector<L3Step> s = versioned_script(d, kNewer, 0);
+        s.erase(s.begin() + 2);
+        rig.install(kBp, s);
+    }
+    const uint64_t due = Bk::node(rig.engine(), kNode).version_recheck_us;
+    REQUIRE(due > rig.now_us());
+    CHECK(due <= rig.now_us() + kVersionRecheckUs);
+    rig.run_for(due - rig.now_us() - byte_us());
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 1u);
+    rig.run_for(kSlackUs);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 2u);
+    // The later ones are at most kSlackUs late between them.
+    rig.run_for(2u * kVersionRecheckUs + kSlackUs);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 4u);
+    CHECK(mismatched(rig));
+    CHECK(mismatch_reports(rig) == 1u);
+}
+
+TEST_CASE("#1573: a matching module in the same slot is discovered normally, whether or not the "
+          "slot was ever seen empty") {
+    const Served newer = served(blob_of(honest_tail()));
+    // Other bytes, so another desc_crc: the refused answer's must not count as this attach's first
+    // (protocol-l3 §4, NodeDescriptorChanged).
+    std::vector<Rec> tail = honest_tail();
+    tail.push_back(channel(7));
+    const Served good = served(blob_of(tail));
+    REQUIRE(good.crc != newer.crc);
+    const bool seen_empty = GENERATE(false, true);
+    CAPTURE(seen_empty);
+    Rig rig;
+    rig.install(kBp, versioned_script(newer, kNewer, 0));
+    run_to_first_identify(rig);
+    REQUIRE(mismatched(rig));
+    if (seen_empty) {
+        rig.install(kBp, slot_script(0x00u, newer));
+        rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
+    }
+    rig.install(kBp, slot_script(0x01u, good));
+    // Seen empty, the slot is a new attach and does not wait for the re-check.
+    rig.run_for(seen_empty ? kVersionRecheckUs / 2u : kVersionRecheckUs + 10u * kSlackUs);
+    CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::Discovered);
+    CHECK(mismatch_reports(rig) == 1u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorChanged) == 0u);
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
+    CHECK(same_bytes(Bk::node(rig.engine(), kNode).descriptor, good.bytes));
+}
+
+TEST_CASE("#1573: a module re-inserted with the same major is reported again, once") {
+    const Served d = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.install(kBp, versioned_script(d, kNewer, 0));
+    run_to_first_identify(rig);
+    rig.install(kBp, slot_script(0x00u, d));
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
+    rig.install(kBp, versioned_script(d, kNewer, 0));
+    rig.run_for(2u * kVersionRecheckUs);
+    CHECK(mismatched(rig));
+    CHECK(mismatch_reports(rig) == 2u);
+}
+
+TEST_CASE("#1573: a report the full ring refused is made on a later answer") {
+    const Served d = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.set_drain_each_step(false);
+    LifecycleEvent filler{};
+    filler.kind = LifecycleKind::ModuleEvent;
+    while (Bk::enqueue_lifecycle(rig.engine(), filler)) {
+    }
+    rig.install(kBp, versioned_script(d, kNewer, 0));
+    run_to_first_identify(rig);
+    CHECK(mismatched(rig));
+    rig.set_drain_each_step(true);
+    rig.run_superframes(10u);
+    CHECK(mismatch_reports(rig) == 0u);
+    // The re-check that delivers it, and one more.
+    rig.run_for(2u * kVersionRecheckUs + kSlackUs);
+    CHECK(mismatch_reports(rig) == 1u);
+}
+
+TEST_CASE("#1573: a mismatched module does not hold back an honest one, and the honest one's "
+          "traffic does not hold back its re-check") {
+    const Served d = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.install(kBp, versioned_script(d, kNewer, 0));
+    rig.install(kBp2, slot_script(0x01u, d));
+    rig.run_until(
+        [&] {
+            const uint8_t g = rig.node_behind(kBp2);
+            return g != 0 && rig.engine().discovery_state(g) == DiscoveryState::Discovered;
+        },
+        600u);
+    const uint8_t bad = rig.node_behind(kBp);
+    const uint8_t good = rig.node_behind(kBp2);
+    REQUIRE(mismatched(rig, bad));
+    const size_t before = rig.transcript().count_for(omgp::OP_IDENTIFY, bad);
+    // A parameter ring that is never empty, for two intervals.
+    const uint64_t end = rig.now_us() + 2u * kVersionRecheckUs;
+    while (rig.now_us() < end) {
+        (void)rig.engine().set_param(good, 1, kModuleScope, 1);
+        rig.step();
+    }
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before >= 1u);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before <= 2u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, good) > 500u);
+    CHECK(rig.engine().discovery_state(good) == DiscoveryState::Discovered);
+    CHECK(mismatch_reports(rig, bad) == 1u);
+}
+
+TEST_CASE("#1573: the re-check is demand work the FR-020 floor protects while it is due, and only "
+          "then") {
+    const Served d = served(blob_of(honest_tail()));
+    Rig rig;
+    rig.install(kBp, versioned_script(d, kNewer, 0));
+    run_to_first_identify(rig);
+    REQUIRE(mismatched(rig));
+    CHECK_FALSE(Bk::non_event_demand_pending(rig.engine(), rig.now_us()));
+    // Due AT its instant, not after it.
+    const uint64_t due = Bk::node(rig.engine(), kNode).version_recheck_us;
+    CHECK_FALSE(Bk::non_event_demand_pending(rig.engine(), due - 1u));
+    CHECK(Bk::non_event_demand_pending(rig.engine(), due));
+    CHECK(Bk::non_event_demand_pending(rig.engine(), rig.now_us() + omgp::core::kVersionRecheckUs));
 }

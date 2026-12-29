@@ -666,7 +666,7 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     // (0 of 4 at three and four flooding backplanes before the floor) and `SC-006/US1 AS3:
     // SEVERAL backplanes' ...` (5 of 32 before). NOT demonstrated: a bound in superframes on any
     // one module's discovery under an arbitrary mix — the cases measure a horizon.
-    const bool floor = event_floor_defers();
+    const bool floor = event_floor_defers(now_us);
     if (!floor) {
         const Resume ev_outcome = drain_events(now_us);
         if (ev_outcome != Resume::Nothing) {
@@ -902,7 +902,7 @@ CoreEngine::Resume CoreEngine::issue_discovery(uint64_t now_us) {
     return Resume::Nothing;
 }
 
-bool CoreEngine::non_event_demand_pending() const {
+bool CoreEngine::non_event_demand_pending(uint64_t now_us) const {
     if (desc_held_ || !desc_queue_.empty() || !param_queue_.empty()) {
         return true;
     }
@@ -916,16 +916,21 @@ bool CoreEngine::non_event_demand_pending() const {
         // ever, which is the stated cost: events then get every second superframe's demand phase.
         if (node.discovery == DiscoveryState::Undiscovered ||
             node.discovery == DiscoveryState::Identifying ||
-            node.discovery == DiscoveryState::ReadingDescriptor) {
+            node.discovery == DiscoveryState::ReadingDescriptor ||
+            version_recheck_due(node, now_us)) {
             return true;
         }
     }
     return false;
 }
 
-bool CoreEngine::event_floor_defers() const {
+bool CoreEngine::version_recheck_due(const NodeRecord& node, uint64_t now_us) {
+    return node.discovery == DiscoveryState::VersionMismatch && now_us >= node.version_recheck_us;
+}
+
+bool CoreEngine::event_floor_defers(uint64_t now_us) const {
     return event_issued_superframe_ != 0u && event_issued_superframe_ + 1u == superframe_ &&
-           non_event_demand_pending();
+           non_event_demand_pending(now_us);
 }
 
 CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
@@ -943,7 +948,8 @@ CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
     // sequence, not of wall-clock or caller cadence.
     // Identifying is included, not only Undiscovered: a module that did not answer is RETRIED,
     // never abandoned (User Story 1 AS3), and data-model.md §2 keeps a node whose IDENTIFY is
-    // in flight or unanswered in exactly that state.
+    // in flight or unanswered in exactly that state. A module in VersionMismatch is asked too, but
+    // only every kVersionRecheckUs (#1573), so it costs the others one item per interval.
     const uint16_t id_pool = static_cast<uint16_t>(ADDR_module_max - ADDR_module_min + 1);
     // n == id_pool would revisit the node n == 0 named, which this loop already passed over as
     // ineligible (an eligible one returned). Argued from the loop body, not measured.
@@ -956,7 +962,7 @@ CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
             continue;
         }
         if (node.discovery != DiscoveryState::Undiscovered &&
-            node.discovery != DiscoveryState::Identifying) {
+            node.discovery != DiscoveryState::Identifying && !version_recheck_due(node, now_us)) {
             continue;
         }
         if (busy_backoff_holds(id, now_us)) {
@@ -971,7 +977,13 @@ CoreEngine::Resume CoreEngine::scan_identify(uint64_t now_us) {
             // data-model.md §2: Identifying is "IDENTIFY in flight, or its result known but not
             // yet checked against the cache" — entered when the request goes out, left only for
             // ReadingDescriptor or Discovered.
-            node.discovery = DiscoveryState::Identifying;
+            // A re-check keeps its state (#1573): unanswered, it must not become one that is asked
+            // every superframe.
+            if (node.discovery == DiscoveryState::VersionMismatch) {
+                node.version_recheck_us = now_us + kVersionRecheckUs;
+            } else {
+                node.discovery = DiscoveryState::Identifying;
+            }
             demand_issued_ = true;
             return Resume::Issued;
         }
@@ -1642,7 +1654,7 @@ CoreEngine::Resume CoreEngine::drain_channel_switches(uint64_t now_us, bool* oth
     // event is never held for more than it.
     // A turn (#1352) has no floor: issue_unreachable_turn() offers its module's event next whether
     // or not the superframe is a floor one, and next_event_order() names no other module's.
-    const bool floor = turn_node_ == kBusNodeId && event_floor_defers();
+    const bool floor = turn_node_ == kBusNodeId && event_floor_defers(now_us);
     const uint64_t next_event = floor ? UINT64_MAX : next_event_order(now_us);
     // Items passed over for that reason. They stay where they are, at the front, so this is also
     // the position of the next item to look at.
@@ -3153,7 +3165,6 @@ void CoreEngine::on_slot_map(const link::MasterEvent& ev, uint64_t now_us) {
 }
 
 void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
-    (void)now_us;
     const size_t idx = node_index(tx_node_);
     if (idx == kNoNodeIndex || !nodes_[idx].in_use) {
         return; // the slot emptied while this IDENTIFY was in flight
@@ -3175,6 +3186,24 @@ void CoreEngine::on_identify(const link::MasterEvent& ev, uint64_t now_us) {
     }
     l3::IdentifyResp resp{};
     if (l3::decode_identify_resp(payload.data, payload.len, resp) != l3::Status::Ok) {
+        return;
+    }
+    // protocol-l3 §4.2: on a MAJOR mismatch the host "refuses normal operation, module stays
+    // discoverable" (#1573, maintainer ruling 2026-12-29). Before anything else in the answer is
+    // used: another major may have redefined it, so it must not become this attach's first
+    // desc_crc, nor hit the cache. `minor` is not looked at, which §4.2 allows.
+    // The module draws no traffic but the IDENTIFY above, because every other module-addressed pass
+    // is gated on Discovered or ReadingDescriptor (by construction, as for DescriptorUnreadable).
+    if (resp.major != PROTOCOL_MAJOR) {
+        node.discovery = DiscoveryState::VersionMismatch;
+        node.version_recheck_us = now_us + kVersionRecheckUs;
+        if (!node.version_mismatch_reported) {
+            LifecycleEvent mismatch{};
+            mismatch.kind = LifecycleKind::NodeVersionMismatch;
+            mismatch.node_id = tx_node_;
+            mismatch.identified_major = resp.major;
+            node.version_mismatch_reported = enqueue_lifecycle(mismatch);
+        }
         return;
     }
     // protocol-l3 §4: "A desc_crc that changes without a re-insertion is itself a fault signal,

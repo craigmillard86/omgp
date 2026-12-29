@@ -667,6 +667,7 @@ Side expected_side(LifecycleKind kind) {
     case LifecycleKind::NodeDescriptorUnreadable:
     case LifecycleKind::NodeDescriptorChanged:
     case LifecycleKind::NodeDescriptorRejected:
+    case LifecycleKind::NodeVersionMismatch:
         return Side::Open;
     }
     return Side::NotAKind;
@@ -771,10 +772,10 @@ TEST_CASE("#1348: every LifecycleKind is classified reserved or not, with no def
         CHECK(Seam::enqueue_lifecycle(rig.engine, lifecycle(kind, 1)) == want);
         want ? ++reserved : ++open;
     }
-    // The walk visited every enumerator: 26 today, NodeDescriptorRejected the last.
+    // The walk visited every enumerator: 27 today, NodeVersionMismatch the last.
     CHECK(reserved == 13);
-    CHECK(open == 13);
-    CHECK(reserved + open == static_cast<size_t>(LifecycleKind::NodeDescriptorRejected) + 1);
+    CHECK(open == 14);
+    CHECK(reserved + open == static_cast<size_t>(LifecycleKind::NodeVersionMismatch) + 1);
 }
 
 TEST_CASE("#1348: a refused ModuleEvent is still counted in dropped_deliveries() and queues "
