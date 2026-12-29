@@ -413,7 +413,7 @@ retries on every `ERR_BUSY` can keep the ring non-empty. **Demonstrated** before
 modules retried this way left a pending event with no GET_EVENT for 64 superframes. After a refusal,
 that module's next switch now waits for the events that were already queued at the refusal, and for no
 later one (maintainer ruling 2026-12-27, "Maintainer rulings on five design choices", item 4;
-`data-model.md` §6). It never waits for non-event work: in a superframe where the FR-020 floor defers
+`data-model.md` §6). It waits for non-event work at most once (#1571, below): otherwise, in a superframe where the FR-020 floor defers
 the event ring, the switch goes out. Switches for other modules keep the order above, except that a
 module sends at most one switch ahead of a queued retry. Accepted costs: a retry after a refusal is slower,
 by at most one demand item for each event queued at the refusal and one for each other module
@@ -430,7 +430,16 @@ declared window of 0 ms, or 8 with 5 ms, left an event and a demoted module's sw
 superframes. A module's next switch now gives way to one event if none has been drained since its last
 switch was sent, and no module goes past any one queued switch twice, a retry or not. A switch that settles
 pays nothing for the first rule: its `CHANNEL_SETTLED` was itself read by an event drain, which is also why
-settling switches never starved anything.
+settling switches never starved an event.
+
+**Amendment (2026-12-29, #1571): a module's next switch also gives way to one item of non-event work.**
+Maintainer ruling 2026-12-29, `docs/OPEN-QUESTIONS.md` "#1571: ...". The FR-020 floor protects discovery and
+the parameter ring from events, and nothing protected them from switches. **Demonstrated** before the change,
+with an application that asks again at once: one module whose switches time out (0 ms window) kept a new
+module from being identified for 64 superframes, and 8 whose switches settle did the same and stopped a
+parameter operation too. After any switch, refused or not, the next one now gives way to one such item if none
+has gone since. **Measured** cost, 1, 4 and 8 modules whose switches settle, asked again at once beside a full
+parameter ring: the mean wait for the wire grew by at most 396 us (15 %), and nothing with that ring empty.
 
 With #1352's hold (below) the same rules read what can go out in that pass. A retry gives way only to an
 event that is not held, and a retry held with its unreachable module holds no other module back. In a
