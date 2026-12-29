@@ -26,6 +26,7 @@ enum class DiscoveryState : uint8_t {
     Undiscovered, Identifying, ReadingDescriptor, Discovered,
     DescriptorUnreadable, // #161 amendment, below
     DescriptorRejected,   // #160 amendment, below
+    VersionMismatch,      // #1573 amendment, below
 };
 ```
 
@@ -83,6 +84,14 @@ behaviour taken from an unallocated code. A label on a **known** non-ENUM kind i
 `ParamEnumNotEnum`, and one naming no declared `PARAM` is still `DanglingParamEnum`. Which reading
 of #1259 ∩ §4.2 stands is PENDING (`docs/OPEN-QUESTIONS.md` 2026-12-27).
 
+*(Amended 2026-12-29, #1573; protocol-l3 §4.2, maintainer ruling 2026-12-29.)* `VersionMismatch`: the
+module's `IDENTIFY` answer carried a `major` other than the host's. Nothing else in that answer is
+used, and the module is sent no `READ_DESC` and no demand traffic. It is reported once per attach
+(`NodeVersionMismatch`, §7). Unlike the two states above it does not wait for a re-attach: the module
+is asked `IDENTIFY` again every `TRUNK_busy_backoff_ceiling_ms`, answered or not, and an answer with
+the host's `major` takes it into discovery. A due re-check is non-event demand work like any other
+`IDENTIFY` (§6). A different `minor` changes nothing.
+
 ## 3. Node record (module)
 
 Fixed table, `LIMIT_max_nodes` entries, indexed by `node_id - ADDR_module_min` (R-05):
@@ -134,6 +143,10 @@ struct NodeRecord {
     bool presence_owed = false;       // the ring refused this module's presence event; it is
                                       // re-offered, and its health reports wait for it (§7, §8a)
                                       // (Amended 2026-12-27, #1461: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 6.)
+    uint64_t version_recheck_us = 0;  // VersionMismatch: when IDENTIFY is next sent (§2)
+    bool version_mismatch_reported = false; // the §8a ring accepted this attach's one
+                                      // NodeVersionMismatch; a refused one is made again on the
+                                      // next such answer (both added 2026-12-29, #1573)
     // trunk §7 ERR_BUSY budget (#157, amended 2026-12-21): see BusyState below.
     BusyState busy{};
 };
@@ -456,6 +469,10 @@ enum class LifecycleKind : uint8_t {
                                                              // node entered DescriptorRejected
                                                              // (§2); once per attach; carries
                                                              // rejected_status
+    NodeVersionMismatch,                                    // #1573 (amended 2026-12-29): a
+                                                             // node entered VersionMismatch (§2);
+                                                             // once per attach; carries
+                                                             // identified_major
 };
 
 struct LifecycleEvent {
@@ -487,6 +504,8 @@ struct LifecycleEvent {
                                          // and the blob length, for BlobTooLarge both 0). "No
                                          // detail" (Ok, 0, 0) on every other verdict and kind.
                                          // (Amended 2026-12-22, #1331.)
+    uint8_t identified_major = 0;        // NodeVersionMismatch: the major the module answered
+                                         // (added 2026-12-29, #1573)
 };
 ```
 

@@ -618,6 +618,8 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // Whether any demand work other than an event drain is waiting: a descriptor chunk, a
     // parameter operation, or a node still owed IDENTIFY or a descriptor read.
     bool non_event_demand_pending(uint64_t now_us) const;
+    // #1573: whether `node` was refused for its major version and is due another IDENTIFY.
+    static bool version_recheck_due(const NodeRecord& node, uint64_t now_us);
     // spec FR-026: records one drained event's answer against this node's run of consecutive
     // "more" answers (`more` = remaining_count > 0) and raises LifecycleKind::NodeEventFault on the
     // answer that makes the run kEventRunFaultThreshold long. An answer that is not "more" resets

@@ -2305,8 +2305,10 @@ std::vector<L3Step> versioned_script(const Served& d, uint8_t major, uint8_t min
 }
 
 constexpr uint8_t kNewer = omgp::PROTOCOL_MAJOR + 1u;
-constexpr uint32_t kRecheckSuperframes =
-    static_cast<uint32_t>(omgp::core::kVersionRecheckUs / omgp::TRUNK_T_poll_us);
+using omgp::core::kVersionRecheckUs;
+// Intervals are run in simulated time, not in superframes: a superframe is not exactly T_poll long
+// in this rig. kSlackUs is room for the ones around an instant.
+constexpr uint64_t kSlackUs = 10u * omgp::TRUNK_T_poll_us;
 
 bool mismatched(Rig& rig, uint8_t node = kNode) {
     return rig.engine().discovery_state(node) == DiscoveryState::VersionMismatch;
@@ -2340,7 +2342,7 @@ TEST_CASE(
         ParamRequestId id = 0;
         CHECK(rig.engine().get_param(kNode, 1, kModuleScope, id) == CoreStatus::NotDiscovered);
 
-        rig.run_superframes(3u * kRecheckSuperframes);
+        rig.run_for(3u * kVersionRecheckUs + kSlackUs);
         for (const TranscriptEntry& l : rig.transcript().lines) {
             if (l.node_id == kNode && l.opcode != omgp::OP_IDENTIFY) {
                 FAIL("opcode " << unsigned{l.opcode} << " was sent to the module");
@@ -2385,15 +2387,16 @@ TEST_CASE("#1573: a mismatched module is asked IDENTIFY once per kVersionRecheck
         s.erase(s.begin() + 2);
         rig.install(kBp, s);
     }
-    // 10 superframes of the first interval are gone. Just short of its end: nothing.
-    rig.run_superframes(kRecheckSuperframes - 15u);
+    const uint64_t due = Bk::node(rig.engine(), kNode).version_recheck_us;
+    REQUIRE(due > rig.now_us());
+    CHECK(due <= rig.now_us() + kVersionRecheckUs);
+    rig.run_for(due - rig.now_us() - byte_us());
     CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 1u);
-    rig.run_superframes(10u);
+    rig.run_for(kSlackUs);
     CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 2u);
-    rig.run_superframes(4u * kRecheckSuperframes);
-    const size_t asked = rig.transcript().count_for(omgp::OP_IDENTIFY, kNode);
-    CHECK(asked >= 5u);
-    CHECK(asked <= 6u);
+    // Each later one is at most kSlackUs / 4 late, so four more intervals hold exactly four.
+    rig.run_for(4u * kVersionRecheckUs + kSlackUs);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, kNode) == 6u);
     CHECK(mismatched(rig));
     CHECK(mismatch_reports(rig) == 1u);
 }
@@ -2418,8 +2421,9 @@ TEST_CASE("#1573: a matching module in the same slot is discovered normally, whe
         rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
     }
     rig.install(kBp, slot_script(0x01u, good));
-    rig.run_until([&] { return rig.engine().discovery_state(kNode) == DiscoveryState::Discovered; },
-                  seen_empty ? 100u : kRecheckSuperframes + 100u);
+    // Seen empty, the slot is a new attach and does not wait for the re-check.
+    rig.run_for(seen_empty ? kVersionRecheckUs / 2u : kVersionRecheckUs + 10u * kSlackUs);
+    CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::Discovered);
     CHECK(mismatch_reports(rig) == 1u);
     CHECK(rig.recorder().count(LifecycleKind::NodeDescriptorChanged) == 0u);
     CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 1u);
@@ -2434,7 +2438,7 @@ TEST_CASE("#1573: a module re-inserted with the same major is reported again, on
     rig.install(kBp, slot_script(0x00u, d));
     rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
     rig.install(kBp, versioned_script(d, kNewer, 0));
-    rig.run_superframes(2u * kRecheckSuperframes);
+    rig.run_for(2u * kVersionRecheckUs);
     CHECK(mismatched(rig));
     CHECK(mismatch_reports(rig) == 2u);
 }
@@ -2453,7 +2457,7 @@ TEST_CASE("#1573: a report the full ring refused is made on a later answer") {
     rig.set_drain_each_step(true);
     rig.run_superframes(10u);
     CHECK(mismatch_reports(rig) == 0u);
-    rig.run_superframes(3u * kRecheckSuperframes);
+    rig.run_for(3u * kVersionRecheckUs);
     CHECK(mismatch_reports(rig) == 1u);
 }
 
@@ -2474,16 +2478,14 @@ TEST_CASE("#1573: a mismatched module does not hold back an honest one, and the 
     REQUIRE(mismatched(rig, bad));
     const size_t before = rig.transcript().count_for(omgp::OP_IDENTIFY, bad);
     // A parameter ring that is never empty, for four intervals.
-    const uint32_t end = rig.transcript().last_superframe() + 4u * kRecheckSuperframes;
-    rig.run_until(
-        [&] {
-            (void)rig.engine().set_param(good, 1, kModuleScope, 1);
-            return rig.transcript().last_superframe() >= end;
-        },
-        4u * kRecheckSuperframes + 2u);
+    const uint64_t end = rig.now_us() + 4u * kVersionRecheckUs;
+    while (rig.now_us() < end) {
+        (void)rig.engine().set_param(good, 1, kModuleScope, 1);
+        rig.step();
+    }
     CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before >= 3u);
-    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before <= 5u);
-    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, good) > kRecheckSuperframes);
+    CHECK(rig.transcript().count_for(omgp::OP_IDENTIFY, bad) - before <= 4u);
+    CHECK(rig.transcript().count_for(omgp::OP_SET_PARAM, good) > 1000u);
     CHECK(rig.engine().discovery_state(good) == DiscoveryState::Discovered);
     CHECK(mismatch_reports(rig, bad) == 1u);
 }
@@ -2496,5 +2498,9 @@ TEST_CASE("#1573: the re-check is demand work the FR-020 floor protects while it
     run_to_first_identify(rig);
     REQUIRE(mismatched(rig));
     CHECK_FALSE(Bk::non_event_demand_pending(rig.engine(), rig.now_us()));
+    // Due AT its instant, not after it.
+    const uint64_t due = Bk::node(rig.engine(), kNode).version_recheck_us;
+    CHECK_FALSE(Bk::non_event_demand_pending(rig.engine(), due - 1u));
+    CHECK(Bk::non_event_demand_pending(rig.engine(), due));
     CHECK(Bk::non_event_demand_pending(rig.engine(), rig.now_us() + omgp::core::kVersionRecheckUs));
 }

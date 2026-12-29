@@ -375,6 +375,11 @@ struct NodeRecord {
     // IDENTIFY with a different one, and no re-insertion between, is a fault signal.
     bool attach_crc_known = false;
     uint16_t attach_crc = 0;
+    // #1573 (protocol-l3 §4.2): while in VersionMismatch, when this module is next asked IDENTIFY,
+    // and whether the §8a ring has ACCEPTED this attach's one NodeVersionMismatch. A refused
+    // report is made again on the next such answer.
+    uint64_t version_recheck_us = 0;
+    bool version_mismatch_reported = false;
     BusyState busy{}; // trunk §7 ERR_BUSY budget for this module's node id (#157)
     // Channel-switch (spec User Story 3). `switch_outstanding`/`switch_channel` are set by
     // CoreEngine::select_channel() at ACCEPTANCE — spec FR-011 makes the outstanding request the

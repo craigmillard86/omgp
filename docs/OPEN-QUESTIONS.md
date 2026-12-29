@@ -11226,3 +11226,29 @@ checks the retry's for what it lists).
 2026-12-28 "#1535" entry, what says that non-event work never goes ahead of a waiting switch, that a FR-020 floor
 superframe always sends the switch, and "The bound on a retry's wait", which is now one item longer.
 **Related:** #1535, #1431, #1511, #1352, FR-004, FR-006, FR-011, FR-020.
+
+## 2026-12-29 — #1573: a module that answers IDENTIFY with another major version is refused, RULED
+
+**Ruling (maintainer, 2026-12-29), option 1 of three:** refuse it, tell the application once, send it nothing
+further, and keep asking who is there, so that a replacement module still works. A different `minor` changes
+nothing. Not taken: accept it with a warning; leave it until a version 2 exists.
+**Answers:** the 2026-12-22 entry "T049 (#720): `core/` does nothing with IDENTIFY's `major` ...", whose ruling was
+pending.
+
+**What was built.** `DiscoveryState::VersionMismatch` and one `NodeVersionMismatch` report per attach, carrying the
+major (`data-model.md` §2, §7). These details are the agent's choice, not the maintainer's words:
+- Both names, and the major in the report, so the application can tell a newer module from an older one.
+- **Any** other major is refused, lower ones too: protocol-l3 §4.2 says "mismatch".
+- Nothing else in that answer is used, so it is not this attach's first `desc_crc` and cannot hit the cache.
+- The module is asked again every `TRUNK_busy_backoff_ceiling_ms` (1 s), answered or not. Asked every superframe,
+  as a silent module is, it would take demand slots from the others for ever.
+- A report the full lifecycle ring refused is made again on the next such answer.
+
+**Claim labels (CLAUDE.md rule 11).** That such a module gets no `READ_DESC` and no demand traffic is **by
+construction** (every other module-addressed pass is gated on `Discovered` or `ReadingDescriptor`) and
+**demonstrated by** `#1573: a module answering another major is not discovered ...`; the rest by the other `#1573:`
+cases in `tests/unit/test_core_descriptor_admission.cpp`. `tests/scenarios/f7-version-mismatch.yaml` is lint-only
+until F4's runner exists.
+**Not covered:** a module whose IDENTIFY carries the host's major but whose descriptor's `PROTOCOL` record carries
+another. It is still admitted. The ruling is about IDENTIFY.
+**Related:** #720, #1136, #160, #161, FR-006, protocol-l3 §3.1 and §4.2.
