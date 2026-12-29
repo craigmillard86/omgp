@@ -535,7 +535,11 @@ unit_sources_plain() {
 # main at 3ed2a63: total 24078179 over 36 binaries, floor total-5 = 24078174. Falsifier,
 # demonstrated there: at 24078180, one above the total, `./pipeline.sh unit` printed "executed
 # check count (24078179) below floor (24078180)".
-UNIT_TEST_FLOOR=24078174
+# Raised again 2026-12-29 by #1573, on a branch from
+# the #1571 branch at bdf9ba8: total 30690834 over 36 binaries, floor total-5 = 30690829. Falsifier,
+# demonstrated there: at 30690835, one above the total, `./pipeline.sh unit` printed "executed
+# check count (30690834) below floor (30690835)".
+UNIT_TEST_FLOOR=30690829
 # How far the executed count may stand above the floor before the stage says so (ruling 2026-12-28,
 # docs/OPEN-QUESTIONS.md). A loss smaller than that gap is one the floor cannot see. A warning and
 # not a failure: this file is an owned path, so a failure would put every change that adds many
