@@ -37,6 +37,11 @@ enum class AdmissionStatus : uint8_t {
     // validates before admitting). Set by the ENGINE, never by admit_descriptor(), whose scope
     // stays referential integrity only.
     FailsValidation,
+    // The blob's PROTOCOL record (protocol-l3 §4.1 record 0x01) names another major version than
+    // this host's (#1575, maintainer ruling 2026-12-29: reject). The module's IDENTIFY answer
+    // named this host's, or no descriptor would have been read (#1573), so it contradicts itself.
+    // Set by the ENGINE, never by admit_descriptor(), as FailsValidation is.
+    OtherProtocolMajor,
 };
 
 // Runs the referential-integrity pass over `blob[0..len)`. Returns the verdict for the FIRST

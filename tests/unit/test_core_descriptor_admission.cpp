@@ -413,10 +413,12 @@ TEST_CASE("#1259: the kind check is order-independent and names the first offend
 }
 
 TEST_CASE("#1259/#1257: the two new statuses are distinct from each other and from the others") {
-    const AdmissionStatus all[] = {AdmissionStatus::Ok, AdmissionStatus::DanglingParamEnum,
+    const AdmissionStatus all[] = {AdmissionStatus::Ok,
+                                   AdmissionStatus::DanglingParamEnum,
                                    AdmissionStatus::DanglingParamScope,
                                    AdmissionStatus::ParamEnumNotEnum,
-                                   AdmissionStatus::FailsValidation};
+                                   AdmissionStatus::FailsValidation,
+                                   AdmissionStatus::OtherProtocolMajor};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; ++i) {
         for (size_t j = i + 1; j < sizeof all / sizeof all[0]; ++j) {
             CHECK(all[i] != all[j]);
@@ -560,6 +562,13 @@ struct Transcript {
             if (l.opcode == opcode && l.node_id == node_id) {
                 ++n;
             }
+        }
+        return n;
+    }
+    size_t count_node(uint8_t node_id) const {
+        size_t n = 0;
+        for (const TranscriptEntry& l : lines) {
+            n += l.node_id == node_id ? 1u : 0u;
         }
         return n;
     }
@@ -2505,4 +2514,123 @@ TEST_CASE("#1573: the re-check is demand work the FR-020 floor protects while it
     CHECK_FALSE(Bk::non_event_demand_pending(rig.engine(), due - 1u));
     CHECK(Bk::non_event_demand_pending(rig.engine(), due));
     CHECK(Bk::non_event_demand_pending(rig.engine(), rig.now_us() + omgp::core::kVersionRecheckUs));
+}
+
+// =================================================================================================
+// #1575: a module whose descriptor names another major than its IDENTIFY answer (protocol-l3 §4.2)
+// =================================================================================================
+
+namespace {
+
+// required_base() and honest_tail(), with this value in the PROTOCOL record.
+std::vector<Rec> versioned_records(const std::vector<uint8_t>& protocol) {
+    std::vector<Rec> all = required_base();
+    REQUIRE(all.front().type == omgp::TLV_PROTOCOL);
+    all.front().value = protocol;
+    for (const Rec& r : honest_tail()) {
+        all.push_back(r);
+    }
+    return all;
+}
+
+LifecycleEvent rejection_of(Rig& rig, const Served& d) {
+    rig.install(kBp, slot_script(0x01u, d)); // IDENTIFY names the host's own version
+    run_to_rejection(rig);
+    return rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode);
+}
+
+} // namespace
+
+TEST_CASE("#1575: a module whose descriptor names another major is rejected, reported once as "
+          "OtherProtocolMajor, and sent nothing more") {
+    // Every other value of the byte, not only a newer one, as for IDENTIFY's (#1573).
+    for (const unsigned major : {unsigned{kNewer}, 0u, 0x81u, 0xFFu}) {
+        CAPTURE(major);
+        const Served d = served(serialise(versioned_records({static_cast<uint8_t>(major), 0})));
+        // Premise: no other check refuses this blob.
+        omgp::l3::DescriptorReport report{};
+        REQUIRE(omgp::l3::validate_descriptor(d.bytes.data(), d.bytes.size(), report) ==
+                omgp::l3::Status::Ok);
+        REQUIRE(admit(d.bytes) == AdmissionStatus::Ok);
+
+        Rig rig;
+        rig.install(kBp, slot_script(0x01u, d));
+        rig.run_until([&] { return terminal_state(rig.engine().discovery_state(kNode)); }, 400u);
+        CHECK(rejected(rig, kNode));
+        CHECK(rig.engine().set_param(kNode, 1, kModuleScope, 1) == CoreStatus::NotDiscovered);
+        CHECK(rig.engine().select_channel(kNode, 1) == CoreStatus::NotDiscovered);
+        ParamRequestId id = 0;
+        CHECK(rig.engine().get_param(kNode, 1, kModuleScope, id) == CoreStatus::NotDiscovered);
+
+        const size_t sent = rig.transcript().count_node(kNode);
+        // Past the interval at which a VersionMismatch module would be asked again.
+        rig.run_for(major == kNewer ? kVersionRecheckUs + kSlackUs : kSlackUs);
+        CHECK(rig.transcript().count_node(kNode) == sent);
+        CHECK(rejected(rig, kNode));
+        CHECK(rejections(rig) == 1u);
+        CHECK(mismatch_reports(rig) == 0u);
+        CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == 0u);
+        CHECK(Bk::cache_entries_in_use(rig.engine()) == 0u);
+        const LifecycleEvent ev =
+            rig.recorder().first(LifecycleKind::NodeDescriptorRejected, kNode);
+        CHECK(ev.rejected_status == AdmissionStatus::OtherProtocolMajor);
+        CHECK(ev.rejected_l3_status == omgp::l3::Status::Ok); // no validator detail (#1331)
+    }
+}
+
+TEST_CASE("#1575: another minor in the descriptor changes nothing") {
+    for (const unsigned minor : {unsigned{omgp::PROTOCOL_MINOR} + 1u, 0xFFu}) {
+        CAPTURE(minor);
+        const Served d = served(
+            serialise(versioned_records({omgp::PROTOCOL_MAJOR, static_cast<uint8_t>(minor)})));
+        Rig rig;
+        rig.install(kBp, slot_script(0x01u, d));
+        rig.run_until([&] { return terminal_state(rig.engine().discovery_state(kNode)); }, 400u);
+        CHECK(rig.engine().discovery_state(kNode) == DiscoveryState::Discovered);
+        CHECK(rejections(rig) == 0u);
+    }
+}
+
+TEST_CASE("#1575: the version is the reported cause even when the descriptor also breaks this "
+          "version's rules") {
+    // Another major may have changed those rules, so what they say about it is not the cause.
+    std::vector<Rec> recs = versioned_records({kNewer, 0});
+    SECTION("a required record is missing") {
+        recs.erase(recs.begin() + 1);
+    }
+    SECTION("a reference dangles") {
+        recs.push_back(param_enum(9, 0));
+    }
+    SECTION("the PROTOCOL record comes last") {
+        std::rotate(recs.begin(), recs.begin() + 1, recs.end());
+    }
+    Rig rig;
+    const LifecycleEvent ev = rejection_of(rig, served(serialise(recs)));
+    CHECK(ev.rejected_status == AdmissionStatus::OtherProtocolMajor);
+}
+
+TEST_CASE("#1575: a PROTOCOL record that does not decode names no version: the validator's own "
+          "verdict stands") {
+    Rig rig;
+    const LifecycleEvent ev =
+        rejection_of(rig, served(serialise(versioned_records({kNewer})))); // one byte, not two
+    CHECK(ev.rejected_status == AdmissionStatus::FailsValidation);
+    CHECK(ev.rejected_record_type == omgp::TLV_PROTOCOL);
+}
+
+TEST_CASE("#1575: after a re-attach the slot is judged afresh: the same module is reported again, "
+          "a matching one is discovered") {
+    const Served bad = served(serialise(versioned_records({kNewer, 0})));
+    const bool same = GENERATE(true, false);
+    CAPTURE(same);
+    Rig rig;
+    const LifecycleEvent ev = rejection_of(rig, bad);
+    CHECK(ev.rejected_status == AdmissionStatus::OtherProtocolMajor);
+    rig.install(kBp, slot_script(0x00u, bad));
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::NodeRemoved) == 1u; }, 60u);
+    rig.install(kBp, slot_script(0x01u, same ? bad : served(blob_of(honest_tail()))));
+    rig.run_until([&] { return terminal_state(rig.engine().discovery_state(kNode)); }, 400u);
+    CHECK(rejected(rig, kNode) == same);
+    CHECK(rejections(rig) == (same ? 2u : 1u));
+    CHECK(rig.recorder().count(LifecycleKind::NodeDiscovered) == (same ? 0u : 1u));
 }
