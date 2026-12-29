@@ -1,0 +1,45 @@
+# Scenario: a backplane garbles its own answers while it still passes its module's on (#1534;
+# maintainer ruling 2026-12-29).
+#
+# NOT EVIDENCE YET, as for f01f-undecodable-forever.yaml: there is no scenario runner on main, so
+# this file is checked for SHAPE only. The same outcomes are pinned by the `#1534:` cases in
+# tests/unit/test_core_busy_budget.cpp. The `override:` key names a virtual-backplane behaviour F4
+# does not have yet; it is configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): bp1 answers GET_STATUS and BP_SLOT_MAP with frames from which
+# no L3 message can be read. The host reports BACKPLANE_ANSWER_FAULT once, and
+# BACKPLANE_ANSWER_FAULT_CLEARED once when bp1 answers properly again. bp1 stays ENROLLED only as
+# long as a readable bridged answer comes often enough (ruling 2026-12-27, #1240), so the script
+# reads a parameter of its module between polls. bp2 is the honest control.
+name: f09-backplane-own-answers-unusable
+requirement: "#1534 (trunk §6, §7; docs/OPEN-QUESTIONS.md 2026-12-29)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+
+script:
+  - boot: {}
+  - advance_ms: 200                                   # enrolment + discovery settle
+  - expect: {node: bp1/slot0, state: READY}
+  - override: {source: bp1, own_answers: undecodable} # its module's are passed on unchanged
+  - advance_ms: 6
+  - get_param: {node: bp1/slot0, param: 1, scope: 0}
+  - advance_ms: 6
+  - get_param: {node: bp1/slot0, param: 1, scope: 0}
+  - advance_ms: 6
+  - expect_event_count: {source: bp1, type: BACKPLANE_ANSWER_FAULT, count: 1}
+  - expect: {node: bp1, state: ENROLLED}
+  - override: {source: bp1, own_answers: normal}
+  - advance_ms: 20
+  - expect_event_count: {source: bp1, type: BACKPLANE_ANSWER_FAULT_CLEARED, count: 1}
+  - expect_no_event: {source: bp2, type: BACKPLANE_ANSWER_FAULT}

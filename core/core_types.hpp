@@ -346,6 +346,11 @@ struct NodeRecord {
     // module liveness from "failed or absent answers" without saying which party an absent one
     // belongs to, which is the question this flag defers (docs/OPEN-QUESTIONS.md 2026-12-20).
     bool silence_unattributed = false;
+    // #1534: how many answers its backplane has given for this module under an id the host refused
+    // (trunk §5, protocol-l3 §3), with none under its own id between, up to
+    // TRUNK_suspect_after_failures. The BACKPLANE's fault, kept per module because its answers for
+    // another module say nothing about this one's. NOT a health count: see answer_fault_reported.
+    uint8_t refused_id_run = 0;
     // The superframe in which this node's last READ_DESC made NO progress — an ERROR answer
     // (trunk §8's mandated ERR_BUSY, above all), an undecodable one, an answer for an offset that
     // does not continue the reassembly, or a trunk-level timeout. Non-zero means "stalled", and 0
@@ -580,6 +585,16 @@ struct BackplaneRecord {
     // of one parity, and the superframe-parity rule it replaces then never sends it BP_SLOT_MAP.
     bool polled_before = false;
     bool last_poll_slot_map = false;
+    // #1534 (maintainer ruling 2026-12-29): how many answers to its own GET_STATUS, and to its own
+    // BP_SLOT_MAP, the host could not use, with no usable one to that request between; each up to
+    // TRUNK_suspect_after_failures. Two counts, because a good answer to one request does not
+    // supply what the other asked for. Neither is a health count (trunk §7).
+    uint8_t status_fault_run = 0;
+    uint8_t slot_map_fault_run = 0;
+    // The application has been told of these, or of a module's refused_id_run, by
+    // BackplaneAnswerFault, and not yet that it is over (CoreEngine::note_answer_fault()).
+    // mutant-ok(equivalent, cxx_init_const): a bool reads 42's low bit, 0 (assumed).
+    bool answer_fault_reported = false;
     uint8_t consecutive_overrun_superframes = 0;
     // This backplane's own demotion window, exactly as NodeRecord::overrun_history: one bit per
     // charged GET_STATUS, so one per alternate superframe (trunk §6) while it answers.
@@ -850,6 +865,13 @@ enum class LifecycleKind : uint8_t {
     // DiscoveryState::VersionMismatch, reported once per attach. LifecycleEvent::identified_major
     // is the major it answered. A host-side fault in the 2026-12-20 sense (#1136). APPENDED.
     NodeVersionMismatch,
+    // #1534 (maintainer ruling 2026-12-29): TRUNK_suspect_after_failures answers in a row from an
+    // enrolled backplane that the host could not use, though the backplane may count as working:
+    // its own GET_STATUS / BP_SLOT_MAP answers could not be read, or it answered under an id the
+    // host refuses. / Usable answers came again. Once each per episode; `node_id` is its trunk
+    // address. No health state changes with either. APPENDED.
+    BackplaneAnswerFault,
+    BackplaneAnswerFaultCleared,
 };
 
 // --- §8a's reserve (#1348; maintainer ruling 2026-12-22, docs/OPEN-QUESTIONS.md "Maintainer
@@ -895,6 +917,8 @@ constexpr bool reserved_lifecycle_kind(LifecycleKind kind) {
     case LifecycleKind::NodeBusyBackoffCleared:
     case LifecycleKind::NodeDescriptorRejected:
     case LifecycleKind::NodeVersionMismatch:
+    case LifecycleKind::BackplaneAnswerFault:
+    case LifecycleKind::BackplaneAnswerFaultCleared:
         return false;
     }
     return false;

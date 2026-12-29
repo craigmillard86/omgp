@@ -143,6 +143,7 @@ struct NodeRecord {
     bool presence_owed = false;       // the ring refused this module's presence event; it is
                                       // re-offered, and its health reports wait for it (§7, §8a)
                                       // (Amended 2026-12-27, #1461: OPEN-QUESTIONS 2026-12-26 "Maintainer rulings on eight open design choices", item 6.)
+    uint8_t refused_id_run = 0;       // #1534 (added 2026-12-29): §4, "Answer fault"
     uint64_t version_recheck_us = 0;  // VersionMismatch: when IDENTIFY is next sent (§2)
     bool version_mismatch_reported = false; // the §8a ring accepted this attach's one
                                       // NodeVersionMismatch; a refused one is made again on the
@@ -256,8 +257,27 @@ struct BackplaneRecord {
                              // enrolment probe (FR-003) are never affected — see FR-028
     BusyState busy{};       // #157 (amended 2026-12-21): the backplane's OWN requests' ERR_BUSY
                              // budget (§3); a bridged busy charges the module, not this
+    uint8_t status_fault_run = 0;       // #1534 (added 2026-12-29), below
+    uint8_t slot_map_fault_run = 0;
+    bool answer_fault_reported = false; // BackplaneAnswerFault told, its end not yet
 };
 ```
+
+*(Amended 2026-12-29, #1534; maintainer ruling 2026-12-29.)* **Answer fault.** An enrolled backplane can
+count as working (trunk §7) while the host can use none of its own answers, or while it answers for a
+module under an id the host refuses. Its health state does not change; the application is told by
+`BackplaneAnswerFault` (§7). Three counts, each up to `TRUNK_suspect_after_failures`:
+
+- `status_fault_run` and `slot_map_fault_run`: its answers to its own `GET_STATUS` and `BP_SLOT_MAP`
+  that the host refused, could not read, or whose payload does not decode, since the last usable
+  answer to that same request. An `ERROR` is a usable answer.
+- `NodeRecord::refused_id_run` (§3), per module: answers given for that module and refused for their
+  `node_id` (trunk §5, protocol-l3 §3), since the last readable one under the module's own id.
+
+The fault starts when the first two add up to `TRUNK_suspect_after_failures`, or one module's count
+reaches it. It is over when both of the first two are 0 and no module behind the backplane holds a full
+count. A request that gets no answer changes no count. A report the §8a ring has no room for is made at
+that address's next outcome, if it still holds.
 
 ## 5. Descriptor cache
 
@@ -473,6 +493,11 @@ enum class LifecycleKind : uint8_t {
                                                              // node entered VersionMismatch (§2);
                                                              // once per attach; carries
                                                              // identified_major
+    BackplaneAnswerFault, BackplaneAnswerFaultCleared,      // #1534 (amended 2026-12-29): a
+                                                             // backplane's answers cannot be used
+                                                             // / can again (§4); once per episode;
+                                                             // node_id: its trunk address; no
+                                                             // health state changes
 };
 
 struct LifecycleEvent {

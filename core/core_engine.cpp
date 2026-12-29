@@ -2677,7 +2677,7 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
             // Not for an answer the addressee rule refused (#1356): that is no silence. The
             // backplane did produce something for its slot, under the wrong id, and it alone was
             // charged for it above. Its own polls, when answered, wipe that charge, so with them
-            // between refusals NOBODY is reported (ruled 2026-12-27; the warning is #1534's).
+            // between refusals neither changes state (ruled 2026-12-27; note_answer_fault() warns).
             // Demonstrated by `#1356: a refused answer is no silence of the module's ...`.
             nodes_[node_idx].silence_unattributed = true;
             backplanes_[bp_idx].bridged_silence_outstanding = true;
@@ -2687,6 +2687,7 @@ void CoreEngine::complete_request(const link::MasterEvent& raw, uint64_t now_us)
             }
         }
     }
+    note_answer_fault(kind, ev, discarded || misaddressed);
     if (kind == TxKind::EventDrain && node_idx != kNoNodeIndex) {
         // This node's outstanding GET_EVENT is over, whatever it answered: whether another is
         // owed is decided by on_event_drain() below (a nonzero remaining_count) or by the next
@@ -4676,6 +4677,86 @@ void CoreEngine::report(LifecycleKind kind, uint8_t node_id) {
     ev.kind = kind;
     ev.node_id = node_id;
     (void)enqueue_lifecycle(ev);
+}
+
+bool CoreEngine::answer_usable(TxKind kind, const link::FrameFields& response,
+                               uint8_t& node_id) const {
+    l3::Header hdr{};
+    l3::Bytes payload{};
+    if (l3::decode_message(response.payload, response.len, hdr, payload) != l3::Status::Ok ||
+        !reads_as_answer(hdr, tx_opcode_)) {
+        return false;
+    }
+    node_id = hdr.node_id;
+    if (hdr.opcode == OP_ERROR) {
+        return payload.len != 0u; // no body, no error code: account_busy()'s undecodable class
+    }
+    if (kind == TxKind::StatusPoll) {
+        l3::StatusBlock blk{};
+        return l3::decode_status_block(payload.data, payload.len, blk) == l3::Status::Ok;
+    }
+    if (kind == TxKind::SlotMap) {
+        l3::BpSlotMapResp map{};
+        return l3::decode_bp_slot_map_resp(payload.data, payload.len, map) == l3::Status::Ok;
+    }
+    return true;
+}
+
+void CoreEngine::note_answer_fault(TxKind kind, const link::MasterEvent& ev, bool refused) {
+    const size_t bp_idx = backplane_index(tx_addr_);
+    if (bp_idx == kNoNodeIndex || !backplanes_[bp_idx].enrolled) {
+        return;
+    }
+    BackplaneRecord& bp = backplanes_[bp_idx];
+    const size_t node_idx = node_index(tx_node_);
+    uint8_t* run = nullptr;
+    if (kind == TxKind::StatusPoll) {
+        run = &bp.status_fault_run;
+    } else if (kind == TxKind::SlotMap) {
+        run = &bp.slot_map_fault_run;
+    } else if (node_idx != kNoNodeIndex && nodes_[node_idx].in_use) {
+        run = &nodes_[node_idx].refused_id_run;
+    } else {
+        return; // an enrolment probe, or a slot that emptied meanwhile
+    }
+    const bool own = node_idx == kNoNodeIndex;
+    // mutant-ok(equivalent, cxx_init_const): read only if usable, and then it has been written.
+    uint8_t answered_as = 0;
+    const bool usable =
+        ev.kind == link::MasterEvent::Answered && answer_usable(kind, ev.response, answered_as);
+    // Unreadable bytes passed on for a module are the module's fault or the bridge's; the ruling of
+    // 2026-12-27 (#1521) charges the module, so they are no fault here. Silence is trunk §7's.
+    if (refused || (own && ev.kind == link::MasterEvent::Answered && !usable)) {
+        if (*run != TRUNK_suspect_after_failures) {
+            ++*run;
+        }
+    } else if (usable && answered_as == tx_node_) {
+        // Not for another id: §3's rule leaves some kinds unchecked (screen_addressee()), so the
+        // host reads such an answer, but it does not show that the backplane has the id right.
+        *run = 0;
+    }
+
+    // The backplane's own two requests are one matter: together they are its status, its events and
+    // its slot map. Once reported, it is over when both have been answered usably.
+    const unsigned own_run = unsigned{bp.status_fault_run} + bp.slot_map_fault_run;
+    bool fault =
+        own_run >= (bp.answer_fault_reported ? 1u : unsigned{TRUNK_suspect_after_failures});
+    // A module's count stays where it is while nobody asks that module anything, so it holds the
+    // fault only from a whole run on. A released module's record is reset, and its count with it.
+    for (uint8_t id = ADDR_module_min; id <= ADDR_module_max; ++id) {
+        const NodeRecord& node = nodes_[node_index(id)];
+        fault = fault || (node.in_use && node.backplane_addr == tx_addr_ &&
+                          node.refused_id_run == TRUNK_suspect_after_failures);
+    }
+    if (fault == bp.answer_fault_reported) {
+        return;
+    }
+    const LifecycleKind told =
+        fault ? LifecycleKind::BackplaneAnswerFault : LifecycleKind::BackplaneAnswerFaultCleared;
+    if (lifecycle_admissible(told)) { // else owed: offered again at this address's next outcome
+        report(told, tx_addr_);
+        bp.answer_fault_reported = fault;
+    }
 }
 
 void CoreEngine::on_notice(link::Notice notice, uint8_t addr) {

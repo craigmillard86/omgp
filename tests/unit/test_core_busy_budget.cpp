@@ -144,6 +144,10 @@ struct CoreEngineTestSeam {
             return "another verdict";
         }
     }
+    // #1534: a full lifecycle ring, through the production enqueue.
+    static bool enqueue_lifecycle(CoreEngine& engine, const LifecycleEvent& ev) {
+        return engine.enqueue_lifecycle(ev);
+    }
     static uint32_t superframe(CoreEngine& engine) {
         return engine.superframe_;
     }
@@ -1667,7 +1671,7 @@ TEST_CASE("#1240 (trunk §7, amended 2026-12-22): a backplane whose own AND brid
 TEST_CASE(
     "#1240 (ruling 2026-12-27): readable bridged answers keep a backplane ENROLLED though its "
     "own answers are all undecodable — and without them it goes SUSPECT") {
-    // Pins the ruled reading, not a wish: such a backplane is not reported at all until #1534.
+    // Pins the ruled reading, not a wish. What the application is told instead: `#1534: ...`.
     const bool bridges = GENERATE(true, false); // `false` is the control
     INFO("bridges " << bridges);
     BusyRig b;
@@ -2311,6 +2315,336 @@ TEST_CASE("#1367 (protocol-l3 §3.1, ruling item 11): through the real scheduler
     CHECK(Bk::backplane(rig.engine(), bp1).busy.backoff);
     CHECK(Bk::health(rig.engine()).state(bp2) == omgp::link::HealthState::ENROLLED);
     CHECK(rig.recorder().count_for(LifecycleKind::NodeBusyBackoff, bp2) == 0u);
+}
+
+// =================================================================================================
+// #1534 (maintainer ruling 2026-12-29): a backplane that counts as working, but whose own answers
+// cannot be used or which answers for its modules under the wrong id, is reported after
+// TRUNK_suspect_after_failures such answers in a row, and once more when usable ones come again.
+// =================================================================================================
+
+namespace {
+constexpr LifecycleKind kFault = LifecycleKind::BackplaneAnswerFault;
+constexpr LifecycleKind kFaultOver = LifecycleKind::BackplaneAnswerFaultCleared;
+// An id trunk §5's receiver rule discards: no module of kBp's has it in these rigs.
+constexpr uint8_t kForeign = omgp::ADDR_module_max;
+
+// A slot map of two slots, bit n of `occupied` for slot n.
+Msg slot_map_from(uint8_t node, uint8_t occupied) {
+    const uint8_t changed = 0;
+    omgp::l3::BpSlotMapResp r{2, {&occupied, 1}, {&changed, 1}};
+    uint8_t p[omgp::LIMIT_max_l3_payload];
+    size_t n = 0;
+    REQUIRE(omgp::l3::encode_bp_slot_map_resp(r, p, sizeof p, n) == omgp::l3::Status::Ok);
+    return response(node, omgp::OP_BP_SLOT_MAP, p, n);
+}
+// A well-formed message under the right opcode whose payload is one byte short.
+Msg cut_short(uint8_t opcode, const Msg& whole) {
+    return response(kBp, opcode, whole.bytes + omgp::l3::HEADER_LEN,
+                    whole.len - omgp::l3::HEADER_LEN - 1u);
+}
+Msg without_response_flag(Msg m) {
+    omgp::l3::Header h{};
+    REQUIRE(omgp::l3::decode_header(m.bytes, m.len, h) == omgp::l3::Status::Ok);
+    h.flags = 0;
+    size_t n = 0;
+    REQUIRE(omgp::l3::encode_header(h, m.bytes, sizeof m.bytes, n) == omgp::l3::Status::Ok);
+    return m;
+}
+// Puts a second module behind kBp and answers its id.
+uint8_t second_module(BusyRig& b, uint64_t now_us) {
+    slot_map(b.rig, slot_map_from(kBp, 0x03u), now_us);
+    const uint8_t id = Bk::backplane(b.rig.engine(), kBp).node_id_by_slot[1];
+    REQUIRE(id != 0u);
+    REQUIRE(id != b.module);
+    return id;
+}
+} // namespace
+
+TEST_CASE("#1534: a backplane whose own status answers cannot be used, while it passes readable "
+          "ones on, is reported at the third in a row and again when it is over, once each") {
+    const Msg shapes[] = {undecodable_from(kBp), without_response_flag(status_from(kBp)),
+                          cut_short(omgp::OP_GET_STATUS, status_from(kBp)), status_from(kForeign)};
+    for (size_t shape = 0; shape < sizeof shapes / sizeof shapes[0]; ++shape) {
+        CAPTURE(shape);
+        BusyRig b;
+        uint64_t t = b.t0;
+        for (uint32_t i = 1; i <= 4u * kRun; ++i) {
+            CAPTURE(i);
+            poll(b.rig, shapes[shape], t++);
+            bridged(b.rig, b.module, internal_error_from(b.module), t++);
+            CHECK(b.reports(kFault) == (i < kRun ? 0u : 1u));
+        }
+        CHECK(b.rig.recorder().first(kFault).ev.node_id == kBp);
+        CHECK(bp_health(b.rig) == omgp::link::HealthState::ENROLLED); // its state is left alone
+        CHECK(b.reports(LifecycleKind::BackplaneSuspect) == 0u);
+
+        CHECK(b.reports(kFaultOver) == 0u);
+        poll(b.rig, status_from(kBp), t++);
+        CHECK(b.reports(kFaultOver) == 1u);
+        CHECK(b.rig.recorder().first(kFaultOver).ev.node_id == kBp);
+        poll(b.rig, status_from(kBp), t++);
+        CHECK(b.reports(kFaultOver) == 1u);
+
+        // A new episode takes a whole run again, and is reported again.
+        for (uint32_t i = 1; i <= kRun; ++i) {
+            CHECK(b.reports(kFault) == 1u);
+            poll(b.rig, shapes[shape], t++);
+        }
+        CHECK(b.reports(kFault) == 2u);
+    }
+}
+
+TEST_CASE("#1534: a usable answer between them, a refusal included, starts the count again; a "
+          "timeout does not") {
+    const Msg usable[] = {status_from(kBp), busy_from(kBp), internal_error_from(kBp)};
+    for (const Msg& m : usable) {
+        BusyRig b;
+        uint64_t t = b.t0;
+        for (uint32_t round = 0; round < 4u; ++round) {
+            for (uint32_t i = 0; i + 1u < kRun; ++i) {
+                poll(b.rig, undecodable_from(kBp), t++);
+            }
+            poll(b.rig, m, t++);
+        }
+        CHECK(b.reports(kFault) == 0u);
+    }
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i + 1u < kRun; ++i) {
+        poll(b.rig, undecodable_from(kBp), t++);
+    }
+    poll_times_out(b.rig, t++); // no answer: neither counted ...
+    CHECK(b.reports(kFault) == 0u);
+    poll(b.rig, undecodable_from(kBp), t++); // ... nor a new start
+    CHECK(b.reports(kFault) == 1u);
+    poll_times_out(b.rig, t++);
+    CHECK(b.reports(kFaultOver) == 0u);
+}
+
+TEST_CASE("#1534: slot-map answers that cannot be used are reported though every status answer "
+          "between them is good, and only a good slot map ends it") {
+    const Msg map = slot_map_from(kBp, 0x01u);
+    BusyRig probe; // for the id of the module: the same in every rig
+    const Msg shapes[] = {undecodable_from(kBp), cut_short(omgp::OP_BP_SLOT_MAP, map),
+                          slot_map_from(probe.module, 0x01u), slot_map_from(kForeign, 0x01u)};
+    for (size_t shape = 0; shape < sizeof shapes / sizeof shapes[0]; ++shape) {
+        CAPTURE(shape);
+        BusyRig b;
+        REQUIRE(b.module == probe.module);
+        uint64_t t = b.t0;
+        for (uint32_t i = 1; i <= 2u * kRun; ++i) {
+            CAPTURE(i);
+            slot_map(b.rig, shapes[shape], t++);
+            CHECK(b.reports(kFault) == (i < kRun ? 0u : 1u));
+            poll(b.rig, status_from(kBp), t++);
+            CHECK(b.reports(kFaultOver) == 0u);
+        }
+        slot_map(b.rig, map, t++);
+        CHECK(b.reports(kFaultOver) == 1u);
+        CHECK(b.reports(kFault) == 1u);
+    }
+}
+
+TEST_CASE("#1534: unusable status and slot-map answers count together, and it is over when both "
+          "are good") {
+    const bool status_first = GENERATE(true, false);
+    CAPTURE(status_first);
+    BusyRig b;
+    uint64_t t = b.t0;
+    const Msg bad = undecodable_from(kBp);
+    for (uint32_t i = 1; i <= kRun; ++i) {
+        CHECK(b.reports(kFault) == 0u);
+        if ((i % 2u == 0u) == status_first) {
+            slot_map(b.rig, bad, t++);
+        } else {
+            poll(b.rig, bad, t++);
+        }
+    }
+    CHECK(b.reports(kFault) == 1u);
+    const Msg map = slot_map_from(kBp, 0x01u);
+    if (status_first) {
+        poll(b.rig, status_from(kBp), t++);
+    } else {
+        slot_map(b.rig, map, t++);
+    }
+    CHECK(b.reports(kFaultOver) == 0u);
+    if (status_first) {
+        slot_map(b.rig, map, t++);
+    } else {
+        poll(b.rig, status_from(kBp), t++);
+    }
+    CHECK(b.reports(kFaultOver) == 1u);
+}
+
+TEST_CASE("#1534: a status answer under a module's id, which the host does read, neither starts a "
+          "warning nor ends one") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    for (uint32_t i = 0; i < 2u * kRun; ++i) {
+        poll(b.rig, status_from(b.module), t++);
+    }
+    CHECK(b.reports(kFault) == 0u);
+    for (uint32_t i = 0; i < kRun; ++i) {
+        poll(b.rig, undecodable_from(kBp), t++);
+    }
+    CHECK(b.reports(kFault) == 1u);
+    poll(b.rig, status_from(b.module), t++);
+    CHECK(b.reports(kFaultOver) == 0u);
+}
+
+TEST_CASE("#1534 (#1356, #1351): a backplane answering for one module under an id the host refuses "
+          "is reported, whatever it answers for itself and for the others") {
+    const bool own_rig = GENERATE(true, false); // refused by §3's rule, or discarded by §5's
+    CAPTURE(own_rig);
+    BusyRig b;
+    uint64_t t = b.t0;
+    const uint8_t other = second_module(b, t++);
+    const Msg wrong = internal_error_from(own_rig ? other : kForeign);
+    for (uint32_t i = 1; i <= 2u * kRun; ++i) {
+        CAPTURE(i);
+        bridged(b.rig, b.module, wrong, t++);
+        CHECK(b.reports(kFault) == (i < kRun ? 0u : 1u));
+        poll(b.rig, status_from(kBp), t++);
+        slot_map(b.rig, slot_map_from(kBp, 0x03u), t++);
+        bridged(b.rig, other, internal_error_from(other), t++);
+    }
+    CHECK(b.rig.recorder().first(kFault).ev.node_id == kBp);
+    CHECK(b.reports(LifecycleKind::BackplaneSuspect) == 0u);
+    CHECK(b.reports(LifecycleKind::NodeSuspect) == 0u);
+    CHECK(b.reports(kFaultOver) == 0u);
+
+    // Bytes nobody can read are no proof that it uses the right id again. An answer is.
+    bridged(b.rig, b.module, undecodable_from(b.module), t++);
+    CHECK(b.reports(kFaultOver) == 0u);
+    bridged(b.rig, b.module, internal_error_from(b.module), t++);
+    CHECK(b.reports(kFaultOver) == 1u);
+    CHECK(b.reports(kFault) == 1u);
+}
+
+TEST_CASE("#1534: a good answer for the module starts its count again, and two modules' counts are "
+          "not added up") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    const uint8_t other = second_module(b, t++);
+    for (uint32_t round = 0; round < 4u; ++round) {
+        for (uint32_t i = 0; i + 1u < kRun; ++i) {
+            bridged(b.rig, b.module, internal_error_from(kForeign), t++);
+            bridged(b.rig, other, internal_error_from(kForeign), t++);
+            poll(b.rig, status_from(kBp), t++);
+        }
+        bridged(b.rig, b.module, internal_error_from(b.module), t++);
+        bridged(b.rig, other, internal_error_from(other), t++);
+    }
+    CHECK(b.reports(kFault) == 0u);
+}
+
+TEST_CASE("#1534: a warning about a module's answers is over when that module is removed") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    const uint8_t other = second_module(b, t++);
+    for (uint32_t i = 0; i < kRun; ++i) {
+        bridged(b.rig, other, internal_error_from(b.module), t++);
+    }
+    CHECK(b.reports(kFault) == 1u);
+    slot_map(b.rig, slot_map_from(kBp, 0x01u), t++);
+    poll(b.rig, status_from(kBp), t++);
+    CHECK(b.reports(kFaultOver) == 1u);
+}
+
+TEST_CASE("#1534: the module with the highest id counts like any other") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    // Assigned by hand: the engine reaches this id only after every other one.
+    omgp::core::NodeRecord& last = Bk::node(b.rig.engine(), omgp::ADDR_module_max);
+    REQUIRE_FALSE(last.in_use);
+    last.in_use = true;
+    last.backplane_addr = kBp;
+    for (uint32_t i = 0; i < kRun; ++i) {
+        CHECK(b.reports(kFault) == 0u);
+        bridged(b.rig, omgp::ADDR_module_max, internal_error_from(b.module), t++);
+    }
+    CHECK(b.reports(kFault) == 1u);
+}
+
+TEST_CASE("#1534: a module's fault behind one backplane is not reported of another") {
+    Rig rig;
+    const uint8_t bp2 = static_cast<uint8_t>(kBp + 1u);
+    const uint8_t module = rig.bring_up(kBp);
+    rig.bring_up(bp2);
+    uint64_t t = rig.now_us() + 1000u;
+    for (uint32_t i = 0; i < kRun; ++i) {
+        bridged(rig, module, internal_error_from(kForeign), t++);
+    }
+    const Msg ok = status_from(bp2);
+    Bk::transact(rig.engine(), Kind::StatusPoll, bp2, bp2, omgp::OP_GET_STATUS, nullptr, 0,
+                 ok.bytes, ok.len, t++);
+    rig.engine().drain_callbacks(64);
+    CHECK(rig.recorder().count_for(kFault, kBp) == 1u);
+    CHECK(rig.recorder().count(kFault) == 1u);
+}
+
+TEST_CASE("#1534: neither a module's own garbage nor an address that never enrolled is reported") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    const uint8_t stranger = static_cast<uint8_t>(kBp + 1u);
+    const Msg garbage = undecodable_from(stranger);
+    for (uint32_t i = 0; i < 4u * kRun; ++i) {
+        bridged(b.rig, b.module, undecodable_from(b.module), t++);
+        Bk::transact(b.rig.engine(), Kind::StatusPoll, stranger, stranger, omgp::OP_GET_STATUS,
+                     nullptr, 0, garbage.bytes, garbage.len, t++);
+    }
+    CHECK(b.reports(kFault) == 0u);
+}
+
+TEST_CASE("#1534: a report the full lifecycle ring has no room for is made at a later answer") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    LifecycleEvent filler{};
+    filler.kind = LifecycleKind::ModuleEvent;
+    const auto fill = [&] {
+        while (Bk::enqueue_lifecycle(b.rig.engine(), filler)) {
+        }
+    };
+    const auto empty = [&] { b.rig.engine().drain_callbacks(); };
+    fill();
+    for (uint32_t i = 0; i < kRun; ++i) {
+        poll(b.rig, undecodable_from(kBp), t++);
+    }
+    empty();
+    CHECK(b.reports(kFault) == 0u);
+    poll(b.rig, undecodable_from(kBp), t++);
+    CHECK(b.reports(kFault) == 1u);
+
+    fill();
+    poll(b.rig, status_from(kBp), t++);
+    empty();
+    CHECK(b.reports(kFaultOver) == 0u);
+    poll(b.rig, status_from(kBp), t++);
+    CHECK(b.reports(kFaultOver) == 1u);
+}
+
+TEST_CASE("#1534: through the real scheduler and link::Master, a backplane that starts garbling is "
+          "reported before it is SUSPECT, and once more when it answers properly again") {
+    Rig rig;
+    const uint8_t bp2 = static_cast<uint8_t>(kBp + 1u);
+    rig.bring_up(kBp);
+    rig.bring_up(bp2);
+    rig.run_superframes(20u);
+    CHECK(rig.recorder().count(kFault) == 0u); // the honest control
+    rig.recorder().clear();
+
+    rig.wire().garble(kBp);
+    rig.run_until([&] { return rig.recorder().count(LifecycleKind::BackplaneSuspect) == 1u; },
+                  200u);
+    CHECK(rig.recorder().count_for(kFault, kBp) == 1u);
+    CHECK(rig.recorder().index_of(kFault) <
+          rig.recorder().index_of(LifecycleKind::BackplaneSuspect));
+    rig.wire().garble(omgp::ADDR_host); // nobody
+    rig.run_superframes(20u);
+    CHECK(rig.recorder().count(kFault) == 1u);
+    CHECK(rig.recorder().count_for(kFaultOver, kBp) == 1u);
+    CHECK(rig.recorder().count(kFaultOver) == 1u);
 }
 
 // =================================================================================================
