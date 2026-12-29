@@ -84,6 +84,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 using omgp::core::CoreCallbacks;
@@ -1874,6 +1875,86 @@ TEST_CASE("#1535: modules whose switches keep TIMING OUT hold up neither a pendi
     // One switch of each looping module, at worst one per superframe, and the wait for the poll.
     CHECK(event_after <= 2u * arm.modules + 4u);
     CHECK(switch_after <= arm.modules);
+    CHECK(switches >= kHorizon / 2u); // and the loop itself goes on
+}
+
+// --- #1571: switches and the work that is not an event ---------------------------------------
+//
+// Maintainer ruling 2026-12-29 (docs/OPEN-QUESTIONS.md, "#1571"): after each finished switch, one
+// waiting item of other work (an IDENTIFY, a descriptor chunk, a parameter operation) goes before
+// that module's next.
+
+TEST_CASE(
+    "#1571: modules that are asked for another switch the moment one ends hold up neither a new "
+    "module's discovery nor a parameter operation, however it ends [events][us4]") {
+    struct Arm {
+        bool settles;
+        uint8_t refuse_code; // else 0: accepted and never settled, so it times out
+        uint16_t settle_ms;
+        uint8_t modules;
+    };
+    // Before the change (2026-12-29), in the 64 superframes below: the timing-out and the settling
+    // arms never identified the new module, and all of those but the lone module's never sent the
+    // operation either. Four refusing modules held the operation back for 29 superframes; one
+    // refusing module leaves room in its superframes and held nothing back.
+    const Arm arm = GENERATE(Arm{false, 0u, 0u, 1u}, Arm{false, 0u, 0u, 4u}, Arm{false, 0u, 5u, 8u},
+                             Arm{false, omgp::ERR_BUSY, 0u, 1u}, Arm{false, omgp::ERR_BUSY, 0u, 4u},
+                             Arm{true, 0u, 100u, 8u});
+    CAPTURE(arm.settles, static_cast<unsigned>(arm.refuse_code), arm.settle_ms,
+            static_cast<unsigned>(arm.modules));
+    constexpr uint32_t kHorizon = 64;
+    constexpr uint8_t kPlainBp = omgp::ADDR_backplane_min;
+    constexpr uint8_t kNewBp = kPlainBp + 1u;
+    constexpr uint8_t kFirstBp = kPlainBp + 2u;
+    Rig rig(arm.settle_ms);
+    const uint8_t plain = rig.bring_up(kPlainBp);
+    rig.install_vacant(kNewBp, 1u); // enrolled, its slot still empty
+    for (uint8_t i = 0; i < arm.modules; ++i) {
+        const uint8_t addr = static_cast<uint8_t>(kFirstBp + i);
+        if (arm.settles) {
+            rig.install_settling(addr, 200u);
+        } else {
+            rig.install_switchable(addr, 1u, arm.refuse_code);
+        }
+    }
+    rig.run_until([&] { return rig.discovered_ids().size() == 1u + arm.modules; }, 900u);
+    std::vector<uint8_t> busy;
+    for (uint8_t i = 0; i < arm.modules; ++i) {
+        busy.push_back(rig.id_behind(static_cast<uint8_t>(kFirstBp + i)));
+    }
+    const auto run = [&](uint32_t superframes) {
+        const uint32_t until = rig.transcript().last_superframe() + superframes;
+        rig.run_until(
+            [&] {
+                for (const uint8_t id : busy) {
+                    if (!Bk::node(rig.engine(), id).switch_outstanding) {
+                        REQUIRE(rig.engine().select_channel(id, 0u) == CoreStatus::Ok);
+                    }
+                }
+                return rig.transcript().last_superframe() >= until;
+            },
+            2u * superframes);
+    };
+    run(20u); // the loop is running before the other work exists
+    const size_t mark = rig.transcript().lines.size();
+    const uint32_t start = rig.transcript().last_superframe();
+    REQUIRE(rig.engine().set_param(plain, 1u, 0u, 100) == CoreStatus::Ok);
+    rig.install(kNewBp, 0u, {}); // the module is plugged in
+    run(kHorizon);
+
+    const std::vector<Line>& lines = rig.transcript().lines;
+    uint32_t set_after = kHorizon;
+    size_t switches = 0;
+    for (size_t i = lines.size(); i-- > mark;) { // backwards: the first is kept
+        const TranscriptEntry& e = lines[i].entry;
+        if (e.opcode == omgp::OP_SET_PARAM) {
+            set_after = e.superframe - start;
+        }
+        switches += e.opcode == omgp::OP_SELECT_CHANNEL ? 1u : 0u;
+    }
+    // One switch of each looping module at worst, one per superframe, and one other item.
+    CHECK(set_after <= arm.modules + 2u);
+    CHECK(rig.discovered_ids().size() == 2u + arm.modules);
     CHECK(switches >= kHorizon / 2u); // and the loop itself goes on
 }
 
@@ -3848,6 +3929,232 @@ TEST_CASE(
     phase();
     CHECK(refused.switch_issued);
     CHECK(Bk::switches_queued(b.engine()) == 0u);
+}
+
+namespace {
+
+// One demand phase per superframe on a bare engine. What each one sent is a letter in `seq`: 'A',
+// 'B' and 'D' for those modules' switches, 'e' an event drain, 'p' a parameter operation, 'i' an
+// IDENTIFY, 'd' a descriptor chunk, '.' nothing. The FR-020 floor is anchored as the engine does
+// it.
+struct Order {
+    static constexpr uint8_t kA = 0x20;
+    static constexpr uint8_t kB = 0x21;
+    static constexpr uint8_t kD = 0x22;
+    static constexpr uint8_t kEvent = 0x23;
+    static constexpr uint8_t kParam = 0x24;
+    static constexpr uint8_t kNew = 0x25; // enrolled by the case that wants it
+    Bare b;
+    std::string seq;
+    uint32_t sf = 6;
+    uint32_t anchor = 0;
+
+    Order() {
+        for (uint8_t id = kA; id <= kParam; ++id) {
+            b.module(id, kBp);
+        }
+        Bk::set_transcript(b.engine(), &Order::record, this);
+        Bk::set_floor_anchor(b.engine(), anchor, sf);
+    }
+    static void record(void* ctx, const TranscriptEntry& e) {
+        Order* self = static_cast<Order*>(ctx);
+        switch (e.opcode) {
+        case omgp::OP_SELECT_CHANNEL:
+            self->seq += e.node_id == kA ? 'A' : e.node_id == kB ? 'B' : 'D';
+            break;
+        case omgp::OP_GET_EVENT:
+            self->seq += 'e';
+            self->anchor = self->sf;
+            break;
+        case omgp::OP_IDENTIFY:
+            self->seq += 'i';
+            break;
+        case omgp::OP_READ_DESC:
+            self->seq += 'd';
+            break;
+        default:
+            self->seq += 'p';
+            break;
+        }
+    }
+    omgp::core::NodeRecord& node(uint8_t id) {
+        return Bk::node(b.engine(), id);
+    }
+    void phases(size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!Bk::issue_demand(b.engine(), b.now_us())) {
+                seq += '.';
+            }
+            b.finish_transaction(omgp::TRUNK_T_resp_us);
+            Bk::set_floor_anchor(b.engine(), anchor, ++sf);
+        }
+    }
+    void ask(uint8_t id) {
+        REQUIRE(b.engine().select_channel(id, 0u) == CoreStatus::Ok);
+    }
+    // `id`'s switch timed out, and the application asks for the next.
+    void again(uint8_t id) {
+        REQUIRE(node(id).switch_issued);
+        node(id).switch_outstanding = false;
+        node(id).switch_issued = false;
+        ask(id);
+    }
+    void refused_again(uint8_t id) {
+        REQUIRE(node(id).switch_issued);
+        answer_busy(b, id);
+        node(id).switch_issued = false;
+        ask(id);
+    }
+    void event() {
+        node(kEvent).event_drain_pending = false;
+        Bk::queue_drain(b.engine(), kEvent);
+    }
+    void param() {
+        Bk::push_param(b.engine(), kParam);
+    }
+};
+
+} // namespace
+
+TEST_CASE("#1571: a module's next switch gives way to one waiting item of other work, and to no "
+          "more than one [events][us4]") {
+    Order o;
+    o.ask(Order::kA);
+
+    SECTION("a FIRST switch goes ahead of it") {
+        o.param();
+        o.phases(2u);
+        CHECK(o.seq == "Ap");
+    }
+    SECTION("each next one lets one operation go") {
+        o.phases(1u);
+        o.param();
+        o.param();
+        o.param();
+        o.again(Order::kA);
+        o.phases(2u);
+        o.again(Order::kA);
+        o.phases(2u);
+        CHECK(o.seq == "ApApA");
+    }
+    SECTION("an IDENTIFY is such an item") {
+        o.b.module(Order::kNew, kBp, DiscoveryState::Undiscovered);
+        o.phases(1u);
+        o.again(Order::kA);
+        o.phases(2u);
+        o.again(Order::kA);
+        o.phases(2u);
+        CHECK(o.seq == "AiAiA");
+    }
+    SECTION("and so is a descriptor chunk") {
+        o.b.module(Order::kNew, kBp, DiscoveryState::ReadingDescriptor);
+        o.phases(1u);
+        Bk::push_desc(o.b.engine(), Order::kNew);
+        o.again(Order::kA);
+        o.phases(2u);
+        CHECK(o.seq == "AdA");
+    }
+    SECTION("one that went out while the switch was outstanding was that turn") {
+        o.phases(1u);
+        o.param();
+        o.phases(1u);
+        o.param();
+        o.again(Order::kA);
+        o.phases(2u);
+        CHECK(o.seq == "ApAp");
+    }
+    SECTION("none waiting, or none that can be sent: the switch goes out at once") {
+        o.phases(1u);
+        if (GENERATE(false, true)) {
+            o.param();
+            o.node(Order::kParam).suspect_or_worse = true; // held (#1352)
+        }
+        o.again(Order::kA);
+        o.phases(1u);
+        CHECK(o.seq == "AA");
+    }
+    SECTION("an event and another item waiting: one of each, then the switch") {
+        o.phases(1u);
+        o.event();
+        o.param();
+        o.param();
+        o.again(Order::kA);
+        o.phases(3u);
+        CHECK(o.seq == "AepA");
+    }
+    SECTION("an event does not take the place that the other work is owed") {
+        o.phases(1u);
+        o.event();
+        o.phases(1u); // drained while the switch was outstanding
+        Bk::set_floor_anchor(o.b.engine(), o.anchor = 0u, ++o.sf); // no floor to help
+        o.event();
+        o.param();
+        o.again(Order::kA);
+        o.phases(2u);
+        CHECK(o.seq == "AepA");
+    }
+    SECTION("another module's first switch does not give way") {
+        o.phases(1u);
+        o.param();
+        o.again(Order::kA);
+        o.ask(Order::kB);
+        o.phases(3u);
+        CHECK(o.seq == "ABpA");
+    }
+    SECTION("a refused switch is a finished one: the retry gives way too, and still not to a later "
+            "event") {
+        o.phases(1u);
+        o.refused_again(Order::kA);
+        o.event();
+        o.param();
+        o.phases(3u);
+        CHECK(o.seq == "ApAe");
+    }
+    SECTION("an item the budget refuses keeps its place, and the switch waits with it") {
+        o.phases(1u);
+        o.param();
+        o.node(Order::kParam).last_measured_duration_us = 1000u;
+        o.node(Order::kA).last_measured_duration_us = 1u;
+        o.again(Order::kA);
+        Bk::spend_budget(o.b.engine(), 999u);
+        o.phases(3u);
+        CHECK(o.seq == "A.pA");
+    }
+    SECTION("behind a demoted module's switch, which goes past no more than once") {
+        o.node(Order::kD).demoted = true;
+        o.ask(Order::kD);
+        o.phases(1u);
+        o.param();
+        o.again(Order::kA);
+        o.phases(3u);
+        CHECK(o.seq == "ADpA");
+    }
+    SECTION("a switch held behind an older one asks for nothing: the older one's event goes") {
+        Bk::forget_switch(o.b.engine(), Order::kA);
+        o.node(Order::kA).switch_outstanding = false;
+        o.ask(Order::kD);
+        o.phases(1u);
+        o.param();
+        o.phases(1u);
+        o.node(Order::kD).demoted = true;
+        o.again(Order::kD);
+        o.ask(Order::kA);
+        o.phases(1u);
+        o.again(Order::kA);
+        o.event();
+        o.param();
+        o.phases(4u);
+        CHECK(o.seq == "DpAeDpA");
+    }
+    SECTION("in an unreachable module's turn it does not: the turn's switch goes (#1352)") {
+        o.phases(1u);
+        Bk::push_param(o.b.engine(), Order::kA);
+        o.again(Order::kA);
+        o.node(Order::kA).suspect_or_worse = true;
+        Bk::turn_wait(o.b.engine()) = omgp::core::kUnreachableTurnSuperframes;
+        o.phases(1u);
+        CHECK(o.seq == "AA");
+    }
 }
 
 TEST_CASE("#1431: a yielding switch gives way only to an event that can be issued, and keeps its "

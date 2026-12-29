@@ -1,0 +1,37 @@
+# Scenario: a module whose channel switches keep timing out does not hold up a new module's
+# discovery (#1571; spec-003 FR-004, FR-006, FR-011).
+#
+# NOT EVIDENCE YET, exactly as f3-settle-timeout says of itself: this file is checked for SHAPE only
+# until F4 delivers build/native/scenario_runner. The same outcome is pinned today by "#1571: modules
+# that are asked for another switch the moment one ends ..." in tests/unit/test_core_events.cpp.
+# (`reselect_on_timeout:` names a runner capability F4 does not have yet; `settles:` is
+# f3-settle-timeout's.)
+#
+# Verifies (once the runner exists): one module accepts every SELECT_CHANNEL and never settles it, and
+# the application asks again after each timeout. A module plugged in meanwhile is still discovered.
+# Before #1571 no IDENTIFY went out for as long as the first was asked again.
+name: f3-switch-loop-discovery
+requirement: "#1571 (spec-003 FR-004, FR-006, FR-011)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {settle_ms: 0, settles: false, reselect_on_timeout: true}
+
+script:
+  - boot: {}
+  - advance_ms: 200                                 # enrolment + discovery settle
+  - select_channel: {node: bp1/slot0, channel: 1}
+  - advance_ms: 20                                  # it is timing out and being asked again
+  - insert: {backplane: bp2, slot: 0, module: virtual-modules/ts808.json}
+  - advance_ms: 200
+  - expect: {node: bp2/slot0, state: READY}
