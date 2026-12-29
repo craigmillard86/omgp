@@ -636,10 +636,12 @@ CoreEngine::Resume CoreEngine::issue_demand_pass(uint64_t now_us) {
     if (other_work_first) {
         // #1571 (ruling 2026-12-29): every switch that could go gives way, one of them to a waiting
         // item of the work that is not an event. That goes now, ahead of the event ring, which is
-        // not what the switch is waiting for. Work-conserving: if none can be sent, the switch
-        // goes after all.
+        // not what the switch is waiting for. Work-conserving: if none can be sent, or the one that
+        // is next does not fit in what is left of the budget, the switch goes after all. The item
+        // is then still owed: no such work has gone, so every switch gives way again, and a
+        // superframe's first item always fits (admit_demand()).
         const Resume other = issue_non_event_demand(now_us);
-        return other != Resume::Nothing ? other : drain_channel_switches(now_us, nullptr);
+        return other == Resume::Issued ? other : drain_channel_switches(now_us, nullptr);
     }
     // R-07's fixed order is event drains, then descriptor chunks, then parameter operations.
     // FR-020 itself only requires events ahead of the other two and is silent on desc-vs-param,

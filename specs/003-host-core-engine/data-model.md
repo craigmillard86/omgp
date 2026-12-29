@@ -374,7 +374,8 @@ was queued when it sent its first, so a demoted module's is passed at most once 
 *(Amended 2026-12-28, #1535: maintainer ruling, `docs/OPEN-QUESTIONS.md` "#1535: ...")*. After any switch,
 refused or not, the module's next one also gives way to one item of non-event work (an IDENTIFY, a descriptor
 chunk or a parameter operation) if one can go out and none has since the last was sent; that item then goes
-ahead of the event ring. Not in a turn, and not for a switch that waits for an event or behind an older switch
+ahead of the event ring. An item that does not fit in what is left of the superframe's budget leaves the slot
+to the switch and is still owed. Not in a turn, and not for a switch that waits for an event or behind an older switch
 *(Amended 2026-12-29, #1571: maintainer ruling, `docs/OPEN-QUESTIONS.md` "#1571: ...")*. Which case or argument each part rests on is tabled in the 2026-12-27
 "#1431: the yield after a refused channel switch, as applied" entry of `docs/OPEN-QUESTIONS.md`. The
 pins above (3 and 54) are unchanged.

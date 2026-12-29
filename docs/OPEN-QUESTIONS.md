@@ -11199,12 +11199,17 @@ So switches that settle blocked this work as well, which #1535 found them not to
 - A module's next switch is passed over while such an item can go out and none has since that module's last
   switch was sent. One that went out while the switch was outstanding counts.
 - A **refused** switch is a finished one, so a retry gives way too. This is the agent's reading of the ruling.
-- The item goes ahead of the event ring in that demand phase. Which item goes is #1511's order, unchanged.
-- If none can be sent, the switch goes out in the same phase. No other module's first switch gives way.
+- The item goes ahead of the event ring in that demand phase: a waiting event goes first only if the switch owes
+  one a turn (#1535). Also the agent's reading; FR-020's text does not state this exception yet, and amending it
+  is the maintainer's. Which item goes is #1511's order, unchanged.
+- If none can be sent, or the next one does not fit in what is left of the superframe's budget, the switch goes
+  out in the same phase. An item that did not fit is still owed: the next superframe's first item always fits.
+  (The first version ended the phase there, and one operation dearer than the rest of the superframe halved a
+  looping module's switches: red team on PR #1572, `#1571: an operation too dear ...`.) No other module's first switch gives way.
 - Not in an unreachable module's turn (#1352). A switch that waits for an event, or behind an older switch,
   does not ask for such an item.
 
-**Claim labels (CLAUDE.md rule 11).** That one item goes between two switches of a module, if one can, is **by
+**Claim labels (CLAUDE.md rule 11).** That one item goes between two switches of a module, if one can and fits, is **by
 construction** (argued at `drain_channel_switches()` in `core/core_engine.hpp`) and **demonstrated by** `#1571:
 modules that are asked for another switch the moment one ends ...` for the arms it lists; the details by
 `#1571: a module's next switch gives way to one waiting item ...`, both in `tests/unit/test_core_events.cpp`.

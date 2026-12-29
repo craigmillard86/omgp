@@ -942,12 +942,13 @@ class CoreEngine final : public link::HealthListener { // R-03: this engine IS t
     // AFTER ANY SWITCH, REFUSED OR NOT (#1571, ruling 2026-12-29): the module's next one is passed
     // over while an IDENTIFY, a descriptor chunk or a parameter operation can go out and none has
     // since the last one was sent. So between two switches of one module at least one such item
-    // goes, if one can (by construction). Which one is issue_non_event_demand()'s choice. It goes
-    // ahead of the event ring too, because it is what the switch waits for; a switch that waits for
-    // an event, or behind an older switch, does not ask for it. Demonstrated by `#1571: modules
-    // that are asked for another switch the moment one ends ...`, for the arms it lists. Not in a
-    // turn (#1352). NOT claimed: a bound on one module's discovery. With N modules looping it gets
-    // one item for every N switches at worst.
+    // goes, if one can and fits in what is left of the superframe (by construction). One that does
+    // not fit leaves the slot to the switch and is still owed, as in #1511's turns. Which one is
+    // issue_non_event_demand()'s choice. It goes ahead of the event ring too, because it is what
+    // the switch waits for; a switch that waits for an event, or behind an older switch, does not
+    // ask for it. Demonstrated by `#1571: modules that are asked for another switch the moment one
+    // ends ...`, for the arms it lists. Not in a turn (#1352). NOT claimed: a bound on one module's
+    // discovery. With N modules looping it gets one item for every N switches at worst.
     //
     // THE BOUND ON A RETRY'S WAIT, from its acceptance and while its module is reachable: at most
     // one demand item for each event queued at the refusal, one for each other module, ONE event
