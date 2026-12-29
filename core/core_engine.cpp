@@ -4720,6 +4720,7 @@ void CoreEngine::note_answer_fault(TxKind kind, const link::MasterEvent& ev, boo
         return; // an enrolment probe, or a slot that emptied meanwhile
     }
     const bool own = node_idx == kNoNodeIndex;
+    // mutant-ok(equivalent, cxx_init_const): read only if usable, and then it has been written.
     uint8_t answered_as = 0;
     const bool usable =
         ev.kind == link::MasterEvent::Answered && answer_usable(kind, ev.response, answered_as);

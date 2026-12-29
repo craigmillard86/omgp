@@ -2552,6 +2552,21 @@ TEST_CASE("#1534: a warning about a module's answers is over when that module is
     CHECK(b.reports(kFaultOver) == 1u);
 }
 
+TEST_CASE("#1534: the module with the highest id counts like any other") {
+    BusyRig b;
+    uint64_t t = b.t0;
+    // Assigned by hand: the engine reaches this id only after every other one.
+    omgp::core::NodeRecord& last = Bk::node(b.rig.engine(), omgp::ADDR_module_max);
+    REQUIRE_FALSE(last.in_use);
+    last.in_use = true;
+    last.backplane_addr = kBp;
+    for (uint32_t i = 0; i < kRun; ++i) {
+        CHECK(b.reports(kFault) == 0u);
+        bridged(b.rig, omgp::ADDR_module_max, internal_error_from(b.module), t++);
+    }
+    CHECK(b.reports(kFault) == 1u);
+}
+
 TEST_CASE("#1534: a module's fault behind one backplane is not reported of another") {
     Rig rig;
     const uint8_t bp2 = static_cast<uint8_t>(kBp + 1u);
