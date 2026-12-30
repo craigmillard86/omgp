@@ -3410,6 +3410,26 @@ void CoreEngine::on_desc_chunk(const link::MasterEvent& ev, uint64_t now_us) {
     finish_descriptor(*entry);
 }
 
+namespace {
+
+// Does the blob's PROTOCOL record (protocol-l3 §4.1 record 0x01) name a major other than this
+// host's (#1575)? The first one that decodes decides. A blob in which none does names no version,
+// and is l3::validate_descriptor's to refuse: the record is required, and unique. `minor` is not
+// looked at, which §4.2 allows.
+bool names_other_major(const uint8_t* blob, size_t len) {
+    l3::RecordCursor cursor(blob, len);
+    l3::RecordView view{};
+    while (!cursor.at_end() && cursor.next(view) == l3::Status::Ok) {
+        l3::ProtocolRec version{};
+        if (l3::decode_protocol(view, version) == l3::Status::Ok) {
+            return version.major != PROTOCOL_MAJOR;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 void CoreEngine::finish_descriptor(DescriptorCacheEntry& entry) {
     // data-model.md §5: the cache key's MODEL_ID triple is only knowable now, from the blob's
     // own MODEL_ID record (protocol-l3 §4.1). A descriptor without one keeps the zeroes — but since
@@ -3445,6 +3465,14 @@ void CoreEngine::finish_descriptor(DescriptorCacheEntry& entry) {
     // verdict. "Every descriptor" is why this function exists: both completion paths —
     // on_desc_chunk()'s last chunk and on_identify()'s desc_len == 0 arm — come through here, so
     // there is exactly one site that sets `complete` and exactly one admission rule.
+    //
+    // #1575 (protocol-l3 §4.2, maintainer ruling 2026-12-29): the version comes before both checks.
+    // They hold a descriptor to THIS major's rules, which another major may have changed, so what
+    // they would report about one is not the cause.
+    if (names_other_major(entry.blob, entry.len)) {
+        reject_descriptor(entry, AdmissionStatus::OtherProtocolMajor, l3::DescriptorReport{});
+        return;
+    }
     l3::DescriptorReport report{};
     if (l3::validate_descriptor(entry.blob, entry.len, report) != l3::Status::Ok) {
         // #1331: the report travels with the verdict, so the rejection says WHY.

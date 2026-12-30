@@ -1,0 +1,44 @@
+# Scenario: a module whose descriptor names another major version than its IDENTIFY answer, beside an
+# honest control (#1575; protocol-l3 §4.2, maintainer ruling 2026-12-29).
+#
+# NOT EVIDENCE YET, as for f7-version-mismatch.yaml: there is no scenario runner on main, so this file
+# is checked for SHAPE only. The same outcomes are pinned by the `#1575:` cases in
+# tests/unit/test_core_descriptor_admission.cpp. The `override:` key names a module behaviour F4's
+# virtual modules do not have yet; it is configuration, not a host-side code path.
+#
+# Verifies (once the runner exists): bp1/slot0 answers IDENTIFY with the host's major and serves a
+# descriptor whose PROTOCOL record says 2. The host reports NODE_DESCRIPTOR_REJECTED once, naming the
+# version, and sends no SET_PARAM. bp2/slot0, the same module file unmodified, is discovered and its
+# SET_PARAM completes.
+name: f7-descriptor-other-major
+requirement: "#1575 (protocol-l3 §4.2: major mismatch; docs/OPEN-QUESTIONS.md 2026-12-29)"
+
+rig:
+  backplanes:
+    - id: bp1
+      type: fx
+      slots: 4
+    - id: bp2
+      type: fx
+      slots: 4
+  modules:
+    - backplane: bp1
+      slot: 0
+      module: virtual-modules/dual-drive.json
+      override: {descriptor: {protocol: {major: 2}}}
+    - backplane: bp2
+      slot: 0
+      module: virtual-modules/dual-drive.json            # honest control
+
+script:
+  - boot: {}
+  - advance_ms: 200                                     # enrolment, IDENTIFY and the full read
+  - expect_event: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, status: OTHER_PROTOCOL_MAJOR}
+  - expect: {node: bp2/slot0, state: READY}
+  - set_param: {node: bp1/slot0, param: 1, value: 100}  # refused by the host: not discovered
+  - set_param: {node: bp2/slot0, param: 1, value: 100}
+  - advance_ms: 3500                                    # no second read, no re-check
+  - expect_request_count: {target: bp1/slot0, opcode: SET_PARAM, count: 0}
+  - expect_request_count: {target: bp2/slot0, opcode: SET_PARAM, count: 1}
+  - expect_event_count: {source: bp1/slot0, type: NODE_DESCRIPTOR_REJECTED, count: 1}
+  - expect_no_event: {source: bp2/slot0, type: NODE_DESCRIPTOR_REJECTED}
